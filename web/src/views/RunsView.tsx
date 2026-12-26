@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import {
   Bot,
-  CheckCircle2,
   Cpu,
   FileDiff,
   FolderCode,
@@ -21,7 +20,6 @@ import {
   Trash2,
   Users,
   X,
-  XCircle,
 } from "lucide-react";
 import { api } from "../api";
 import { DiffLinesView } from "../components/CodeBlock";
@@ -38,6 +36,14 @@ import {
   useWorkbenchStore,
 } from "../store";
 import type { RsiFailureAnalysis, RunFilterKind, TeamBoardMessage, TeamRunInfo } from "../types";
+import { KiriRunsViewLivePanel, RunStatusBadge } from "./KiriRunsViewLivePanel";
+import {
+  AUTO_REFRESH_INTERVAL_MS,
+  createAutoRefreshController,
+  normalizeRunStatus,
+  summarizeLiveStatuses,
+  type LiveRunStatus,
+} from "./runsLiveStatus";
 
 const TEAM_ROLES = ["researcher", "architect", "coder", "reviewer", "tester", "designer"];
 
@@ -105,6 +111,9 @@ export function RunsView() {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<"output" | "diff">("output");
   const [refreshing, setRefreshing] = useState(false);
+  const [autoRefreshEnabled, setAutoRefreshEnabled] = useState(true);
+  const [lastRefreshedAt, setLastRefreshedAt] = useState<number | null>(null);
+  const [statusFilter, setStatusFilter] = useState<LiveRunStatus | "all">("all");
   const [detailLogs, setDetailLogs] = useState<string>("");
   const [detailDiff, setDetailDiff] = useState<string>("");
   const [actionBusy, setActionBusy] = useState<string | null>(null);
@@ -120,11 +129,32 @@ export function RunsView() {
   const [launchingTeam, setLaunchingTeam] = useState(false);
 
   useEffect(() => {
-    void refreshRuns();
+    void refreshRuns().then(() => setLastRefreshedAt(Date.now()));
     void refreshTeams();
     void refreshMissions();
     void refreshGoalPlans();
   }, [refreshRuns, refreshTeams, refreshMissions, refreshGoalPlans]);
+
+  useEffect(() => {
+    const controller = createAutoRefreshController({
+      intervalMs: AUTO_REFRESH_INTERVAL_MS,
+      isDocumentHidden: () =>
+        typeof document !== "undefined" && document.hidden,
+      onRefresh: async () => {
+        setRefreshing(true);
+        try {
+          await refreshRuns();
+          setLastRefreshedAt(Date.now());
+        } finally {
+          setRefreshing(false);
+        }
+      },
+    });
+    if (!autoRefreshEnabled) {
+      controller.pause();
+    }
+    return () => controller.stop();
+  }, [autoRefreshEnabled, refreshRuns]);
 
   const createNewMission = async () => {
     if (!missionName.trim() || !missionGoal.trim()) return;
@@ -297,6 +327,8 @@ export function RunsView() {
     return out.sort((a, b) => Number(b.active) - Number(a.active) || b.sortMs - a.sortMs);
   }, [subagents, projectRuns, shellJobs, workerJobs, rsiRuns]);
 
+  const liveCounts = useMemo(() => summarizeLiveStatuses(allRuns), [allRuns]);
+
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return allRuns.filter((r) => {
@@ -306,10 +338,16 @@ export function RunsView() {
       if (filter === "shell_jobs" && r.kind !== "shell") return false;
       if (filter === "worker_jobs" && r.kind !== "worker") return false;
       if (filter === "rsi_runs" && r.kind !== "rsi") return false;
+      if (
+        statusFilter !== "all" &&
+        normalizeRunStatus(r.status, { active: r.active, isError: r.isError }) !== statusFilter
+      ) {
+        return false;
+      }
       if (q && !`${r.title} ${r.subtitle} ${r.status}`.toLowerCase().includes(q)) return false;
       return true;
     });
-  }, [allRuns, filter, search]);
+  }, [allRuns, filter, search, statusFilter]);
 
   const selected = filtered.find((r) => r.key === selectedKey) || filtered[0] || null;
 
@@ -458,6 +496,7 @@ export function RunsView() {
               setRefreshing(true);
               try {
                 await Promise.all([refreshRuns(), refreshTeams()]);
+                setLastRefreshedAt(Date.now());
               } finally {
                 setRefreshing(false);
               }
@@ -491,6 +530,20 @@ export function RunsView() {
           );
         })}
       </div>
+
+      {/* Live Status Visualizer Bar */}
+      {filter !== "plans" && filter !== "analytics" && filter !== "missions" && filter !== "teams" && (
+        <KiriRunsViewLivePanel
+          counts={liveCounts}
+          activeStatusFilter={statusFilter}
+          onSelectStatusFilter={setStatusFilter}
+          autoRefreshEnabled={autoRefreshEnabled}
+          onToggleAutoRefresh={() => setAutoRefreshEnabled((v) => !v)}
+          refreshing={refreshing}
+          lastRefreshedAt={lastRefreshedAt}
+          intervalMs={AUTO_REFRESH_INTERVAL_MS}
+        />
+      )}
 
       {/* Master-Detail Split */}
       {filter === "plans" ? (
@@ -781,21 +834,12 @@ export function RunsView() {
                 >
                   <div className="flex items-center justify-between gap-2">
                     <div className="flex items-center gap-1.5 min-w-0">
-                      {r.active ? (
-                        <Loader2 className="w-3.5 h-3.5 animate-spin text-[var(--accent)] shrink-0" />
-                      ) : r.isError ? (
-                        <XCircle className="w-3.5 h-3.5 text-[var(--danger)] shrink-0" />
-                      ) : (
-                        <CheckCircle2 className="w-3.5 h-3.5 text-[var(--ok)] shrink-0" />
-                      )}
                       {renderKindIcon(r.kind)}
                       <span className="text-xs font-medium text-[var(--text-primary)] truncate font-mono">
                         {r.title}
                       </span>
                     </div>
-                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-base)] text-[var(--text-muted)] capitalize shrink-0">
-                      {r.status}
-                    </span>
+                    <RunStatusBadge status={r.status} active={r.active} isError={r.isError} size="sm" />
                   </div>
                   {r.subtitle && (
                     <div className="text-[11px] text-[var(--text-secondary)] truncate pl-5">
@@ -821,9 +865,12 @@ export function RunsView() {
                   <div className="flex items-center gap-2">
                     {renderKindIcon(selected.kind)}
                     <h3 className="text-sm font-semibold font-mono truncate">{selected.title}</h3>
-                    <span className="px-2 py-0.5 rounded-full text-[10px] font-semibold capitalize bg-[var(--accent-soft)] text-[var(--accent)]">
-                      {selected.status}
-                    </span>
+                    <RunStatusBadge
+                      status={selected.status}
+                      active={selected.active}
+                      isError={selected.isError}
+                      size="md"
+                    />
                   </div>
                   {selected.diffStat && (
                     <div className="text-[11px] font-mono text-[var(--text-muted)] mt-0.5">{selected.diffStat}</div>
