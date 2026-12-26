@@ -99,6 +99,7 @@ export interface CelestiaCommandActionHandlers {
   clearSplit: () => void;
   openConveneModal: () => void;
   openOversight: () => void;
+  openShadeBrowser?: () => void;
   runOversightAudit: () => void;
   runOuroborosCycle: () => void;
   setAdminMode: (enabled: boolean) => void;
@@ -729,6 +730,22 @@ export function buildDefaultCelestiaCommands(
         handlers.openOversight();
       },
     },
+    ...(handlers.openShadeBrowser
+      ? [
+          {
+            id: "act:shade-browser",
+            group: "Actions",
+            label: "Browse Shade Attributes & Filters",
+            keywords: ["browse", "shade", "attribute", "filter", "search", "inspector"],
+            iconKey: "search" as const,
+            priority: 6,
+            onSelect: () => {
+              close();
+              handlers.openShadeBrowser?.();
+            },
+          },
+        ]
+      : []),
     {
       id: "act:run-audit",
       group: "Actions",

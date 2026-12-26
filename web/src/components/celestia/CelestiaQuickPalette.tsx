@@ -102,6 +102,7 @@ export function CelestiaQuickPalette() {
   const clearSplit = useCelestiaLayoutStore((s) => s.clearSplit);
   const setAdminMode = useCelestiaLayoutStore((s) => s.setAdminMode);
   const selectShade = useCelestiaLayoutStore((s) => s.selectShade);
+  const openShadeBrowser = useCelestiaLayoutStore((s) => s.openShadeBrowser);
   const openChamberFor = useCelestiaLayoutStore((s) => s.openChamberFor);
   const setRightInspectorTab = useCelestiaLayoutStore((s) => s.setRightInspectorTab);
   const setActiveModal = useCelestiaLayoutStore((s) => s.setActiveModal);
@@ -164,6 +165,7 @@ export function CelestiaQuickPalette() {
           setActiveModal({ kind: "convene" });
         },
         openOversight: () => setRightInspectorTab("oversight", true),
+        openShadeBrowser,
         runOversightAudit: () => {
           setRightInspectorTab("oversight", true);
           void startOversightAudit?.();
@@ -188,6 +190,7 @@ export function CelestiaQuickPalette() {
     density,
     openChamberFor,
     openChamberSession,
+    openShadeBrowser,
     pinnedSplit.kind,
     resetLayout,
     selectShade,

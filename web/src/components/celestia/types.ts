@@ -1,7 +1,7 @@
 import type { CelestiaTab } from "../../types";
 
 export type CelestiaLayoutPreset = "focus" | "command" | "telemetry";
-export type CelestiaInspectorTab = "detail" | "chamber" | "oversight" | "artifact";
+export type CelestiaInspectorTab = "detail" | "browse" | "chamber" | "oversight" | "artifact";
 export type CelestiaDrawerTab = "operations" | "events" | "audit";
 export type CelestiaSplitKind = "none" | "chamber" | "decree" | "conclave" | "tot" | "arena";
 export type CelestiaDensity = "comfortable" | "compact";
@@ -103,6 +103,7 @@ export interface CelestiaLayoutStore extends CelestiaWorkspaceLayoutPrefs {
   setQuickPaletteOpen: (open: boolean) => void;
   setAdminMode: (enabled: boolean) => void;
   selectShade: (shadeId: string, openInspector?: boolean) => void;
+  openShadeBrowser: () => void;
   selectEvolverDomain: (domain: string, openInspector?: boolean) => void;
   setDetailFocus: (focus: CelestiaDetailFocus) => void;
   openChamberFor: (entityId: string, mode?: "inspector" | "split") => void;
@@ -163,6 +164,12 @@ export interface OversightBlackboardPaneProps {
 
 export interface ShadeDetailInspectorProps {
   shadeId: string;
+}
+
+export interface ShadeAttributeBrowserProps {
+  selectedShadeId: string;
+  onSelectShade: (shadeId: string) => void;
+  onOpenDetail: (shadeId: string) => void;
 }
 
 export interface ConclaveMetaInspectorProps {
