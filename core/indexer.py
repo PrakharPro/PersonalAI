@@ -1283,6 +1283,88 @@ class KnowledgeIndexer:
     ) -> dict[str, Any]:
         return await asyncio.to_thread(self.index_root, root_path, kind=kind, bus=bus)
 
+    def prewarm_files(
+        self,
+        file_paths: Sequence[Path | str],
+        *,
+        root_path: Path | str | None = None,
+        kind: str = "workspace",
+        warm_vector_cache: bool = True,
+        max_files: int = 12,
+        bus: Any = None,
+    ) -> dict[str, Any]:
+        """Incrementally index predicted files via `index_file` and warm vector caches."""
+        clean_kind = "workspace" if str(kind or "workspace").strip().lower() == "workspace" else "docs"
+        eff_max = max(1, min(64, int(max_files)))
+        t0 = time.perf_counter()
+
+        unique_paths: list[Path] = []
+        seen: set[str] = set()
+        for raw in file_paths:
+            if not raw:
+                continue
+            p = Path(raw).resolve()
+            key = os.path.normcase(str(p))
+            if key not in seen:
+                seen.add(key)
+                unique_paths.append(p)
+                if len(unique_paths) >= eff_max:
+                    break
+
+        root_str = str(Path(root_path).resolve()) if root_path else (str(unique_paths[0].parent) if unique_paths else "")
+        files_indexed = files_skipped = files_missing = chunks_ready = 0
+        warmed_files: list[str] = []
+
+        for fp in unique_paths:
+            res = self.index_file(fp, kind=clean_kind, root_path=root_str or fp.parent, bus=bus)
+            if res.get("status") == "missing":
+                files_missing += 1
+            elif res.get("indexed"):
+                files_indexed += 1
+            elif res.get("skipped"):
+                files_skipped += 1
+            c_cnt = int(res.get("chunks_indexed") or 0)
+            if c_cnt > 0:
+                chunks_ready += c_cnt
+                warmed_files.append(str(res["file_path"]))
+
+        vector_cache_warmed = False
+        if warm_vector_cache and chunks_ready > 0:
+            expected_dim = int(getattr(self._embedder, "dim", 256))
+            with self._lock:
+                conn = self._require_conn()
+                where_sql = "WHERE c.scope = ? AND c.root_path = ?" if root_str else "WHERE c.scope = ?"
+                where_params: list[Any] = [clean_kind, root_str] if root_str else [clean_kind]
+                self._get_vector_cache_entry(
+                    conn,
+                    cache_key=(clean_kind, root_str),
+                    plain_where_sql=where_sql,
+                    where_params=where_params,
+                    expected_dim=expected_dim,
+                )
+                if root_str:
+                    self._get_vector_cache_entry(
+                        conn,
+                        cache_key=("all", root_str),
+                        plain_where_sql="WHERE (c.scope = 'docs' OR c.root_path = ?)",
+                        where_params=[root_str],
+                        expected_dim=expected_dim,
+                    )
+            vector_cache_warmed = True
+
+        return {
+            "root_path": root_str,
+            "kind": clean_kind,
+            "files_requested": len(unique_paths),
+            "files_indexed": files_indexed,
+            "files_skipped": files_skipped,
+            "files_missing": files_missing,
+            "chunks_ready": chunks_ready,
+            "warmed_files": warmed_files,
+            "vector_cache_warmed": vector_cache_warmed,
+            "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
+        }
+
     def add_folder(
         self,
         path: Path | str,
