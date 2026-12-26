@@ -575,3 +575,67 @@ def test_structured_failure_diagnosis_answers_why_verdict_and_retry_disposition(
     assert fa["verdict_type"] == "false_positive_or_transient"
     assert fa["will_retry"] is True
 
+
+def test_athena_pr_reviewer_eliminates_false_compile_claims_and_plugins_toml_speed_config(tmp_path: Path) -> None:
+    import tomllib
+    from core.rsi.config import RSIConfig
+
+    # 1. Verify plugins.toml loads tuned speed & repair limits cleanly
+    cfg_raw = tomllib.loads((Path(__file__).resolve().parent.parent / "plugins.toml").read_text(encoding="utf-8"))
+    rsi_cfg = RSIConfig.from_mapping(cfg_raw.get("rsi"))
+    assert rsi_cfg.max_repair_turns == 1
+    assert rsi_cfg.agy_turn_timeout_s == 720.0
+    assert rsi_cfg.build_agy_settings_override() == {
+        "orchestrator": {
+            "planner": "gemini-4-neon-medium",
+            "executor": "gemini-helium-medium",
+        }
+    }
+
+    # 2. Verify PR reviewer injects compiler_and_tests_already_verified & strips hallucinated undefined-var compile claims
+    repo = tmp_path / "repo_fp"
+    _init_git_repo(repo)
+    (repo / "core").mkdir(parents=True, exist_ok=True)
+    (repo / "core" / "app.py").write_text("def boot() -> int:\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    (repo / "core" / "helper_mod.py").write_text("def compute_delta(x: int) -> int:\n    return x + 2\n", encoding="utf-8")
+    (repo / "core" / "app.py").write_text(
+        "from core.helper_mod import compute_delta\n\ndef boot() -> int:\n    return compute_delta(1)\n",
+        encoding="utf-8",
+    )
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _hallucinating_judge(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        seen_payloads.append(payload)
+        return {
+            "decision": "REQUEST_CHANGES",
+            "scores": {"wiring_completeness": 8.5, "user_value": 8.0, "modularity": 8.5, "non_redundancy": 9.0},
+            "summary": "Clean modular extraction, though diff snippet looks like it references undefined variables.",
+            "blocking_issues": [
+                "References undefined variables: StatusChip, target — the component will not compile or run.",
+            ],
+            "repair_instructions": [
+                "Fix undefined variable StatusChip that will not compile.",
+            ],
+        }
+
+    reviewer = AthenaPRReviewer(config=PRReviewConfig(min_overall_score=7.5), llm_reviewer=_hallucinating_judge)
+    verdict = asyncio.run(
+        reviewer.review_worktree(
+            repo,
+            base_ref=base_sha,
+            run_id=88,
+            proposal={"slug": "clean-delta", "title": "Modular helper extraction"},
+        )
+    )
+    assert len(seen_payloads) == 1
+    assert seen_payloads[0]["compiler_and_tests_already_verified"]["py_compile_passed"] is True
+    assert seen_payloads[0]["compiler_and_tests_already_verified"]["pytest_passed"] is True
+    # False compile claim was scrubbed, all axes >= 8.0 -> APPROVED without wasted repair turn!
+    assert verdict.approved is True
+    assert verdict.blocking_issues == ()
+

@@ -52,7 +52,7 @@ _SUMMIT_SYSTEM_PROMPT = (
     "   - Active `user_executive_directives` (TOP PRIORITY!),\n"
     "   - The `codebase_health` report (monolith files >= 2,000 LOC, zero-caller island symbols, shortcut/route collisions),\n"
     "   - The 50/25/25 `track_quotas` (`feature` 50%, `wiring_polish` 25%, `monolith_split` 25%),\n"
-    "   - Strict engineering craft: NO bloating >2,000-line files by >250 LOC (extract clean sub-modules!), NO island code, "
+    "   - Strict engineering craft: NO bloating >2,000-line files by >250 LOC (for ANY target file >= 1,000 LOC, explicitly include a clean new sibling sub-module/sub-component path in `files_in_scope` alongside a thin hook in the parent!), NO island code, "
     "NO duplicate global shortcuts like `Ctrl+K`, NO invisible backend bureaucracy, NO `.ts`/`.tsx` test files under `tests/` "
     "(ONLY `tests/test_*.py`!), and NO near-duplicates of `already_resolved_titles` or `existing_pile`.\n"
     "3. **Decision Distribution:** Mark up to `requested_slots` genuinely high-value, file-disjoint pitches as `APPROVED` "
