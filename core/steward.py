@@ -29,6 +29,7 @@ from core.synapses.steward_miniapps_synapse import StewardMiniAppsSynapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools import skill_evolution
 from core.tools.workspace import hidden_window_creationflags
+from plugins.senses.dev_log_tailer import DevLogTracebackTailerSense
 
 logger = logging.getLogger("desktop_friend.steward")
 
@@ -2249,6 +2250,9 @@ class StewardEngine:
         auto_sync_workspace: bool = True,
         auto_triage_downloads: bool = False,
         dev_port_medic_enabled: bool = True,
+        dev_log_tailer_enabled: bool = True,
+        dev_log_tailer: DevLogTracebackTailerSense | None = None,
+        dev_log_paths: Sequence[Path | str] | None = None,
         ghost_shift_enabled: bool = True,
         auto_apply_verified_patches: bool = False,
         speculative_solver_enabled: bool = True,
@@ -2299,6 +2303,10 @@ class StewardEngine:
         self._automation_engine = automation_engine
         self._app_studio = app_studio
         self._diagnostic_synapse = diagnostic_synapse
+        self._dev_log_tailer = dev_log_tailer or DevLogTracebackTailerSense(clock=clock)
+        self._dev_log_paths: list[Path] | None = (
+            [Path(p) for p in dev_log_paths] if dev_log_paths is not None else None
+        )
 
         self._clock = clock
         self._now_dt_provider = now_dt_provider
@@ -2329,6 +2337,7 @@ class StewardEngine:
             "auto_sync_workspace": bool(auto_sync_workspace),
             "auto_triage_downloads": bool(auto_triage_downloads),
             "dev_port_medic_enabled": bool(dev_port_medic_enabled),
+            "dev_log_tailer_enabled": bool(dev_log_tailer_enabled),
             "ghost_shift_enabled": bool(ghost_shift_enabled),
             "auto_apply_verified_patches": bool(auto_apply_verified_patches),
             "speculative_solver_enabled": bool(speculative_solver_enabled),
@@ -3444,6 +3453,35 @@ class StewardEngine:
                         diagnostic_miniapps.append(diag)
 
         return {"ok": True, "orphans": orphans, "hogs": hogs, "reaped": reaped, "port_issues": port_issues, "proposals": proposals, "diagnostic_miniapps": diagnostic_miniapps}
+
+    async def inspect_dev_logs(self, workspace_path: str | None = None) -> dict[str, Any]:
+        """Incrementally tail dev/build logs for secret-redacted tracebacks."""
+        if not bool(self._config.get("dev_log_tailer_enabled", True)):
+            return {"ok": True, "skipped": True, "crashes": []}
+        workspaces = (
+            [Path(workspace_path)]
+            if workspace_path
+            else (self._discover_known_workspaces() or [self._default_workspace_path()])
+        )
+        report = await asyncio.to_thread(
+            self._dev_log_tailer.scan_once,
+            log_paths=self._dev_log_paths,
+            workspaces=workspaces,
+        )
+        for crash in report.get("crashes") or ():
+            with self._lock:
+                self._stats["dev_log_crashes_detected"] = int(self._stats.get("dev_log_crashes_detected", 0)) + 1
+            log_name = Path(str(crash.get("log_path") or "dev.log")).name
+            self._emit("steward.dev_log.traceback", crash, priority=Priority.HIGH)
+            self._record_ledger(
+                ring=0,
+                kind="dev_log_traceback",
+                title=f"{crash.get('runtime', 'dev')} {crash.get('exception_type', 'Error')} in {log_name}",
+                summary=f"{crash.get('message', '')} ({crash.get('top_frame', '')})",
+                undoable=False,
+                metadata=crash,
+            )
+        return report
 
     def _discover_known_workspaces(self) -> list[Path]:
         if self._explicit_workspaces is not None:
@@ -6000,6 +6038,8 @@ class StewardEngine:
                 results["downloads_triage"] = await self.triage_downloads_by_category()
             if k in ("all", "system", "pressure"):
                 results["system_pressure"] = await self.inspect_system_pressure()
+            if k in ("all", "system", "dev_logs", "logs"):
+                results["dev_logs"] = await self.inspect_dev_logs(workspace_path=workspace_path)
             if k in ("memory", "memories", "prune_memories") or (
                 k == "all" and self._resolve(self._memory_store, "memory_store", "memory") is not None
             ):
@@ -6039,6 +6079,7 @@ class StewardEngine:
                 "auto_sync_workspace",
                 "auto_triage_downloads",
                 "dev_port_medic_enabled",
+                "dev_log_tailer_enabled",
                 "ghost_shift_enabled",
                 "auto_apply_verified_patches",
                 "speculative_solver_enabled",
