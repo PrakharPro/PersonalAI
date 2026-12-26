@@ -4,10 +4,15 @@ import {
   BarChart3,
   Camera,
   Check,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Crown,
   Database,
+  ExternalLink,
   Eye,
+  FileCode2,
+  FileText,
   Globe,
   Hammer,
   HeartPulse,
@@ -22,6 +27,7 @@ import {
   RefreshCw,
   RotateCcw,
   Scale,
+  Search,
   Shield,
   Smartphone,
   Sparkles,
@@ -50,12 +56,618 @@ interface ActivityFeedItem {
   details: Record<string, unknown>;
 }
 
+interface RAGTraceChunk {
+  citation_id?: string;
+  source_type?: "file" | "memory" | string;
+  label?: string;
+  file_path?: string;
+  start_line?: number;
+  end_line?: number;
+  symbol?: string;
+  memory_id?: number | null;
+  category?: string;
+  scope?: string;
+  score?: number | null;
+  snippet?: string;
+  content?: string;
+}
+
+type RAGCitationItem = RAGTraceChunk;
+
+interface RAGTraceItem {
+  trace_id: string;
+  thread_id?: string;
+  query: string;
+  scope: string;
+  source_kind?: string;
+  status: "retrieving" | "fetched" | "ready" | "error" | string;
+  stages: string[];
+  hit_count: number;
+  duration_ms?: number | null;
+  chunks: RAGTraceChunk[];
+  citations: RAGCitationItem[];
+  ts: number;
+  iso_ts: string;
+}
+
+interface CitationPreviewState {
+  citation: RAGCitationItem;
+  loading: boolean;
+  error: string | null;
+  fileContent: string | null;
+  fileRelPath: string;
+  memoryReplay: Record<string, unknown> | null;
+}
+
 interface ActivitySnapshotPayload {
   ok?: boolean;
   events?: ActivityFeedItem[];
   counts?: Record<string, number>;
   self_rag?: Record<string, unknown>;
   brain_stats?: Record<string, number>;
+  rag_traces?: RAGTraceItem[];
+}
+
+const RAG_STAGE_ORDER = ["retrieval_start", "chunks_fetched", "citation_ready"] as const;
+
+function formatSimilarityScore(score: unknown): { numeric: string; pct: number; badgeCls: string; barCls: string } | null {
+  if (typeof score !== "number" || !Number.isFinite(score)) return null;
+  const pct = Math.max(0, Math.min(100, Math.round(score * 100)));
+  const numeric = score.toFixed(3);
+  if (score >= 0.7) {
+    return {
+      numeric,
+      pct,
+      badgeCls: "bg-emerald-500/15 text-emerald-300 border-emerald-400/30",
+      barCls: "bg-emerald-400",
+    };
+  }
+  if (score >= 0.4) {
+    return {
+      numeric,
+      pct,
+      badgeCls: "bg-amber-500/15 text-amber-300 border-amber-400/30",
+      barCls: "bg-amber-400",
+    };
+  }
+  return {
+    numeric,
+    pct,
+    badgeCls: "bg-slate-500/15 text-slate-300 border-slate-400/30",
+    barCls: "bg-slate-400",
+  };
+}
+
+function extToArtifactLang(path: string): string {
+  const ext = (path.split(".").pop() || "").toLowerCase();
+  if (ext === "py") return "python";
+  if (ext === "ts" || ext === "tsx") return "typescript";
+  if (ext === "js" || ext === "jsx") return "javascript";
+  if (ext === "json") return "json";
+  if (ext === "md") return "markdown";
+  if (ext === "html" || ext === "htm") return "html";
+  if (ext === "css" || ext === "scss") return "css";
+  if (ext === "toml") return "toml";
+  return "text";
+}
+
+function deriveCitationFromChunk(raw: RAGTraceChunk, idx: number): RAGCitationItem {
+  const fp = String(raw.file_path || "").trim();
+  const isMem = raw.source_type === "memory" || (!fp && raw.memory_id !== undefined && raw.memory_id !== null);
+  const sl = Number(raw.start_line ?? (isMem ? 0 : 1));
+  const el = Number(raw.end_line ?? sl);
+  const base = fp ? fp.split(/[\\/]/).pop() || fp : "source";
+  const label =
+    raw.label ||
+    (isMem
+      ? raw.memory_id
+        ? `Memory #${raw.memory_id} [${raw.category || "facts"}]`
+        : `Memory [${raw.category || "memory"}]`
+      : el !== sl
+      ? `${base}:${sl}-${el}`
+      : `${base}:${sl}`);
+  return {
+    ...raw,
+    citation_id: raw.citation_id || `${isMem ? "M" : "S"}${idx}`,
+    source_type: isMem ? "memory" : "file",
+    label,
+    file_path: fp,
+    start_line: sl,
+    end_line: el,
+    snippet: String(raw.snippet || raw.content || "").slice(0, 320),
+  };
+}
+
+function applyActivityEventToRagTraces(prev: RAGTraceItem[], ev: ActivityFeedItem): RAGTraceItem[] {
+  if (ev.category !== "self_rag" || ev.topic === "indexer.progress") return prev;
+  const details = (ev.details || {}) as Record<string, unknown>;
+  const traceId = String(details.trace_id || ev.id || "").trim();
+  if (!traceId) return prev;
+
+  const existingIdx = prev.findIndex((t) => t.trace_id === traceId);
+  const cur: RAGTraceItem =
+    existingIdx >= 0
+      ? { ...prev[existingIdx], stages: [...prev[existingIdx].stages] }
+      : {
+          trace_id: traceId,
+          thread_id: String(details.thread_id || ""),
+          query: String(details.query || ev.summary || ""),
+          scope: String(details.scope || "all"),
+          source_kind: String(details.source_kind || (details.scope === "memory" ? "memory" : "file")),
+          status: "retrieving",
+          stages: [],
+          hit_count: 0,
+          duration_ms: null,
+          chunks: [],
+          citations: [],
+          ts: ev.ts,
+          iso_ts: ev.iso_ts,
+        };
+
+  if (ev.ts >= cur.ts) {
+    cur.ts = ev.ts;
+    cur.iso_ts = ev.iso_ts;
+  }
+  if (typeof details.query === "string" && details.query.trim()) cur.query = details.query.trim();
+  if (typeof details.scope === "string" && details.scope.trim()) cur.scope = details.scope.trim();
+  if (typeof details.source_kind === "string" && details.source_kind.trim()) cur.source_kind = details.source_kind.trim();
+  if (typeof details.thread_id === "string" && details.thread_id.trim()) cur.thread_id = details.thread_id.trim();
+  if (typeof details.duration_ms === "number" && Number.isFinite(details.duration_ms)) {
+    cur.duration_ms = Math.round(details.duration_ms);
+  }
+
+  let stage = String(details.stage || "").toLowerCase();
+  if (!stage) {
+    if (ev.topic.endsWith("retrieval_start")) stage = "retrieval_start";
+    else if (ev.topic.endsWith("chunks_fetched")) stage = "chunks_fetched";
+    else if (ev.topic.endsWith("citation_ready")) stage = "citation_ready";
+  }
+  if (stage && (RAG_STAGE_ORDER as readonly string[]).includes(stage) && !cur.stages.includes(stage)) {
+    cur.stages = RAG_STAGE_ORDER.filter((s) => cur.stages.includes(s) || s === stage);
+  }
+
+  if (Array.isArray(details.chunks) && details.chunks.length > 0) {
+    cur.chunks = (details.chunks as RAGTraceChunk[]).slice(0, 8);
+  }
+  if (typeof details.hit_count === "number" && Number.isFinite(details.hit_count)) {
+    cur.hit_count = details.hit_count;
+  } else if (cur.chunks.length > 0 && cur.hit_count === 0) {
+    cur.hit_count = cur.chunks.length;
+  }
+  if (Array.isArray(details.citations) && details.citations.length > 0) {
+    cur.citations = (details.citations as RAGCitationItem[]).slice(0, 12).map((c, i) => deriveCitationFromChunk(c, i + 1));
+  } else if (cur.citations.length === 0 && cur.chunks.length > 0) {
+    cur.citations = cur.chunks.slice(0, 12).map((c, i) => deriveCitationFromChunk(c, i + 1));
+  }
+
+  if (ev.status === "error" || Boolean(details.error)) {
+    cur.status = "error";
+  } else if (cur.stages.includes("citation_ready") || ((ev.topic === "self_rag.retrieval" || ev.topic === "chat.tool_trace") && ev.status === "ok")) {
+    cur.status = "ready";
+  } else if (cur.stages.includes("chunks_fetched")) {
+    cur.status = "fetched";
+  } else {
+    cur.status = "retrieving";
+  }
+
+  const next = existingIdx >= 0 ? [...prev.slice(0, existingIdx), cur, ...prev.slice(existingIdx + 1)] : [cur, ...prev];
+  return next.sort((a, b) => b.ts - a.ts).slice(0, 24);
+}
+
+interface RAGTracePanelProps {
+  traces: RAGTraceItem[];
+  streamState: "connecting" | "live" | "reconnecting" | "paused";
+  collapsed: boolean;
+  onToggleCollapse: () => void;
+  expandedIds: Record<string, boolean>;
+  onToggleTrace: (traceId: string) => void;
+  activeCitation: CitationPreviewState | null;
+  onOpenCitation: (citation: RAGCitationItem) => void;
+  onCloseCitation: () => void;
+  onOpenFileInCanvas: (citation: RAGCitationItem, content: string | null, relPath: string) => void;
+  onOpenMemoryJournal: () => void;
+}
+
+function RAGTracePanel({
+  traces,
+  streamState,
+  collapsed,
+  onToggleCollapse,
+  expandedIds,
+  onToggleTrace,
+  activeCitation,
+  onOpenCitation,
+  onCloseCitation,
+  onOpenFileInCanvas,
+  onOpenMemoryJournal,
+}: RAGTracePanelProps) {
+  const isActivelyRetrieving = traces.some((t) => t.status === "retrieving");
+  const chunkTotal = traces.reduce((acc, t) => acc + (t.chunks.length || t.hit_count || 0), 0);
+  const citationTotal = traces.reduce((acc, t) => acc + t.citations.length, 0);
+
+  const previewLines = (() => {
+    if (!activeCitation?.fileContent || activeCitation.citation.source_type === "memory") return [];
+    const allLines = activeCitation.fileContent.split(/\r?\n/);
+    const start = Math.max(1, Number(activeCitation.citation.start_line || 1));
+    const end = Math.max(start, Number(activeCitation.citation.end_line || start));
+    const fromIdx = Math.max(0, start - 6);
+    const toIdx = Math.min(allLines.length, end + 5);
+    return allLines.slice(fromIdx, toIdx).map((text, offset) => {
+      const lineNo = fromIdx + offset + 1;
+      return { lineNo, text, cited: lineNo >= start && lineNo <= end };
+    });
+  })();
+
+  const replayMem = activeCitation?.memoryReplay?.memory as Record<string, unknown> | undefined;
+  const replaySteps = Array.isArray(activeCitation?.memoryReplay?.reasoning_trace)
+    ? (activeCitation.memoryReplay.reasoning_trace as Array<Record<string, unknown>>)
+    : [];
+
+  return (
+    <section
+      aria-label="Live Self-RAG Trace Panel"
+      className="p-4 rounded-2xl glass-card border-amber-400/30 space-y-3 text-xs"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <button
+          type="button"
+          onClick={onToggleCollapse}
+          className="flex flex-wrap items-center gap-2 text-left hover:opacity-90 transition"
+        >
+          {collapsed ? (
+            <ChevronRight className="w-4 h-4 text-amber-300" />
+          ) : (
+            <ChevronDown className="w-4 h-4 text-amber-300" />
+          )}
+          <span
+            className={`w-2 h-2 rounded-full ${
+              isActivelyRetrieving
+                ? "bg-amber-400 animate-pulse"
+                : streamState === "live"
+                ? "bg-emerald-400 animate-pulse"
+                : "bg-[var(--text-muted)]"
+            }`}
+          />
+          <Search className="w-4 h-4 text-amber-300" />
+          <span className="font-semibold text-[var(--text-primary)]">
+            Live Self-RAG Trace &amp; Source Citations
+          </span>
+          <span
+            className={`px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+              isActivelyRetrieving
+                ? "bg-amber-500/20 text-amber-200 border-amber-400/40"
+                : streamState === "live"
+                ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
+                : "bg-[var(--bg-panel)] text-[var(--text-muted)] border-[var(--border-subtle)]"
+            }`}
+          >
+            {isActivelyRetrieving ? "STREAMING" : streamState === "live" ? "LIVE SSE" : streamState.toUpperCase()}
+          </span>
+        </button>
+        <div className="font-mono text-[10.5px] text-[var(--text-muted)]">
+          {traces.length} trace{traces.length !== 1 ? "s" : ""} • {chunkTotal} chunks • {citationTotal} citations
+        </div>
+      </div>
+
+      {!collapsed && (
+        <div className="space-y-2.5">
+          {traces.length === 0 ? (
+            <div className="p-5 rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] text-center text-[11px] text-[var(--text-muted)]">
+              Waiting for Self-RAG retrieval steps. Queries, fetched chunks with similarity scores, and clickable source citations stream here in real time.
+            </div>
+          ) : (
+            <div className="space-y-2 max-h-96 overflow-y-auto pr-1">
+              {traces.map((tr, idx) => {
+                const isExpanded = expandedIds[tr.trace_id] ?? (idx === 0 || tr.status === "retrieving");
+                const hasStart = tr.stages.includes("retrieval_start") || tr.stages.length > 0;
+                const hasChunks = tr.stages.includes("chunks_fetched") || tr.chunks.length > 0 || tr.status === "ready";
+                const hasCites = tr.stages.includes("citation_ready") || tr.citations.length > 0;
+                const isMemScope = tr.scope === "memory" || tr.source_kind === "memory";
+
+                return (
+                  <div
+                    key={tr.trace_id}
+                    className="rounded-xl bg-[var(--bg-base)] border border-[var(--border-subtle)] p-3 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-start justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => onToggleTrace(tr.trace_id)}
+                        className="flex items-center gap-1.5 text-left min-w-0 flex-1"
+                      >
+                        {isExpanded ? (
+                          <ChevronDown className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                        ) : (
+                          <ChevronRight className="w-3.5 h-3.5 text-[var(--text-muted)] shrink-0" />
+                        )}
+                        <span
+                          className={`px-1.5 py-0 rounded border text-[9.5px] font-mono shrink-0 ${
+                            isMemScope
+                              ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30"
+                              : "bg-amber-500/15 text-amber-300 border-amber-400/30"
+                          }`}
+                        >
+                          {tr.scope || "all"}
+                        </span>
+                        <span className="font-semibold text-[var(--text-primary)] truncate" title={tr.query}>
+                          {tr.query || "Self-RAG retrieval"}
+                        </span>
+                      </button>
+                      <span className="font-mono text-[10px] text-[var(--text-muted)] shrink-0">
+                        {formatActivityTime(tr.ts)}
+                      </span>
+                    </div>
+
+                    {/* 3-step lifecycle progress */}
+                    <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono">
+                      <span
+                        className={`px-2 py-0.5 rounded-full border inline-flex items-center gap-1 ${
+                          hasStart
+                            ? "bg-amber-500/10 text-amber-200 border-amber-400/30"
+                            : "bg-[var(--bg-panel)] text-[var(--text-muted)] border-[var(--border-subtle)]"
+                        }`}
+                      >
+                        {tr.status === "retrieving" ? (
+                          <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                        ) : (
+                          <Check className="w-2.5 h-2.5" />
+                        )}
+                        1. Retrieval
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full border inline-flex items-center gap-1 ${
+                          hasChunks
+                            ? "bg-cyan-500/10 text-cyan-200 border-cyan-400/30"
+                            : "bg-[var(--bg-panel)] text-[var(--text-muted)] border-[var(--border-subtle)]"
+                        }`}
+                      >
+                        {hasChunks ? <Check className="w-2.5 h-2.5" /> : <Clock className="w-2.5 h-2.5" />}
+                        2. Chunks ({tr.chunks.length || tr.hit_count}
+                        {typeof tr.duration_ms === "number" && tr.duration_ms > 0 ? ` • ${tr.duration_ms}ms` : ""})
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full border inline-flex items-center gap-1 ${
+                          hasCites
+                            ? "bg-emerald-500/10 text-emerald-200 border-emerald-400/30"
+                            : "bg-[var(--bg-panel)] text-[var(--text-muted)] border-[var(--border-subtle)]"
+                        }`}
+                      >
+                        {hasCites ? <Check className="w-2.5 h-2.5" /> : <Clock className="w-2.5 h-2.5" />}
+                        3. Citations ({tr.citations.length})
+                      </span>
+                    </div>
+
+                    {/* Clickable citation chips (always visible) */}
+                    {tr.citations.length > 0 && (
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {tr.citations.map((cit, cIdx) => {
+                          const isMem = cit.source_type === "memory";
+                          const scoreInfo = formatSimilarityScore(cit.score);
+                          const isSelected =
+                            activeCitation?.citation.citation_id === cit.citation_id &&
+                            activeCitation?.citation.label === cit.label;
+                          return (
+                            <button
+                              key={`${tr.trace_id}:cit:${cit.citation_id || cIdx}`}
+                              type="button"
+                              onClick={() => onOpenCitation(cit)}
+                              className={`px-2 py-1 rounded-lg border text-[10px] font-mono inline-flex items-center gap-1.5 transition ${
+                                isSelected
+                                  ? "ring-1 ring-[var(--accent)] border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-primary)]"
+                                  : isMem
+                                  ? "bg-emerald-500/10 hover:bg-emerald-500/20 text-emerald-200 border-emerald-400/30"
+                                  : "bg-amber-500/10 hover:bg-amber-500/20 text-amber-200 border-amber-400/30"
+                              }`}
+                            >
+                              {isMem ? <Database className="w-2.5 h-2.5" /> : <FileCode2 className="w-2.5 h-2.5" />}
+                              <span className="opacity-80">[{cit.citation_id || cIdx + 1}]</span>
+                              <span className="truncate max-w-[180px]">{cit.label || cit.file_path || "Source"}</span>
+                              {scoreInfo && <span className="opacity-85">{scoreInfo.numeric}</span>}
+                              <ExternalLink className="w-2.5 h-2.5 opacity-70" />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+
+                    {/* Expanded retrieved chunks with similarity score bars */}
+                    {isExpanded && tr.chunks.length > 0 && (
+                      <div className="space-y-1.5 pt-1.5 border-t border-[var(--border-subtle)]">
+                        {tr.chunks.map((ch, chIdx) => {
+                          const isMem = ch.source_type === "memory";
+                          const scoreInfo = formatSimilarityScore(ch.score);
+                          const label =
+                            ch.label ||
+                            (isMem
+                              ? ch.memory_id
+                                ? `Memory #${ch.memory_id} [${ch.category || "facts"}]`
+                                : `Memory [${ch.category || "memory"}]`
+                              : `${String(ch.file_path || "source").split(/[\\/]/).pop()}:${ch.start_line ?? 1}-${ch.end_line ?? ch.start_line ?? 1}`);
+                          const snippet = String(ch.snippet || ch.content || "").slice(0, 260);
+                          return (
+                            <button
+                              key={`${tr.trace_id}:ch:${chIdx}`}
+                              type="button"
+                              onClick={() => onOpenCitation(deriveCitationFromChunk(ch, chIdx + 1))}
+                              className="w-full p-2.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-amber-400/50 text-left transition space-y-1.5"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]">
+                                <span
+                                  className={`inline-flex items-center gap-1.5 truncate ${
+                                    isMem ? "text-emerald-200" : "text-amber-200"
+                                  }`}
+                                  title={ch.file_path || label}
+                                >
+                                  {isMem ? <Database className="w-3 h-3 shrink-0" /> : <FileText className="w-3 h-3 shrink-0" />}
+                                  <span className="truncate">
+                                    {label}
+                                    {ch.symbol ? ` (${ch.symbol})` : ""}
+                                  </span>
+                                </span>
+                                {scoreInfo && (
+                                  <span className="inline-flex items-center gap-2 shrink-0">
+                                    <span className="w-16 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                                      <span
+                                        className={`block h-full rounded-full ${scoreInfo.barCls}`}
+                                        style={{ width: `${scoreInfo.pct}%` }}
+                                      />
+                                    </span>
+                                    <span className={`px-1.5 py-0 rounded border text-[9.5px] ${scoreInfo.badgeCls}`}>
+                                      {scoreInfo.numeric} • {scoreInfo.pct}%
+                                    </span>
+                                  </span>
+                                )}
+                              </div>
+                              {snippet && (
+                                <pre className="text-[10px] font-mono text-[var(--text-secondary)] whitespace-pre-wrap break-words max-h-16 overflow-hidden">
+                                  {snippet}
+                                </pre>
+                              )}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+
+          {/* Inline Source Context Drawer */}
+          {activeCitation && (
+            <div className="rounded-xl bg-[var(--bg-elevated)] border border-[var(--accent)]/40 p-3 space-y-2.5">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="space-y-0.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-1.5 font-mono text-[10px]">
+                    <span className="px-1.5 py-0 rounded bg-[var(--accent-soft)] text-[var(--accent)]">
+                      [{activeCitation.citation.citation_id || "S1"}]
+                    </span>
+                    <span className="font-semibold text-[var(--text-primary)] truncate">
+                      {activeCitation.citation.label || activeCitation.citation.file_path || "Source Context"}
+                    </span>
+                    {formatSimilarityScore(activeCitation.citation.score) && (
+                      <span className="text-emerald-300">
+                        score {formatSimilarityScore(activeCitation.citation.score)?.numeric}
+                      </span>
+                    )}
+                  </div>
+                  {activeCitation.citation.file_path && (
+                    <div className="font-mono text-[10px] text-[var(--text-muted)] truncate">
+                      {activeCitation.fileRelPath || activeCitation.citation.file_path}
+                    </div>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {activeCitation.citation.source_type === "memory" ? (
+                    <button
+                      type="button"
+                      onClick={onOpenMemoryJournal}
+                      className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-emerald-200 text-[10.5px] font-medium inline-flex items-center gap-1"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      Open Memory Journal
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onOpenFileInCanvas(
+                          activeCitation.citation,
+                          activeCitation.fileContent,
+                          activeCitation.fileRelPath
+                        )
+                      }
+                      className="px-2 py-1 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 border border-amber-400/30 text-amber-200 text-[10.5px] font-medium inline-flex items-center gap-1"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      Open in Canvas
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onCloseCitation}
+                    title="Close source preview"
+                    className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {activeCitation.loading ? (
+                <div className="py-4 flex items-center justify-center gap-2 text-[11px] text-[var(--text-muted)]">
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  Loading source context...
+                </div>
+              ) : activeCitation.citation.source_type === "memory" ? (
+                <div className="space-y-2">
+                  <div className="p-2.5 rounded-lg bg-black/30 border border-white/10 space-y-1">
+                    <div className="font-mono text-[10px] text-emerald-300 flex flex-wrap gap-2">
+                      <span>{String(replayMem?.category || activeCitation.citation.category || "memory")}</span>
+                      {Boolean(replayMem?.provenance) && <span>• {String(replayMem?.provenance)}</span>}
+                      {typeof replayMem?.importance === "number" && <span>• imp {replayMem.importance}/10</span>}
+                    </div>
+                    <p className="text-[11px] text-[var(--text-primary)] leading-relaxed whitespace-pre-wrap break-words">
+                      {String(replayMem?.content || activeCitation.citation.snippet || "")}
+                    </p>
+                  </div>
+                  {replaySteps.length > 0 && (
+                    <div className="space-y-1">
+                      <div className="text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                        Reasoning Trace ({replaySteps.length})
+                      </div>
+                      {replaySteps.slice(0, 4).map((st, idx) => (
+                        <div
+                          key={idx}
+                          className="px-2 py-1 rounded bg-[var(--bg-base)] border border-[var(--border-subtle)] text-[10px] font-mono text-[var(--text-secondary)]"
+                        >
+                          <span className="text-emerald-300">{String(st.label || st.kind || "step")}:</span>{" "}
+                          {String(st.detail || "").slice(0, 160)}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                  {activeCitation.error && (
+                    <div className="text-[10px] text-[var(--text-muted)] font-mono">
+                      Showing snippet fallback ({activeCitation.error})
+                    </div>
+                  )}
+                </div>
+              ) : previewLines.length > 0 ? (
+                <pre className="p-2.5 rounded-lg bg-black/40 border border-white/10 overflow-x-auto font-mono text-[10px] max-h-56">
+                  {previewLines.map((ln) => (
+                    <div
+                      key={ln.lineNo}
+                      className={`flex gap-3 px-1 rounded ${
+                        ln.cited ? "bg-amber-500/20 text-amber-100" : "text-[var(--text-secondary)]"
+                      }`}
+                    >
+                      <span className="w-8 text-right select-none text-[var(--text-muted)] shrink-0">
+                        {ln.lineNo}
+                      </span>
+                      <span className="whitespace-pre">{ln.text}</span>
+                    </div>
+                  ))}
+                </pre>
+              ) : (
+                <div className="space-y-1">
+                  <pre className="p-2.5 rounded-lg bg-black/40 border border-white/10 overflow-x-auto font-mono text-[10px] text-[var(--text-secondary)] whitespace-pre-wrap break-words max-h-48">
+                    {activeCitation.citation.snippet || activeCitation.citation.content || "No snippet available."}
+                  </pre>
+                  {activeCitation.error && (
+                    <div className="text-[10px] text-[var(--text-muted)] font-mono">
+                      Showing retrieved snippet ({activeCitation.error})
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
 }
 
 const ACTIVITY_CATEGORY_META: Record<
@@ -106,6 +718,24 @@ export function CommandCenterView() {
   const [feedPaused, setFeedPaused] = useState(false);
   const [liveSelfRag, setLiveSelfRag] = useState<Record<string, unknown> | null>(null);
   const [brainStats, setBrainStats] = useState<Record<string, number> | null>(null);
+  const [ragTraces, setRagTraces] = useState<RAGTraceItem[]>([]);
+  const [ragPanelCollapsed, setRagPanelCollapsed] = useState(false);
+  const [expandedTraceIds, setExpandedTraceIds] = useState<Record<string, boolean>>({});
+  const [activeCitation, setActiveCitation] = useState<CitationPreviewState | null>(null);
+
+  const hydrateRagTracesFromSnapshot = useCallback((snap: ActivitySnapshotPayload) => {
+    if (Array.isArray(snap.rag_traces)) {
+      setRagTraces(snap.rag_traces);
+      return;
+    }
+    if (Array.isArray(snap.events)) {
+      let next: RAGTraceItem[] = [];
+      for (const ev of snap.events) {
+        next = applyActivityEventToRagTraces(next, ev);
+      }
+      setRagTraces(next);
+    }
+  }, []);
 
   const fetchActivitySnapshot = useCallback(async () => {
     try {
@@ -115,10 +745,11 @@ export function CommandCenterView() {
       if (Array.isArray(snap.events)) setActivityEvents(snap.events);
       if (snap.self_rag && typeof snap.self_rag === "object") setLiveSelfRag(snap.self_rag);
       if (snap.brain_stats && typeof snap.brain_stats === "object") setBrainStats(snap.brain_stats);
+      hydrateRagTracesFromSnapshot(snap);
     } catch {
       // ignore transient fetch errors
     }
-  }, []);
+  }, [hydrateRagTracesFromSnapshot]);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -179,6 +810,7 @@ export function CommandCenterView() {
         if (Array.isArray(snap.events)) setActivityEvents(snap.events);
         if (snap.self_rag && typeof snap.self_rag === "object") setLiveSelfRag(snap.self_rag);
         if (snap.brain_stats && typeof snap.brain_stats === "object") setBrainStats(snap.brain_stats);
+        hydrateRagTracesFromSnapshot(snap);
         setStreamState("live");
       } catch {
         // ignore malformed snapshot
@@ -199,6 +831,15 @@ export function CommandCenterView() {
           }
           return [item, ...prev].slice(0, 80);
         });
+        if (item.category === "self_rag" && item.topic !== "indexer.progress") {
+          setRagTraces((prev) => applyActivityEventToRagTraces(prev, item));
+          const details = (item.details || {}) as Record<string, unknown>;
+          const tid = String(details.trace_id || item.id || "").trim();
+          const stg = String(details.stage || "").toLowerCase();
+          if (tid && (stg === "retrieval_start" || stg === "chunks_fetched" || item.topic.endsWith("retrieval_start") || item.topic.endsWith("chunks_fetched"))) {
+            setExpandedTraceIds((prev) => (prev[tid] === false ? prev : { ...prev, [tid]: true }));
+          }
+        }
         setStreamState("live");
       } catch {
         // ignore malformed event
@@ -222,7 +863,94 @@ export function CommandCenterView() {
       es.removeEventListener("activity", onActivity as EventListener);
       es.close();
     };
-  }, [feedPaused, fetchActivitySnapshot]);
+  }, [feedPaused, fetchActivitySnapshot, hydrateRagTracesFromSnapshot]);
+
+  const handleOpenCitation = useCallback(
+    async (citation: RAGCitationItem) => {
+      setRagPanelCollapsed(false);
+      setActiveCitation({
+        citation,
+        loading: true,
+        error: null,
+        fileContent: null,
+        fileRelPath: "",
+        memoryReplay: null,
+      });
+      if (citation.source_type === "memory") {
+        const mid = citation.memory_id;
+        if (mid === undefined || mid === null || !Number.isFinite(Number(mid)) || Number(mid) <= 0) {
+          setActiveCitation((prev) =>
+            prev && prev.citation === citation ? { ...prev, loading: false, error: "no memory ID" } : prev
+          );
+          return;
+        }
+        try {
+          const res = await fetch(`/api/memory/replay/${encodeURIComponent(String(mid))}`);
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          const payload = (await res.json()) as Record<string, unknown>;
+          setActiveCitation((prev) =>
+            prev && prev.citation === citation ? { ...prev, loading: false, memoryReplay: payload } : prev
+          );
+        } catch (err) {
+          setActiveCitation((prev) =>
+            prev && prev.citation === citation
+              ? { ...prev, loading: false, error: err instanceof Error ? err.message : "memory unavailable" }
+              : prev
+          );
+        }
+        return;
+      }
+
+      const fp = String(citation.file_path || "").trim();
+      if (!fp) {
+        setActiveCitation((prev) =>
+          prev && prev.citation === citation ? { ...prev, loading: false, error: "no file path" } : prev
+        );
+        return;
+      }
+      try {
+        const res = await api.workspaceFile(fp, activeWorkspace);
+        if (!res.exists) {
+          setActiveCitation((prev) =>
+            prev && prev.citation === citation ? { ...prev, loading: false, error: "file not found in workspace" } : prev
+          );
+          return;
+        }
+        setActiveCitation((prev) =>
+          prev && prev.citation === citation
+            ? { ...prev, loading: false, fileContent: res.content || "", fileRelPath: res.rel_path || fp }
+            : prev
+        );
+      } catch (err) {
+        setActiveCitation((prev) =>
+          prev && prev.citation === citation
+            ? { ...prev, loading: false, error: err instanceof Error ? err.message : "outside workspace" }
+            : prev
+        );
+      }
+    },
+    [activeWorkspace]
+  );
+
+  const handleOpenFileInCanvas = useCallback(
+    (citation: RAGCitationItem, content: string | null, relPath: string) => {
+      const fp = relPath || String(citation.file_path || "source.txt");
+      const lang = extToArtifactLang(fp);
+      setNav("chat");
+      openArtifact(
+        {
+          id: `rag:${fp}:${citation.start_line ?? 1}`,
+          kind: lang === "html" ? "html" : lang === "markdown" ? "markdown" : "code",
+          title: fp.split(/[\\/]/).pop() || fp,
+          language: lang,
+          file_path: fp,
+          content: content !== null ? content : String(citation.snippet || citation.content || ""),
+        },
+        "code"
+      );
+    },
+    [openArtifact, setNav]
+  );
 
   const activeMissions = (data?.missions || []).filter((m) => String(m.status).toLowerCase() === "active").length;
   const forgedCount = (data?.forged_tools || []).length;
@@ -554,6 +1282,26 @@ export function CommandCenterView() {
           })}
         </section>
 
+        {/* Live Self-RAG Trace & Source Citations Panel */}
+        <RAGTracePanel
+          traces={ragTraces}
+          streamState={streamState}
+          collapsed={ragPanelCollapsed}
+          onToggleCollapse={() => setRagPanelCollapsed((c) => !c)}
+          expandedIds={expandedTraceIds}
+          onToggleTrace={(tid) =>
+            setExpandedTraceIds((prev) => ({
+              ...prev,
+              [tid]: !(prev[tid] ?? true),
+            }))
+          }
+          activeCitation={activeCitation}
+          onOpenCitation={(cit) => void handleOpenCitation(cit)}
+          onCloseCitation={() => setActiveCitation(null)}
+          onOpenFileInCanvas={handleOpenFileInCanvas}
+          onOpenMemoryJournal={() => setNav("memory")}
+        />
+
         {/* Live Self-RAG & Activity Feed (Event-Driven SSE) */}
         <section
           aria-label="Live Self-RAG and Activity Feed"
@@ -748,9 +1496,13 @@ export function CommandCenterView() {
                         const score = typeof ch.score === "number" ? ch.score.toFixed(3) : "";
                         const snippet = String(ch.snippet || ch.content || "").slice(0, 260);
                         return (
-                          <div
+                          <button
                             key={`${fp}:${String(sl)}:${idx}`}
-                            className="p-2 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] space-y-1"
+                            type="button"
+                            onClick={() =>
+                              void handleOpenCitation(deriveCitationFromChunk(ch as RAGTraceChunk, idx + 1))
+                            }
+                            className="w-full p-2 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-amber-400/50 text-left transition space-y-1"
                           >
                             <div className="flex items-center justify-between gap-2 font-mono text-[9.5px]">
                               <span className="text-amber-200 truncate" title={fp}>
@@ -764,7 +1516,7 @@ export function CommandCenterView() {
                                 {snippet}
                               </pre>
                             )}
-                          </div>
+                          </button>
                         );
                       })}
                     </div>
