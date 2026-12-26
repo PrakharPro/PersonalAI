@@ -19,6 +19,7 @@ from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from core.cognition import compute_escalator, failure_autopsy
 from core.cognition.belief_ledger_synapse import BeliefLedgerSynapse
+from core.synapses.celestia_reasoner_cognition_synapse import CelestiaReasonerCognitionSynapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_reasoner")
@@ -264,6 +265,7 @@ class CelestiaReasoner:
         belief_db_path: Path | str | None = None,
         belief_ledger: BeliefLedgerSynapse | None = None,
         autopsy_engine: failure_autopsy.FailureAutopsyEngine | None = None,
+        cognition_synapse: CelestiaReasonerCognitionSynapse | None = None,
     ) -> None:
         self._trees_path = Path(trees_path)
         self._brain = brain
@@ -282,6 +284,11 @@ class CelestiaReasoner:
             belief_ledger if belief_ledger is not None else BeliefLedgerSynapse(belief_graph=self._belief_graph)
         )
         self._autopsy = autopsy_engine if autopsy_engine is not None else failure_autopsy.FailureAutopsyEngine()
+        self._cognition_synapse = (
+            cognition_synapse
+            if cognition_synapse is not None
+            else CelestiaReasonerCognitionSynapse(escalator=escalator)
+        )
         self._captured_tool_errors: list[dict[str, Any]] = []
         self._runs: list[dict[str, Any]] = []
         self._load()
@@ -293,6 +300,10 @@ class CelestiaReasoner:
     @property
     def belief_ledger(self) -> BeliefLedgerSynapse:
         return self._belief_ledger
+
+    @property
+    def cognition_synapse(self) -> CelestiaReasonerCognitionSynapse:
+        return self._cognition_synapse
 
     def resolve_compute_plan(
         self,
@@ -307,26 +318,56 @@ class CelestiaReasoner:
         problem: str = "",
         workspace_path: str | Path | None = None,
         hypotheses: Sequence[Mapping[str, Any]] | None = None,
+        draft_text: str = "",
+        task_kind: str = "coding",
+        error_streak: int = 0,
+        failure_rate: float = 0.0,
+        failure_samples: int = 0,
+        record_voi: bool = True,
+        escalator: compute_escalator.ComputeEscalator | None = None,
     ) -> dict[str, Any]:
-        """Resolve compute plan, distill tool errors, and register AST call-graph belief edges."""
-        plan = resolve_compute_plan(
-            compute_gear=compute_gear,
-            route_recommendation=route_recommendation,
-            branches=branches,
-            depth=depth,
-            verify_code=verify_code,
-        )
+        """Resolve compute plan, run entropy-gated escalation/verification, distill errors, and register belief edges."""
         pending_errors: list[Mapping[str, Any] | str] = list(self._captured_tool_errors)
         self._captured_tool_errors.clear()
         if tool_errors:
             pending_errors.extend(tool_errors)
+        ws_root = Path(workspace_path) if workspace_path else PROJECT_ROOT
+        cognition = self._cognition_synapse.maybe_escalate_and_verify(
+            problem=str(problem or ""),
+            draft_text=draft_text,
+            task_kind=task_kind,
+            error_streak=max(int(error_streak or 0), len(pending_errors)),
+            failure_rate=failure_rate,
+            failure_samples=failure_samples,
+            explicit_gear=compute_gear,
+            route_recommendation=route_recommendation,
+            repo_root=ws_root,
+            escalator=escalator if escalator is not None else self._escalator,
+            record_voi=record_voi,
+        )
+        eff_compute_gear = compute_gear
+        eff_route_rec = route_recommendation
+        if compute_gear is None and route_recommendation is None and str(problem or "").strip():
+            eff_compute_gear = cognition.gear
+            eff_route_rec = {
+                "compute_escalation": {
+                    "gear": cognition.gear,
+                    "celestia_params": cognition.celestia_params,
+                }
+            }
+        plan = resolve_compute_plan(
+            compute_gear=eff_compute_gear,
+            route_recommendation=eff_route_rec,
+            branches=branches,
+            depth=depth,
+            verify_code=verify_code,
+        )
         autopsy = failure_autopsy.analyze_and_score_rules(
             tool_errors=pending_errors,
             engine=self._autopsy,
             mark_injected=mark_rules_injected,
         )
         belief_ledger = self._belief_ledger
-        ws_root = Path(workspace_path) if workspace_path else PROJECT_ROOT
         eff_topic = str(problem or f"compute_plan:{plan['gear']}").strip()
         ast_edges: list[dict[str, Any]] = []
         if hypotheses:
@@ -359,6 +400,11 @@ class CelestiaReasoner:
         plan["pruned_rules"] = autopsy["pruned_rules"]
         plan["avoidance_prompt_block"] = autopsy["prompt_block"]
         plan["ast_belief_edges"] = ast_edges
+        plan["entropy"] = cognition.entropy
+        plan["adjusted_draft"] = cognition.adjusted_draft
+        plan["claim_verification_passed"] = cognition.falsified_claims == 0
+        plan["claim_summary"] = cognition.claim_summary
+        plan["cognition_verification"] = cognition.to_dict()
         return plan
 
     def _load(self) -> None:
@@ -515,6 +561,8 @@ class CelestiaReasoner:
             mark_rules_injected=True,
             problem=clean_problem,
             workspace_path=workspace_path,
+            escalator=escalator,
+            record_voi=False,
         )
         avoidance_rules = plan["avoidance_rules"]
         avoidance_block = plan["avoidance_prompt_block"]
@@ -641,13 +689,31 @@ class CelestiaReasoner:
                 {"run_id": eff_run_id, "phase": "refined", "depth": cur_d, "winner_id": best_node["id"], "nodes": list(nodes)},
             )
 
+        eff_escalator = escalator if escalator is not None else self._escalator
+        eff_gear = plan["gear"]
+        claim_ver = self._cognition_synapse.maybe_escalate_and_verify(
+            problem=clean_problem,
+            draft_text=best_node["proposal"],
+            explicit_gear=eff_gear,
+            repo_root=eff_ws or PROJECT_ROOT,
+            escalator=eff_escalator,
+            record_voi=False,
+        )
+        claim_ver_passed = claim_ver.falsified_claims == 0
+        final_proposal = (
+            claim_ver.adjusted_draft
+            if (not claim_ver_passed or claim_ver.draft_mutated)
+            else best_node["proposal"]
+        )
         confidence = max(10, min(100, int(round(best_node["score"]))))
         synthesis_md = (
             f"### Winning Branch: {best_node['title']} (`{best_node['id']}`, score {best_node['score']}/100)\n\n"
-            f"{best_node['proposal']}"
+            f"{final_proposal}"
         )
         if best_node["verification_ok"] is True:
             synthesis_md += f"\n\n**Verified Python Probe:** Passed (`{best_node['verification_output'][:200]}`)"
+        if claim_ver.draft_verified and claim_ver.claim_summary:
+            synthesis_md += f"\n\n**Claim Verification:** {claim_ver.claim_summary}"
 
         html_report = _render_reasoning_tree_html(
             problem=clean_problem,
@@ -681,16 +747,18 @@ class CelestiaReasoner:
             (best_node["id"] != baseline["id"])
             or (best_node["verification_ok"] is True and baseline["verification_ok"] is not True)
             or (best_node["score"] > baseline["score"] + 1.0)
+            or claim_ver.draft_mutated
         )
-        eff_escalator = escalator if escalator is not None else self._escalator
-        eff_gear = plan["gear"]
-        if eff_escalator is not None or raw_gear in ("verify", "branch_and_critic") or route_recommendation is not None:
+        if eff_escalator is not None or eff_gear in ("verify", "branch_and_critic") or route_recommendation is not None:
             compute_escalator.record_voi_outcome(
                 eff_gear,
                 flipped=voi_flipped,
                 task_kind="reasoning",
                 latency_ms=duration_ms,
-                note=f"winner={best_node['id']}",
+                note=(
+                    f"winner={best_node['id']} entropy={plan['entropy']:.3f} "
+                    f"gear={eff_gear} falsified={claim_ver.falsified_claims}"
+                ),
                 escalator=eff_escalator,
             )
 
@@ -735,6 +803,9 @@ class CelestiaReasoner:
             "created_at": time.time(),
             "belief_ledger": belief_ledger,
             "ast_belief_edges": ast_summary["edges"],
+            "claim_verification_passed": claim_ver_passed,
+            "adjusted_draft": final_proposal,
+            "claim_verification": claim_ver.to_dict(),
         }
         self._runs.append(result)
         self._runs = self._runs[-self._max_history :]
