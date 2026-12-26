@@ -16,7 +16,7 @@ import {
 export const CELESTIA_LAYOUT_STORAGE_KEY = "kiri_celestia_workspace_v1";
 
 const VALID_PRESETS = new Set<CelestiaLayoutPreset>(["focus", "command", "telemetry"]);
-const VALID_INSPECTOR_TABS = new Set<CelestiaInspectorTab>(["detail", "chamber", "oversight", "artifact"]);
+const VALID_INSPECTOR_TABS = new Set<CelestiaInspectorTab>(["detail", "browse", "chamber", "oversight", "artifact"]);
 const VALID_DRAWER_TABS = new Set<CelestiaDrawerTab>(["operations", "events", "audit"]);
 const VALID_SPLIT_KINDS = new Set<CelestiaSplitKind>(["none", "chamber", "decree", "conclave", "tot", "arena"]);
 const VALID_OVERRIDES = new Set<CelestiaLeftDockOverride>(["auto", "compact", "expanded"]);
@@ -431,6 +431,16 @@ export const useCelestiaLayoutStore = create<CelestiaLayoutStore>((set, get) => 
         : {}),
     }));
     if (openInspector && !isMobile) writePrefs(extractPrefs(get()), true);
+  },
+
+  openShadeBrowser: () => {
+    const isMobile = typeof window !== "undefined" && window.innerWidth < 1024;
+    set({
+      rightInspectorTab: "browse",
+      rightInspectorOpen: true,
+      mobileRightDrawerOpen: isMobile,
+    });
+    if (!isMobile) writePrefs(extractPrefs(get()), true);
   },
 
   selectEvolverDomain: (domain, openInspector = false) => {

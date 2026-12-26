@@ -5,6 +5,7 @@ import {
   MessageSquare,
   Pin,
   PinOff,
+  Search,
   Shield,
   SlidersHorizontal,
   X,
@@ -14,6 +15,7 @@ import { MarkdownRenderer } from "../MarkdownRenderer";
 import { useCelestiaLayoutStore } from "./celestiaLayoutStore";
 import { ConclaveMetaInspector } from "./modules/ConclaveMetaInspector";
 import { EvolverLineageInspector } from "./modules/EvolverWorkspace";
+import { ShadeAttributeBrowser } from "./modules/ShadeAttributeBrowser";
 import { ShadeDetailInspector } from "./modules/ShadeDetailInspector";
 import { TreeBranchInspector } from "./modules/TreeBranchInspector";
 import { OversightBlackboardPane } from "./OversightBlackboardPane";
@@ -47,6 +49,7 @@ export function CelestiaInspectorDock({ width, isMobileDrawer = false }: Celesti
   const toggleRightInspectorPin = useCelestiaLayoutStore((s) => s.toggleRightInspectorPin);
   const setRightInspectorOpen = useCelestiaLayoutStore((s) => s.setRightInspectorOpen);
   const setDetailFocus = useCelestiaLayoutStore((s) => s.setDetailFocus);
+  const selectShade = useCelestiaLayoutStore((s) => s.selectShade);
   const pinSplit = useCelestiaLayoutStore((s) => s.pinSplit);
   const setMobileRightDrawerOpen = useCelestiaLayoutStore((s) => s.setMobileRightDrawerOpen);
 
@@ -63,6 +66,7 @@ export function CelestiaInspectorDock({ width, isMobileDrawer = false }: Celesti
     dot?: boolean;
   }> = [
     { id: "detail", label: "Detail", icon: SlidersHorizontal },
+    { id: "browse", label: "Browse", icon: Search },
     { id: "chamber", label: "Chamber", icon: MessageSquare, dot: chamberBusy },
     { id: "oversight", label: "Oversight", icon: Shield, dot: hasOversightBadge },
     { id: "artifact", label: "Report", icon: FileCode2, dot: Boolean(artifactPreview) },
@@ -79,7 +83,7 @@ export function CelestiaInspectorDock({ width, isMobileDrawer = false }: Celesti
   };
 
   const effectiveWidth = isMobileDrawer ? 380 : width;
-  const showTabIcons = effectiveWidth >= 368;
+  const showTabIcons = effectiveWidth >= 420;
 
   return (
     <aside
@@ -110,6 +114,8 @@ export function CelestiaInspectorDock({ width, isMobileDrawer = false }: Celesti
                 key={t.id}
                 type="button"
                 role="tab"
+                data-inspector-tab={t.id}
+                title={t.id === "browse" ? "Browse & filter shade attributes" : t.label}
                 aria-selected={active}
                 onClick={() => setRightInspectorTab(t.id, true)}
                 className={`relative h-7 rounded-[var(--cel-r-control)] text-[11px] font-medium inline-flex items-center gap-1 transition whitespace-nowrap shrink-0 ${
@@ -220,6 +226,17 @@ export function CelestiaInspectorDock({ width, isMobileDrawer = false }: Celesti
               )}
             </div>
           </div>
+        )}
+
+        {inspectorTab === "browse" && (
+          <ShadeAttributeBrowser
+            selectedShadeId={selectedShadeId}
+            onSelectShade={(shadeId) => selectShade(shadeId, false)}
+            onOpenDetail={(shadeId) => {
+              selectShade(shadeId, true);
+              setRightInspectorTab("detail", true);
+            }}
+          />
         )}
 
         {inspectorTab === "chamber" && (
