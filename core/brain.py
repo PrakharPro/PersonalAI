@@ -1307,6 +1307,10 @@ class BrainConfig:
     rag_cache_max_entries: int = 128
     rag_cache_ttl_s: float = 300.0
     rag_cache_similarity_threshold: float = 0.85
+    rag_cache_warmup_enabled: bool = True
+    rag_cache_warmup_max_intents: int = 8
+    rag_cache_warmup_top_k: int = 5
+    rag_cache_warmup_timeout_s: float = 15.0
 
     @classmethod
     def from_mapping(
@@ -1462,6 +1466,10 @@ class BrainConfig:
             rag_cache_max_entries=_parse_clamped_int(raw.get("rag_cache_max_entries"), 128, min_val=0, max_val=4096),
             rag_cache_ttl_s=_parse_finite_float(raw.get("rag_cache_ttl_s"), 300.0, min_val=0.0),
             rag_cache_similarity_threshold=_parse_finite_float(raw.get("rag_cache_similarity_threshold"), 0.85, min_val=0.0, max_val=1.0),
+            rag_cache_warmup_enabled=bool(raw.get("rag_cache_warmup_enabled", True)),
+            rag_cache_warmup_max_intents=_parse_clamped_int(raw.get("rag_cache_warmup_max_intents"), 8, min_val=0, max_val=64),
+            rag_cache_warmup_top_k=_parse_clamped_int(raw.get("rag_cache_warmup_top_k"), 5, min_val=1, max_val=20),
+            rag_cache_warmup_timeout_s=_parse_finite_float(raw.get("rag_cache_warmup_timeout_s"), 15.0, min_val=0.1),
         )
 
 
@@ -2747,6 +2755,29 @@ class HybridContextCache:
         with self._lock:
             return self._evict_expired_locked(float(self._clock()))
 
+    def has_exact(
+        self,
+        query: str,
+        *,
+        scope: str = "all",
+        workspace_path: str | Path | None = None,
+        top_k: int = 5,
+        index_version: int = 0,
+    ) -> bool:
+        """Non-counting exact presence check so warmup skips existing entries without affecting hit stats."""
+        norm_q = _normalize_context_cache_query(query)
+        if not norm_q or self._max_entries <= 0:
+            return False
+        norm_scope = str(scope or "all").strip().lower() or "all"
+        norm_ws = _normalize_context_cache_workspace(workspace_path)
+        ver = int(index_version)
+        eff_k = max(1, int(top_k))
+        exact_key = (norm_scope, norm_ws, ver, norm_q)
+        with self._lock:
+            self._evict_expired_locked(float(self._clock()))
+            entry = self._entries.get(exact_key)
+            return entry is not None and entry.top_k >= eff_k
+
     def lookup(
         self,
         query: str,
@@ -2959,6 +2990,128 @@ class HybridContextCache:
             }
 
 
+@dataclass(frozen=True, slots=True)
+class WarmupIntent:
+    """Ranked semantic cache warmup query derived from User Twin rules or recent episodic memory."""
+
+    query: str
+    source: str
+    category: str
+    score: float
+
+
+def _extract_first_text(mapping: Mapping[str, Any], keys: Sequence[str], *, max_len: int = 180) -> str:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, str):
+            clean = _sanitize_single_line_untrusted(val, max_len=max_len).lstrip("-•* \t").strip()
+            if clean:
+                return clean
+    return ""
+
+
+def extract_warmup_intents(
+    user_twin_rules: Sequence[Any] | Mapping[str, Any] = (),
+    recent_episodic: Sequence[Any] = (),
+    *,
+    max_intents: int = 8,
+) -> list[WarmupIntent]:
+    """Deterministically rank and deduplicate likely-needed RAG intents for cold-start cache warmup."""
+    eff_max = max(0, int(max_intents))
+    if eff_max == 0:
+        return []
+
+    raw_rules: Sequence[Any] = ()
+    if isinstance(user_twin_rules, Mapping):
+        nested = user_twin_rules.get("rules")
+        if isinstance(nested, Sequence) and not isinstance(nested, (str, bytes)):
+            raw_rules = nested
+    elif isinstance(user_twin_rules, Sequence) and not isinstance(user_twin_rules, (str, bytes)):
+        raw_rules = user_twin_rules
+
+    candidates: list[tuple[WarmupIntent, int, str]] = []
+    order = 0
+
+    for idx, item in enumerate(raw_rules):
+        pinned = False
+        weight = 0.85
+        confirmations = 0
+        category = "user_twin"
+        raw_text = ""
+        if isinstance(item, str):
+            raw_text = item
+        elif isinstance(item, Mapping):
+            raw_text = _extract_first_text(item, ("text", "rule", "content", "query", "intent"), max_len=180)
+            pinned = bool(item.get("pinned", False))
+            weight = _parse_finite_float(item.get("effective_weight", item.get("weight")), 0.72, min_val=0.0, max_val=2.0)
+            confirmations = _parse_clamped_int(item.get("confirmations"), 0, min_val=0, max_val=50)
+            category = str(item.get("domain") or "user_twin").strip() or "user_twin"
+        clean = _sanitize_single_line_untrusted(raw_text, max_len=180).lstrip("-•* \t").strip()
+        if len(clean) < 3:
+            continue
+        score = (1.2 if pinned else 0.0) + weight + min(0.25, 0.05 * confirmations) - idx * 0.01
+        norm_q = _normalize_context_cache_query(clean)
+        if norm_q:
+            candidates.append((WarmupIntent(query=clean, source="user_twin", category=category, score=round(score, 4)), order, norm_q))
+            order += 1
+
+    raw_ep: Sequence[Any] = (
+        recent_episodic
+        if isinstance(recent_episodic, Sequence) and not isinstance(recent_episodic, (str, bytes))
+        else ()
+    )
+    for idx, item in enumerate(raw_ep):
+        sub_cands: list[tuple[str, str, float]] = []
+        if isinstance(item, str):
+            clean = _sanitize_single_line_untrusted(item, max_len=180).lstrip("-•* \t").strip()
+            if len(clean) >= 3:
+                sub_cands.append((clean, "episodic", 0.0))
+        elif isinstance(item, Mapping):
+            prio = _parse_finite_float(item.get("priority"), 0.0, min_val=0.0, max_val=10.0)
+            imp = _parse_finite_float(item.get("importance"), 0.0, min_val=0.0, max_val=10.0)
+            tension = _parse_finite_float(item.get("unresolved_tension"), 0.0, min_val=0.0, max_val=1.0)
+            prio_bonus = min(0.35, max(0.0, min(0.25, prio * 0.025) + min(0.25, imp * 0.025) + min(0.2, tension * 0.2)))
+            cat = str(item.get("category") or item.get("action_type") or item.get("source_type") or "episodic").strip() or "episodic"
+            raw_highlights = item.get("highlights")
+            highlight_added = 0
+            if isinstance(raw_highlights, Sequence) and not isinstance(raw_highlights, (str, bytes)):
+                for hl in raw_highlights:
+                    if highlight_added >= 2:
+                        break
+                    hl_clean = _sanitize_single_line_untrusted(hl, max_len=180).lstrip("-•* \t").strip()
+                    if len(hl_clean) >= 3:
+                        sub_cands.append((hl_clean, cat, prio_bonus))
+                        highlight_added += 1
+            topic_s = _extract_first_text(item, ("topic",), max_len=100)
+            ctx_s = _extract_first_text(item, ("context_summary",), max_len=160)
+            primary = ""
+            if topic_s and ctx_s:
+                combined = ctx_s if topic_s.casefold() in ctx_s.casefold() else f"{topic_s}: {ctx_s}"
+                primary = _sanitize_single_line_untrusted(combined, max_len=180)
+            else:
+                primary = topic_s or ctx_s or _extract_first_text(
+                    item, ("query", "summary", "title", "content", "entry_text"), max_len=180
+                )
+            if len(primary) >= 3:
+                entry_penalty = -0.08 if highlight_added > 0 else 0.0
+                sub_cands.append((primary, cat, prio_bonus + entry_penalty))
+        for sub_idx, (clean, cat, bonus) in enumerate(sub_cands):
+            score = 1.05 + bonus - idx * 0.03 - sub_idx * 0.02
+            norm_q = _normalize_context_cache_query(clean)
+            if norm_q:
+                candidates.append((WarmupIntent(query=clean, source="episodic", category=cat, score=round(score, 4)), order, norm_q))
+                order += 1
+
+    best_by_norm: dict[str, tuple[WarmupIntent, int]] = {}
+    for intent_obj, ord_idx, norm_q in candidates:
+        prev = best_by_norm.get(norm_q)
+        if prev is None or (intent_obj.score, -ord_idx) > (prev[0].score, -prev[1]):
+            best_by_norm[norm_q] = (intent_obj, ord_idx)
+
+    ranked = sorted(best_by_norm.items(), key=lambda kv: (-kv[1][0].score, kv[1][1], kv[0]))
+    return [intent_obj for _norm, (intent_obj, _ord) in ranked[:eff_max]]
+
+
 class HybridBrain:
     """Native-streaming multi-provider brain with tool-trajectory memory, parallel DAG tool execution, and rolling compaction."""
 
@@ -3035,6 +3188,24 @@ class HybridBrain:
                 monotonic_clock=self._monotonic_clock,
             )
         )
+        self._warmup_lock = threading.RLock()
+        _warmup_enabled = bool(
+            self.config.rag_cache_enabled
+            and self.config.rag_cache_warmup_enabled
+            and self._context_cache.max_entries > 0
+        )
+        self._warmup_state: str = "idle" if _warmup_enabled else "disabled"
+        self._warmup_ready: bool = False
+        self._warmup_in_progress: bool = False
+        self._warmup_total_intents: int = 0
+        self._warmup_processed_intents: int = 0
+        self._warmup_populated_count: int = 0
+        self._warmup_skipped_count: int = 0
+        self._warmup_failed_count: int = 0
+        self._warmup_duration_ms: int = 0
+        self._warmup_last_error: str = ""
+        self._warmup_intents: tuple[str, ...] = ()
+        self._warmup_task: asyncio.Task[Any] | None = None
         self._last_effort_used: str = ""
         self._last_tokens: tuple[int, int, int] = (0, 0, 0)
         self._pantheon_hp: Any = None
@@ -3086,6 +3257,8 @@ class HybridBrain:
             "rag_cache_exact_hits": 0,
             "rag_cache_semantic_hits": 0,
             "rag_cache_misses": 0,
+            "rag_cache_warmup_runs": 0,
+            "rag_cache_warmup_entries": 0,
         }
 
     def __repr__(self) -> str:
@@ -3195,6 +3368,239 @@ class HybridBrain:
                 embedder=idx_embedder,
             )
         return hits, miss
+
+    def get_warmup_status(self) -> dict[str, Any]:
+        """Return snapshot of semantic cache warmup readiness and cache hit statistics."""
+        cache_stats = self._context_cache.get_stats()
+        enabled = bool(
+            self.config.rag_cache_enabled
+            and self.config.rag_cache_warmup_enabled
+            and self._context_cache.max_entries > 0
+        )
+        with self._warmup_lock:
+            return {
+                "ok": True,
+                "status": self._warmup_state if enabled else "disabled",
+                "ready": bool(self._warmup_ready) if enabled else False,
+                "warming": bool(self._warmup_in_progress),
+                "enabled": enabled,
+                "cached_count": int(cache_stats["entries"]),
+                "max_entries": int(cache_stats["max_entries"]),
+                "populated_count": int(self._warmup_populated_count),
+                "total_intents": int(self._warmup_total_intents),
+                "processed_intents": int(self._warmup_processed_intents),
+                "skipped_count": int(self._warmup_skipped_count),
+                "failed_count": int(self._warmup_failed_count),
+                "duration_ms": int(self._warmup_duration_ms),
+                "hit_rate": float(cache_stats["hit_rate"]),
+                "exact_hits": int(cache_stats["exact_hits"]),
+                "semantic_hits": int(cache_stats["semantic_hits"]),
+                "hits": int(cache_stats["hits"]),
+                "misses": int(cache_stats["misses"]),
+                "last_error": str(self._warmup_last_error),
+                "intents": list(self._warmup_intents),
+            }
+
+    @staticmethod
+    def _emit_warmup_event(bus: Any, topic: str, payload: Mapping[str, Any]) -> None:
+        if bus is None or not hasattr(bus, "emit_nowait"):
+            return
+        try:
+            from core.bus import Event, Priority
+
+            bus.emit_nowait(Event(topic=topic, payload=dict(payload), source="brain", priority=Priority.LOW))
+        except Exception:
+            pass
+
+    async def prefetch_warmup(
+        self,
+        user_twin_rules: Sequence[Any] | Mapping[str, Any] = (),
+        recent_episodic: Sequence[Any] = (),
+        *,
+        indexer: Any = None,
+        scope: str = "workspace",
+        scopes: Sequence[str] | None = None,
+        workspace_path: str | Path | None = None,
+        top_k: int | None = None,
+        max_intents: int | None = None,
+        embedder: Any = None,
+        ttl_s: float | None = None,
+        fallback_chunks_builder: Callable[[str], Sequence[Mapping[str, Any]]] | None = None,
+        bus: Any = None,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Prefetch top-N likely query intents into HybridContextCache to eliminate cold-start RAG latency."""
+        if not (
+            self.config.rag_cache_enabled
+            and self.config.rag_cache_warmup_enabled
+            and self._context_cache.max_entries > 0
+        ):
+            with self._warmup_lock:
+                self._warmup_state = "disabled"
+                self._warmup_ready = False
+                self._warmup_in_progress = False
+            return self.get_warmup_status()
+
+        with self._warmup_lock:
+            if self._warmup_in_progress and not force:
+                return self.get_warmup_status()
+
+        raw_cap = self.config.rag_cache_warmup_max_intents if max_intents is None else max(0, int(max_intents))
+        eff_cap = min(raw_cap, self._context_cache.max_entries)
+        raw_intents = extract_warmup_intents(user_twin_rules, recent_episodic, max_intents=eff_cap)
+        intents = [
+            replace(it, query=self._sanitize_diagnostic_preview(it.query, max_len=180))
+            for it in raw_intents
+        ]
+        intents = [it for it in intents if len(it.query) >= 3]
+
+        eff_scopes: list[str] = []
+        if scopes:
+            for s in scopes:
+                ns = str(s or "").strip().lower()
+                if ns and ns not in eff_scopes:
+                    eff_scopes.append(ns)
+        if not eff_scopes:
+            eff_scopes = [str(scope or "workspace").strip().lower() or "workspace"]
+
+        eff_top_k = max(1, int(top_k if top_k is not None else self.config.rag_cache_warmup_top_k))
+        idx_ver, idx_embedder = self._resolve_indexer_cache_meta(indexer) if indexer is not None else (0, None)
+        eff_embedder = embedder if embedder is not None else idx_embedder
+        ws_str = str(workspace_path or "").strip() or None
+        t0 = self._monotonic_clock()
+        deadline = t0 + max(0.1, float(self.config.rag_cache_warmup_timeout_s))
+
+        with self._warmup_lock:
+            self._warmup_state = "warming"
+            self._warmup_ready = False
+            self._warmup_in_progress = True
+            self._warmup_total_intents = len(intents) * len(eff_scopes)
+            self._warmup_processed_intents = 0
+            self._warmup_populated_count = 0
+            self._warmup_skipped_count = 0
+            self._warmup_failed_count = 0
+            self._warmup_last_error = ""
+            self._warmup_intents = tuple(it.query for it in intents)
+
+        self._emit_warmup_event(bus, "brain.warmup.started", self.get_warmup_status())
+        populated = 0
+        try:
+            for intent_obj in intents:
+                for sc in eff_scopes:
+                    if self._monotonic_clock() >= deadline:
+                        break
+                    if self._foreground_inflight > 0:
+                        await asyncio.sleep(0)
+                    if not force and self._context_cache.has_exact(
+                        intent_obj.query,
+                        scope=sc,
+                        workspace_path=ws_str,
+                        top_k=eff_top_k,
+                        index_version=idx_ver,
+                    ):
+                        with self._warmup_lock:
+                            self._warmup_skipped_count += 1
+                            self._warmup_processed_intents += 1
+                        continue
+
+                    def _populate_one(_it: WarmupIntent = intent_obj, _sc: str = sc) -> bool:
+                        if indexer is not None and hasattr(indexer, "search"):
+                            raw_hits = indexer.search(
+                                _it.query,
+                                scope=_sc,
+                                workspace_path=ws_str,
+                                top_k=eff_top_k,
+                            )
+                            chunks = [dict(h) for h in raw_hits if isinstance(h, Mapping)] if raw_hits else []
+                            if not chunks:
+                                return False
+                        elif callable(fallback_chunks_builder):
+                            built = fallback_chunks_builder(_it.query) or ()
+                            chunks = [dict(c) for c in built if isinstance(c, Mapping)]
+                            if not chunks:
+                                return False
+                        else:
+                            chunks = [
+                                {
+                                    "source_type": "memory",
+                                    "origin": _it.source,
+                                    "category": _it.category,
+                                    "content": _it.query,
+                                    "snippet": _it.query[:320],
+                                    "score": round(_it.score, 4),
+                                }
+                            ]
+                        return self._context_cache.put(
+                            _it.query,
+                            chunks,
+                            scope=_sc,
+                            workspace_path=ws_str,
+                            top_k=eff_top_k,
+                            index_version=idx_ver,
+                            ttl_s=ttl_s,
+                            embedder=eff_embedder,
+                        )
+
+                    try:
+                        stored = await asyncio.to_thread(_populate_one)
+                        if stored:
+                            populated += 1
+                            with self._warmup_lock:
+                                self._warmup_populated_count += 1
+                    except Exception as exc:
+                        with self._warmup_lock:
+                            self._warmup_failed_count += 1
+                            self._warmup_last_error = self._sanitize_diagnostic_preview(str(exc), max_len=160)
+                        logger.debug("Semantic cache warmup failed for intent %r", intent_obj.query, exc_info=True)
+                    finally:
+                        with self._warmup_lock:
+                            self._warmup_processed_intents += 1
+                if self._monotonic_clock() >= deadline:
+                    break
+
+            dur_ms = max(0, int((self._monotonic_clock() - t0) * 1000))
+            with self._warmup_lock:
+                self._warmup_duration_ms = dur_ms
+                self._warmup_in_progress = False
+                self._warmup_ready = True
+                self._warmup_state = "ready"
+                self.stats["rag_cache_warmup_runs"] = self.stats.get("rag_cache_warmup_runs", 0) + 1
+                self.stats["rag_cache_warmup_entries"] = self.stats.get("rag_cache_warmup_entries", 0) + populated
+            status_snap = self.get_warmup_status()
+            self._emit_warmup_event(bus, "brain.warmup.completed", status_snap)
+            return status_snap
+        except asyncio.CancelledError:
+            with self._warmup_lock:
+                self._warmup_in_progress = False
+                if not self._warmup_ready:
+                    self._warmup_state = "idle"
+            raise
+        except Exception as exc:
+            with self._warmup_lock:
+                self._warmup_duration_ms = max(0, int((self._monotonic_clock() - t0) * 1000))
+                self._warmup_in_progress = False
+                self._warmup_ready = False
+                self._warmup_state = "error"
+                self._warmup_last_error = self._sanitize_diagnostic_preview(str(exc), max_len=160)
+            logger.debug("Semantic cache warmup aborted", exc_info=True)
+            return self.get_warmup_status()
+
+    def schedule_warmup(self, *args: Any, **kwargs: Any) -> asyncio.Task[dict[str, Any]] | None:
+        """Schedule a single one-shot background warmup task on the active event loop."""
+        if self._warmup_task is not None and not self._warmup_task.done() and not kwargs.get("force"):
+            return self._warmup_task
+        task = asyncio.create_task(
+            self.prefetch_warmup(*args, **kwargs),
+            name="kiri_brain_semantic_cache_warmup",
+        )
+        self._warmup_task = task
+
+        def _clear_task(t: asyncio.Task[Any]) -> None:
+            if self._warmup_task is t:
+                self._warmup_task = None
+
+        task.add_done_callback(_clear_task)
+        return task
 
     def _ensure_thread_history(
         self, thread_id: str = "default"
@@ -3709,6 +4115,11 @@ class HybridBrain:
 
     async def close(self) -> None:
         self._cancel_ollama_idle_timer()
+        if self._warmup_task is not None and not self._warmup_task.done():
+            wtask = self._warmup_task
+            wtask.cancel()
+            await asyncio.gather(wtask, return_exceptions=True)
+            self._warmup_task = None
         if self._compaction_tasks:
             tasks = list(self._compaction_tasks)
             for t in tasks:

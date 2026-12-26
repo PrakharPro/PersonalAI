@@ -436,6 +436,138 @@ export function buildMemoryJournalJumpHistoryState(
 }
 // --- PURE MEMORY JUMP HELPERS END ---
 
+// --- PURE WARMUP STATUS HELPERS START ---
+export type BrainWarmupPhase = "idle" | "warming" | "ready" | "disabled" | "error";
+
+export interface BrainWarmupStatus {
+  status: BrainWarmupPhase;
+  ready: boolean;
+  warming: boolean;
+  enabled: boolean;
+  cached_count: number;
+  max_entries: number;
+  populated_count: number;
+  total_intents: number;
+  processed_intents: number;
+  duration_ms: number;
+  hit_rate: number;
+  exact_hits: number;
+  semantic_hits: number;
+  misses: number;
+  last_error: string;
+}
+
+export interface WarmupChipPresentation {
+  phase: BrainWarmupPhase;
+  label: string;
+  title: string;
+  shouldPoll: boolean;
+  tone: "ready" | "warming" | "muted" | "error";
+}
+
+export const WARMUP_POLL_INTERVAL_MS = 1200;
+export const WARMUP_MAX_POLL_ATTEMPTS = 24;
+
+function toNonNegInt(raw: unknown): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n) || n < 0) return 0;
+  return Math.floor(n);
+}
+
+function toRatio(raw: unknown): number {
+  const n = typeof raw === "number" ? raw : Number(raw);
+  if (!Number.isFinite(n)) return 0;
+  return Math.max(0, Math.min(1, n));
+}
+
+export function normalizeBrainWarmupStatus(raw: unknown): BrainWarmupStatus {
+  const rec = raw && typeof raw === "object" && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+  const rawStatus = String(rec.status || "").trim().toLowerCase();
+  const ready = Boolean(rec.ready) || rawStatus === "ready";
+  const enabled = rec.enabled === undefined ? rawStatus !== "disabled" : Boolean(rec.enabled);
+  const warming = !ready && (Boolean(rec.warming) || rawStatus === "warming");
+  let status: BrainWarmupPhase = "idle";
+  if (!enabled || rawStatus === "disabled") status = "disabled";
+  else if (ready) status = "ready";
+  else if (rawStatus === "error") status = "error";
+  else if (warming) status = "warming";
+  return {
+    status,
+    ready: status === "ready",
+    warming: status === "warming",
+    enabled: status !== "disabled",
+    cached_count: toNonNegInt(rec.cached_count),
+    max_entries: toNonNegInt(rec.max_entries),
+    populated_count: toNonNegInt(rec.populated_count),
+    total_intents: toNonNegInt(rec.total_intents),
+    processed_intents: toNonNegInt(rec.processed_intents),
+    duration_ms: toNonNegInt(rec.duration_ms),
+    hit_rate: toRatio(rec.hit_rate),
+    exact_hits: toNonNegInt(rec.exact_hits),
+    semantic_hits: toNonNegInt(rec.semantic_hits),
+    misses: toNonNegInt(rec.misses),
+    last_error: typeof rec.last_error === "string" ? rec.last_error : "",
+  };
+}
+
+export function getWarmupChipPresentation(
+  state: BrainWarmupStatus | null,
+  pollAttempts: number = 0,
+  maxPollAttempts: number = WARMUP_MAX_POLL_ATTEMPTS
+): WarmupChipPresentation {
+  const canPoll = pollAttempts < maxPollAttempts;
+  if (!state) {
+    return {
+      phase: "warming",
+      label: "Warming memory...",
+      title: "Checking semantic RAG cache warmup status",
+      shouldPoll: canPoll,
+      tone: "warming",
+    };
+  }
+  if (state.status === "disabled" || !state.enabled) {
+    return {
+      phase: "disabled",
+      label: "Memory cache off",
+      title: "Semantic cache warmup is disabled",
+      shouldPoll: false,
+      tone: "muted",
+    };
+  }
+  if (state.ready || state.status === "ready") {
+    const pct = Math.round(state.hit_rate * 100);
+    const cacheInfo = `${state.cached_count} cached`;
+    const hitInfo = state.exact_hits + state.semantic_hits + state.misses > 0 ? ` • ${pct}% hit rate` : "";
+    const durInfo = state.duration_ms > 0 ? ` • ${state.duration_ms}ms` : "";
+    return {
+      phase: "ready",
+      label: "Memory ready",
+      title: `Semantic cache ready (${cacheInfo}${hitInfo}${durInfo}). Click to re-warm.`,
+      shouldPoll: false,
+      tone: "ready",
+    };
+  }
+  if (state.status === "error") {
+    return {
+      phase: "error",
+      label: "Warmup paused",
+      title: state.last_error ? `Warmup error: ${state.last_error}. Click to retry.` : "Warmup paused. Click to retry.",
+      shouldPoll: false,
+      tone: "error",
+    };
+  }
+  const progress =
+    state.total_intents > 0 ? ` (${state.processed_intents}/${state.total_intents})` : "";
+  return {
+    phase: state.status,
+    label: "Warming memory...",
+    title: `Prefetching semantic RAG context into cache${progress}`,
+    shouldPoll: canPoll,
+    tone: "warming",
+  };
+}
+// --- PURE WARMUP STATUS HELPERS END ---
+
 // --- PURE COMMAND PALETTE HELPERS START ---
 export type CommandPaletteCategory =
   | "Navigation"
@@ -2251,6 +2383,9 @@ export function CommandCenterView() {
   const [ragPanelCollapsed, setRagPanelCollapsed] = useState(false);
   const [expandedTraceIds, setExpandedTraceIds] = useState<Record<string, boolean>>({});
   const [activeCitation, setActiveCitation] = useState<CitationPreviewState | null>(null);
+  const [warmupStatus, setWarmupStatus] = useState<BrainWarmupStatus | null>(null);
+  const [warmupPollTick, setWarmupPollTick] = useState(0);
+  const warmupAutoTriggeredRef = useRef(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const paletteActionsRef = useRef({
     load: () => {},
@@ -2287,6 +2422,35 @@ export function CommandCenterView() {
     }
   }, [hydrateRagTracesFromSnapshot]);
 
+  const fetchWarmupStatus = useCallback(async (): Promise<BrainWarmupStatus | null> => {
+    try {
+      const res = await fetch("/api/brain/warmup-status");
+      if (!res.ok) return null;
+      const next = normalizeBrainWarmupStatus(await res.json());
+      setWarmupStatus(next);
+      return next;
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const triggerManualWarmup = useCallback(async () => {
+    setWarmupStatus((prev) =>
+      prev ? { ...prev, status: "warming", ready: false, warming: true } : null
+    );
+    try {
+      await fetch("/api/brain/warmup", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: true }),
+      });
+    } catch {
+      // ignore transient errors; polling will reflect server state
+    } finally {
+      setWarmupPollTick((t) => t + 1);
+    }
+  }, []);
+
   const load = useCallback(async () => {
     setLoading(true);
     try {
@@ -2298,6 +2462,7 @@ export function CommandCenterView() {
         api.stewardStatus().catch(() => null),
         api.userTwinStatus().catch(() => null),
         fetchActivitySnapshot(),
+        fetchWarmupStatus(),
       ]);
       setData(res);
       setForesight(fRes.predictions || []);
@@ -2327,6 +2492,42 @@ export function CommandCenterView() {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timerId: number | null = null;
+    let attempts = 0;
+
+    const pollOnce = async () => {
+      const snap = await fetchWarmupStatus();
+      if (cancelled) return;
+      if (
+        attempts === 0 &&
+        snap &&
+        snap.status === "idle" &&
+        snap.enabled &&
+        !snap.ready &&
+        !snap.warming &&
+        !warmupAutoTriggeredRef.current
+      ) {
+        warmupAutoTriggeredRef.current = true;
+        void fetch("/api/brain/warmup", { method: "POST" }).catch(() => {});
+      }
+      const pres = getWarmupChipPresentation(snap, attempts, WARMUP_MAX_POLL_ATTEMPTS);
+      if (pres.shouldPoll) {
+        attempts += 1;
+        timerId = window.setTimeout(() => {
+          void pollOnce();
+        }, WARMUP_POLL_INTERVAL_MS);
+      }
+    };
+
+    void pollOnce();
+    return () => {
+      cancelled = true;
+      if (timerId !== null) window.clearTimeout(timerId);
+    };
+  }, [fetchWarmupStatus, warmupPollTick]);
 
   useEffect(() => {
     if (feedPaused) {
@@ -2902,6 +3103,8 @@ export function CommandCenterView() {
     stewardEnabled,
   ]);
 
+  const warmupChip = getWarmupChipPresentation(warmupStatus);
+
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg-base)]">
       {/* Header */}
@@ -2914,6 +3117,38 @@ export function CommandCenterView() {
           <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-[var(--accent-soft)] text-[var(--accent)]">
             LIVE COCKPIT
           </span>
+          <button
+            type="button"
+            data-testid="brain-warmup-status-chip"
+            aria-live="polite"
+            title={warmupChip.title}
+            onClick={() => {
+              if (warmupChip.phase === "ready" || warmupChip.phase === "error") {
+                void triggerManualWarmup();
+              }
+            }}
+            className={`px-2 py-0.5 rounded-full text-[10px] font-mono border inline-flex items-center gap-1.5 transition ${
+              warmupChip.tone === "ready"
+                ? "bg-emerald-500/15 text-emerald-300 border-emerald-400/30 hover:bg-emerald-500/20 cursor-pointer"
+                : warmupChip.tone === "error"
+                ? "bg-[var(--danger)]/15 text-[var(--danger)] border-[var(--danger)]/30 hover:bg-[var(--danger)]/20 cursor-pointer"
+                : warmupChip.tone === "muted"
+                ? "bg-[var(--bg-panel)] text-[var(--text-muted)] border-[var(--border-subtle)] cursor-default"
+                : "bg-amber-500/15 text-amber-300 border-amber-400/30 cursor-default"
+            }`}
+          >
+            {warmupChip.tone === "warming" ? (
+              <Loader2 className="w-3 h-3 animate-spin" />
+            ) : warmupChip.tone === "ready" ? (
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
+            ) : (
+              <Database className="w-3 h-3" />
+            )}
+            <span>{warmupChip.label}</span>
+            {warmupChip.tone === "ready" && warmupStatus && warmupStatus.cached_count > 0 && (
+              <span className="opacity-80">· {warmupStatus.cached_count}</span>
+            )}
+          </button>
         </div>
         <div className="flex items-center gap-2">
           {toast && (
