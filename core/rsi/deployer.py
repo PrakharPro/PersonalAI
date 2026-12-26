@@ -8,6 +8,8 @@ import logging
 import os
 from pathlib import Path
 import shutil
+import subprocess
+import sys
 from typing import Any
 
 from core.bus import Event, EventBus, Priority
@@ -274,6 +276,29 @@ def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _unlink_worktree_node_modules(wt: Path) -> None:
+    """Quickly remove a worktree's `web/node_modules` (junction, symlink, or real dir) before git worktree remove."""
+    nm = wt / "web" / "node_modules"
+    try:
+        is_junction = bool(getattr(os.path, "isjunction", None) and os.path.isjunction(nm))
+    except OSError:
+        is_junction = False
+    try:
+        is_symlink = nm.is_symlink()
+    except OSError:
+        is_symlink = False
+
+    try:
+        if is_junction:
+            os.rmdir(nm)
+        elif is_symlink:
+            nm.unlink(missing_ok=True)
+        elif nm.exists() and nm.is_dir():
+            shutil.rmtree(nm, ignore_errors=True)
+    except OSError as exc:
+        logger.debug("Non-fatal error clearing worktree node_modules at %s: %s", nm, exc)
+
+
 def remove_worktree_and_branch(
     repo_root: Path,
     *,
@@ -286,15 +311,29 @@ def remove_worktree_and_branch(
     if worktree_path:
         wt = Path(worktree_path).resolve()
         if wt.exists():
-            proc = run_git_sync(root, ["worktree", "remove", "--force", str(wt)])
-            if proc.returncode != 0 and wt.exists():
+            # Unlink junction/symlink or prune heavy node_modules first so Windows git remove never stalls 30s+
+            _unlink_worktree_node_modules(wt)
+            try:
+                proc = run_git_sync(root, ["worktree", "remove", "--force", str(wt)], timeout_s=60.0)
+                removed_ok = proc.returncode == 0
+            except subprocess.TimeoutExpired:
+                logger.warning("git worktree remove --force timed out for %s; falling back to rmtree + prune", wt)
+                removed_ok = False
+            if not removed_ok and wt.exists():
+                _unlink_worktree_node_modules(wt)
                 shutil.rmtree(wt, ignore_errors=True)
-        run_git_sync(root, ["worktree", "prune"])
+        try:
+            run_git_sync(root, ["worktree", "prune"], timeout_s=30.0)
+        except subprocess.TimeoutExpired:
+            logger.warning("git worktree prune timed out after removing %s", wt)
 
     if delete_branch and branch_name:
         clean_branch = str(branch_name).strip()
         if clean_branch.startswith("rsi/"):
-            run_git_sync(root, ["branch", "-D", clean_branch])
+            try:
+                run_git_sync(root, ["branch", "-D", clean_branch], timeout_s=30.0)
+            except subprocess.TimeoutExpired:
+                logger.warning("git branch -D %s timed out during cleanup", clean_branch)
 
 
 def _validate_diff_rel_path(rel_path: str) -> str:
@@ -1087,13 +1126,6 @@ class RSIDeployer:
         new_sha_proc = run_git_sync(root, ["rev-parse", "HEAD"])
         merged_sha = (new_sha_proc.stdout or "").strip()
 
-        remove_worktree_and_branch(
-            root,
-            worktree_path=run.get("worktree_path"),
-            branch_name=branch_name,
-            delete_branch=True,
-        )
-
         started_at = _utc_now_iso()
         upgrade_state = {
             "rollback_sha": eff_rollback_sha,
@@ -1104,7 +1136,26 @@ class RSIDeployer:
             "started_at": started_at,
             "verified": False,
         }
+        # Persist upgrade_state BEFORE cleanup so a slow Windows worktree removal can NEVER
+        # leave a completed merge unrecorded in upgrade_state.json / rsi_runs / rsi_backlog.
         _write_json_atomic(self.upgrade_state_path, upgrade_state)
+
+        try:
+            remove_worktree_and_branch(
+                root,
+                worktree_path=run.get("worktree_path"),
+                branch_name=branch_name,
+                delete_branch=True,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Post-merge worktree cleanup failed for RSI #%s (%s); merge commit %s is preserved: %s",
+                run_id,
+                branch_name,
+                merged_sha[:10],
+                exc,
+            )
+
         return upgrade_state
 
     async def request_deferred_restart(self) -> dict[str, Any]:

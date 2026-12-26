@@ -116,18 +116,20 @@ _ARCHITECT_SYSTEM_PROMPT = (
     "worktrees stay 100% file-disjoint!); OR\n"
     "   (B) A directly felt intelligence/UX upgrade (smarter Throne & Shade dialogue variety/memory, faster Chat "
     "streaming/context recall, better Windows OS stewardship actions).\n"
-    "3. **3-WAY PARALLELISM RULE (NO `core/web_server.py` BOTTLENECK):** At most **ONE** blueprint in your batch "
-    "may include `core/web_server.py`! The other blueprints MUST be strictly disjoint frontend-only UI files or "
-    "disjoint `core/*.py` / `plugins/**/*.py` modules so all 3 parallel worktrees run simultaneously.\n"
-    "4. **LEAN DIFF DISCIPLINE (~150-450 LOC):** Edit existing owner files directly. NEVER spawn giant >400-line "
-    "standalone backend helper modules (`core/*_guardian.py`, `core/*_scanner.py`, `core/*_ledger.py`, `core/*_reflexes.py`).\n"
+    "3. **3-WAY PARALLELISM RULE (NO `core/web_server.py` OR 3-WAY FRONTEND BOTTLENECK):** At most **ONE** blueprint "
+    "in your batch may include `core/web_server.py`, and include at least ONE pure backend (`core/*.py` / `plugins/**/*.py`) "
+    "blueprint in every 3+ batch so waves run at most 2 frontend `web/src/*` builds + 1 backend build concurrently.\n"
+    "4. **LEAN DIFF DISCIPLINE (~150-450 LOC):** Edit existing owner files directly (at most 1-2 existing `.tsx` files per "
+    "blueprint; NEVER write 'Create <file>' for files already listed in `fresh_unexplored_files` / `existing_file_line_counts`). "
+    "NEVER spawn giant >400-line standalone backend helper modules (`core/*_guardian.py`, `core/*_scanner.py`, `core/*_ledger.py`, `core/*_reflexes.py`).\n"
     "5. **ZERO JANITOR CHURN & ZERO NEAR-DUPLICATES:** Never propose generic `isinstance` checks, `None` guards, "
-    "or paraphrased duplicates of `recent_merged_runs` or `existing_pile` — use `fresh_unexplored_files` and `innovation_theme`!\n"
+    "or paraphrased duplicates of `recent_merged_runs`, `already_resolved_titles_do_not_repeat`, or `existing_pile` — use `fresh_unexplored_files` and `innovation_theme`!\n"
     "6. **STRICT FILE-DISJOINTNESS:** Ensure proposed blueprints in this batch touch disjoint `files_in_scope`.\n"
     "7. **ROOT-OF-TRUST IMMUTABILITY:** Never target `launcher.py`, `core/tools/catastrophic_fuse.py`, `.env*`, "
     "or `data/*`. Preserve `ui/overlay.py` <60MB policy and byte-identical `STATIC_SYSTEM_PROMPT`.\n"
-    "8. **READY-TO-BUILD SPECS:** Every blueprint MUST reference exact existing repository paths in `files_in_scope` "
-    "(plus a unique `tests/test_*.py`), a concrete lean `proposed_architecture`, and verifiable `acceptance_criteria`.\n\n"
+    "8. **READY-TO-BUILD SPECS & PYTHON TESTS ONLY:** Every blueprint MUST reference exact existing repository paths in `files_in_scope` "
+    "plus a unique Python test file `tests/test_*.py` (NEVER `.ts`, `.tsx`, `.js`, or `.jsx` under `tests/` — frontend builds are verified via `npm run build`), "
+    "a concrete lean `proposed_architecture`, and verifiable `acceptance_criteria`.\n\n"
     "Respond with ONLY a single raw JSON object (no markdown fences, no commentary):\n"
     "{\n"
     '  "blueprints": [\n'
@@ -160,6 +162,74 @@ def title_similarity_jaccard(a: str, b: str) -> float:
     if not ta or not tb:
         return 0.0
     return len(ta & tb) / float(len(ta | tb))
+
+
+_INVALID_TEST_EXTS: tuple[str, ...] = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs")
+_NEAR_DUP_JACCARD_THRESHOLD: float = 0.38
+_SAME_UI_RESOLVED_JACCARD_THRESHOLD: float = 0.25
+
+
+def find_invalid_test_paths(files_in_scope: Sequence[str]) -> list[str]:
+    """Return any non-Python JS/TS test paths under `tests/` (pytest only executes `tests/test_*.py`)."""
+    bad: list[str] = []
+    for raw in files_in_scope or ():
+        norm = str(raw or "").replace("\\", "/").strip()
+        low = norm.lower()
+        if low.startswith("tests/") and low.endswith(_INVALID_TEST_EXTS):
+            bad.append(norm)
+    return bad
+
+
+def _primary_ui_tsx_files(files_in_scope: Sequence[str]) -> set[str]:
+    out: set[str] = set()
+    for raw in files_in_scope or ():
+        norm = str(raw or "").replace("\\", "/").strip().lower()
+        if norm.startswith("web/src/") and norm.endswith(".tsx"):
+            out.add(norm)
+    return out
+
+
+def _count_file_lines(path: Path) -> int:
+    try:
+        with path.open("r", encoding="utf-8", errors="ignore") as fh:
+            return sum(1 for _ in fh)
+    except OSError:
+        return 0
+
+
+def detect_hallucinated_or_oversized_ui_spec(prop: RSIProposal, repo_root: Path) -> str | None:
+    """Reject specs that tell the builder to 'Create <already_existing_file>' or rewrite 3+ large `.tsx` files at once."""
+    norm_files = [str(f).replace("\\", "/").strip() for f in (prop.files_in_scope or ()) if str(f).strip()]
+    arch_blob = f"{prop.proposed_architecture or ''}\n{prop.problem_statement or ''}"
+    existing_large_tsx: list[tuple[str, int]] = []
+
+    for rel in norm_files:
+        if rel.lower().startswith("tests/"):
+            continue
+        p = repo_root / rel
+        if not p.is_file():
+            continue
+        lines = _count_file_lines(p)
+        if rel.lower().startswith("web/src/") and rel.lower().endswith(".tsx") and lines >= 250:
+            existing_large_tsx.append((rel, lines))
+        if lines >= 80:
+            base = Path(rel).name
+            # Match explicit "Create <path/filename>" or "Create new file <path/filename>" or "Create three new files ... <filename>"
+            direct_pat = re.compile(
+                rf"\bcreate\s+(?:a\s+|the\s+)?(?:new\s+)?(?:(?:file|module|component)\s+)?[`'\"]?(?:{re.escape(rel)}|{re.escape(base)})[`'\"]?(?![\w/.-])",
+                re.IGNORECASE,
+            )
+            multi_pat = re.compile(
+                rf"\bcreate\s+(?:two|three|four|\d+)\s+(?:new\s+)?(?:files?|modules?|components?)\b[^.\n;]{{0,140}}\b{re.escape(base)}\b",
+                re.IGNORECASE,
+            )
+            if direct_pat.search(arch_blob) or multi_pat.search(arch_blob):
+                return f"hallucinated_create_existing:{rel} ({lines} LOC already exists on disk)"
+
+    if len(existing_large_tsx) >= 3:
+        names = ", ".join(f"{r}({n}L)" for r, n in existing_large_tsx[:4])
+        return f"oversized_ui_blast_radius:targets {len(existing_large_tsx)} large existing TSX files ({names})"
+    return None
 
 
 def is_invisible_bureaucracy_blueprint(prop: RSIProposal, repo_root: Path | None = None) -> tuple[bool, str]:
@@ -536,6 +606,13 @@ class GrandArchitectProducer:
 
         merged_diff_blob = " ".join(str(r.get("diff_stat") or "") for r in recent_merged)
         fresh_targets = self._discover_fresh_repo_targets(merged_diff_blob)
+        existing_line_counts: dict[str, int] = {}
+        for bucket in fresh_targets.values():
+            for rel in bucket:
+                if rel not in existing_line_counts:
+                    p = self.repo_root / rel
+                    if p.is_file():
+                        existing_line_counts[rel] = _count_file_lines(p)
         theme = _INNOVATION_THEMES[self._theme_cursor % len(_INNOVATION_THEMES)]
         self._theme_cursor += 1
 
@@ -562,6 +639,7 @@ class GrandArchitectProducer:
                 "kiri_core_focus_files": list(KIRI_CORE_SCOPE_HINTS),
             },
             "fresh_unexplored_files": fresh_targets,
+            "existing_file_line_counts": existing_line_counts,
             "recent_merged_runs": recent_merged,
             "already_resolved_titles_do_not_repeat": resolved_titles[:20],
             "recent_git_commits": self._recent_git_commits(limit=6),
@@ -592,6 +670,11 @@ class GrandArchitectProducer:
             for f in (it.get("suggested_files") or ())
             if str(f).replace("\\", "/").strip().lower().startswith("tests/test_")
         }
+        resolved_ui_entries: list[tuple[str, set[str]]] = [
+            (str(it.get("title") or "").strip(), _primary_ui_tsx_files(it.get("suggested_files") or ()))
+            for it in resolved_items
+            if _primary_ui_tsx_files(it.get("suggested_files") or ())
+        ]
 
         pruned = 0
         for it in open_items:
@@ -603,14 +686,30 @@ class GrandArchitectProducer:
             it_title_low = it_title.lower()
             files = [str(f).replace("\\", "/").strip() for f in (it.get("suggested_files") or ()) if str(f).strip()]
             item_test_files = {f.lower() for f in files if f.lower().startswith("tests/test_")}
-            is_near_merged = any(title_similarity_jaccard(it_title, mt) >= 0.45 for mt in resolved_titles)
+            item_ui_tsx = _primary_ui_tsx_files(files)
+            has_invalid_tests = bool(find_invalid_test_paths(files))
+            is_near_merged = any(title_similarity_jaccard(it_title, mt) >= _NEAR_DUP_JACCARD_THRESHOLD for mt in resolved_titles)
+            is_same_ui_dup = bool(
+                item_ui_tsx
+                and any(
+                    (item_ui_tsx & r_tsx) and title_similarity_jaccard(it_title, r_title) >= _SAME_UI_RESOLVED_JACCARD_THRESHOLD
+                    for r_title, r_tsx in resolved_ui_entries
+                )
+            )
             shares_resolved_test = bool(item_test_files & resolved_test_files)
             if (
-                (bp_slug and bp_slug in merged_slugs)
+                has_invalid_tests
+                or (bp_slug and bp_slug in merged_slugs)
                 or (it_title_low and it_title_low in resolved_titles_low)
                 or is_near_merged
+                or is_same_ui_dup
                 or shares_resolved_test
             ):
+                self.memory.update_rsi_backlog_item(bid, status="dismissed", now=now_utc)
+                pruned += 1
+                continue
+            prop_chk = _proposal_from_backlog_item(it)
+            if prop_chk is not None and detect_hallucinated_or_oversized_ui_spec(prop_chk, self.repo_root):
                 self.memory.update_rsi_backlog_item(bid, status="dismissed", now=now_utc)
                 pruned += 1
                 continue
@@ -649,7 +748,9 @@ class GrandArchitectProducer:
         blocked_items = await asyncio.to_thread(self.memory.list_rsi_backlog, status="blocked", limit=20)
 
         eff_high = max(1, min(20, int(high_watermark)))
-        slots_needed = max(0, eff_high - len(open_items))
+        # Count both open + in_progress against high_watermark so in-flight items returning to open never overflow the pile
+        active_pile_count = len(open_items) + len(in_prog_items)
+        slots_needed = max(0, eff_high - active_pile_count)
         if slots_needed <= 0:
             return {
                 "ok": True,
@@ -657,6 +758,7 @@ class GrandArchitectProducer:
                 "reason": "pile_at_watermark",
                 "stocked": 0,
                 "open_count": len(open_items),
+                "in_progress_count": len(in_prog_items),
                 "revalidated": reval,
             }
 
@@ -814,6 +916,11 @@ class GrandArchitectProducer:
             for f in (it.get("suggested_files") or ())
             if str(f).replace("\\", "/").strip().lower().startswith("tests/test_")
         }
+        resolved_ui_entries: list[tuple[str, set[str]]] = [
+            (str(it.get("title") or "").strip(), _primary_ui_tsx_files(it.get("suggested_files") or ()))
+            for it in resolved_backlog_rows
+            if _primary_ui_tsx_files(it.get("suggested_files") or ())
+        ]
         head_sha = await asyncio.to_thread(self._current_head_sha)
         stocked_items: list[dict[str, Any]] = []
         rejected_reasons: list[str] = []
@@ -835,10 +942,18 @@ class GrandArchitectProducer:
             if not prop.files_in_scope:
                 rejected_reasons.append(f"no_files:{prop.slug}")
                 continue
+            bad_tests = find_invalid_test_paths(prop.files_in_scope)
+            if bad_tests:
+                rejected_reasons.append(f"invalid_test_path:{prop.slug}:{bad_tests[0]}")
+                continue
             # Verify at least one non-test source file exists in the repository
             non_test_files = [f for f in prop.files_in_scope if not f.replace("\\", "/").lower().startswith("tests/")]
             if non_test_files and not any((self.repo_root / f).exists() for f in non_test_files):
                 rejected_reasons.append(f"missing_target_files:{prop.slug}")
+                continue
+            spec_defect = detect_hallucinated_or_oversized_ui_spec(prop, self.repo_root)
+            if spec_defect:
+                rejected_reasons.append(f"{spec_defect}:{prop.slug}")
                 continue
             is_bur, bur_reason = is_invisible_bureaucracy_blueprint(prop, repo_root=self.repo_root)
             if is_bur:
@@ -875,12 +990,25 @@ class GrandArchitectProducer:
                 rejected_reasons.append(f"duplicate_test_target:{prop.slug}")
                 continue
             near_dup_match = next(
-                (kt for kt in known_titles_for_jaccard if title_similarity_jaccard(prop.title, kt) >= 0.45),
+                (kt for kt in known_titles_for_jaccard if title_similarity_jaccard(prop.title, kt) >= _NEAR_DUP_JACCARD_THRESHOLD),
                 None,
             )
             if near_dup_match is not None:
                 rejected_reasons.append(f"near_duplicate:{prop.slug}:matches={near_dup_match[:60]}")
                 continue
+            cand_ui_tsx = _primary_ui_tsx_files(prop.files_in_scope)
+            if cand_ui_tsx:
+                same_ui_match = next(
+                    (
+                        r_title
+                        for r_title, r_tsx in resolved_ui_entries
+                        if (cand_ui_tsx & r_tsx) and title_similarity_jaccard(prop.title, r_title) >= _SAME_UI_RESOLVED_JACCARD_THRESHOLD
+                    ),
+                    None,
+                )
+                if same_ui_match is not None:
+                    rejected_reasons.append(f"near_duplicate_same_ui:{prop.slug}:matches={same_ui_match[:60]}")
+                    continue
 
             raw_prio = raw_bp.get("priority", 8)
             try:
@@ -1263,16 +1391,22 @@ class ArchitectConveyorDaemon:
             if (self.memory is not None and hasattr(self.memory, "list_rsi_backlog"))
             else []
         )
+        in_prog_items = (
+            await asyncio.to_thread(self.memory.list_rsi_backlog, status="in_progress", limit=20)
+            if (self.memory is not None and hasattr(self.memory, "list_rsi_backlog"))
+            else []
+        )
         open_count = len(open_items)
+        active_pile_count = open_count + len(in_prog_items)
 
         # 1. Producer: refill in parallel whenever below watermark & cooldown elapsed
         now_m = time.monotonic()
         need_refill = (
             self.config.auto_refill
             and not self._architect_busy
-            and open_count < self.config.high_watermark
+            and active_pile_count < self.config.high_watermark
             and (
-                open_count < self.config.low_watermark
+                active_pile_count < self.config.low_watermark
                 or self._last_refill_mono == 0.0
                 or (now_m - self._last_refill_mono) >= self.config.refill_check_interval_s
             )
@@ -1351,8 +1485,14 @@ class ArchitectConveyorDaemon:
         *,
         max_items: int | None = None,
     ) -> tuple[list[dict[str, Any]], list[RSIProposal]]:
-        """Greedily pick up to `max_items` open backlog items with strictly disjoint `files_in_scope`."""
+        """Greedily pick up to `max_items` open backlog items with strictly disjoint `files_in_scope`.
+
+        To prevent 3-way `vite`/`tsc` CPU contention timeouts on Windows, at most 2 blueprints touching
+        `web/src/` (and at most 1 touching both `web/src/` and `core/web_server.py`) are scheduled per wave;
+        remaining wave slots fill preferentially with pure backend `core/*.py` / `plugins/*.py` blueprints.
+        """
         cap = max(1, min(5, int(max_items if max_items is not None else self.config.max_parallel_per_wave)))
+        max_web_per_wave = 2 if cap >= 3 else cap
         sorted_items = sorted(
             [dict(it) for it in open_items if isinstance(it, Mapping) and str(it.get("status") or "open") == "open"],
             key=lambda x: (-int(x.get("priority") or 0), int(x.get("id") or 0)),
@@ -1360,11 +1500,19 @@ class ArchitectConveyorDaemon:
         selected_items: list[dict[str, Any]] = []
         selected_props: list[RSIProposal] = []
         claimed_files: set[str] = set()
+        web_src_selected = 0
+        fullstack_web_server_selected = 0
 
         for it in sorted_items:
             prop = _proposal_from_backlog_item(it)
             scope = _normalize_scope_set(prop.files_in_scope if prop is not None else (it.get("suggested_files") or ()))
             if scope and (scope & claimed_files):
+                continue
+            touches_web_src = any(f.startswith("web/src/") for f in scope)
+            touches_web_server = "core/web_server.py" in scope
+            if touches_web_src and web_src_selected >= max_web_per_wave:
+                continue
+            if touches_web_src and touches_web_server and fullstack_web_server_selected >= 1:
                 continue
             # If we already have precomputed proposals, keep the wave homogeneous (only add items with proposals)
             if selected_props and prop is None:
@@ -1375,6 +1523,10 @@ class ArchitectConveyorDaemon:
             if prop is not None:
                 selected_props.append(prop)
             claimed_files.update(scope)
+            if touches_web_src:
+                web_src_selected += 1
+            if touches_web_src and touches_web_server:
+                fullstack_web_server_selected += 1
             if len(selected_items) >= cap:
                 break
 

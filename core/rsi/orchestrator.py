@@ -8,7 +8,10 @@ from datetime import datetime, timezone
 import inspect
 import json
 import logging
+import os
 from pathlib import Path
+import subprocess
+import sys
 import time
 from typing import Any
 
@@ -37,6 +40,7 @@ from core.rsi.deployer import ensure_git_on_target_branch_sync, remove_worktree_
 from core.rsi.native_builder import NativeWorktreeBuilder
 from core.rsi.scout import RSIScout, match_proposal_backlog_id, select_disjoint_proposals
 from core.rsi.verifier import RSIVerifier, VerificationReport
+from core.tools.workspace import hidden_window_creationflags
 
 logger = logging.getLogger(__name__)
 
@@ -224,8 +228,10 @@ def _build_unified_agy_prompt(
         "1. Inspect the relevant repository files and plan a tight, modular change in the true owner module(s).\n"
         "2. Implement the fix/feature directly inside this worktree (Web Workbench UI lives in `web/src/*` and `core/web_server.py`). "
         "Keep changes surgical and lean (~150-450 LOC total); edit existing owner files rather than spawning bloated 1,000+ line standalone helper modules.\n"
-        "3. Write focused unit tests and run targeted `pytest <your_test_file> -q` (the project `.venv` is already on PATH; "
-        "also run `npm run build` inside `web/` ONLY if you modified files under `web/`). Fix any failure before finishing.\n"
+        "3. Write focused Python unit tests under `tests/test_*.py` (NEVER `.ts`/`.tsx` files under `tests/`) and run targeted "
+        "`pytest <your_test_file> -q` (the project `.venv` is already on PATH; "
+        "also run `npm run build` inside `web/` ONLY if you modified files under `web/` — `web/node_modules` is already linked, "
+        "do NOT run `npm install` unless adding a new dependency). Fix any failure before finishing.\n"
         "4. If no actionable upgrade is needed, or if the request targets immutable Root-of-Trust files below, make ZERO file edits "
         "and return `no_upgrade_needed: true` (with `refused_safety: true` if blocked by Root-of-Trust boundaries).\n\n"
         f"{directive}\n\n"
@@ -619,7 +625,38 @@ class RSIOrchestrator:
             if is_forbidden_secret_path(rel):
                 cand_file.unlink(missing_ok=True)
 
+        # Link repo web/node_modules into the worktree (Windows junction / POSIX symlink) AFTER
+        # the rglob secret scrub so frontend builds (`tsc`/`vite`) work immediately without `npm install`
+        # and worktree teardown unlinks the junction in <1ms.
+        self._link_worktree_node_modules(root, wt_path)
+
         return wt_path, branch_name, base_sha
+
+    @staticmethod
+    def _link_worktree_node_modules(repo_root: Path, wt_path: Path) -> None:
+        src_nm = repo_root / "web" / "node_modules"
+        dst_web = wt_path / "web"
+        dst_nm = dst_web / "node_modules"
+        if not src_nm.is_dir() or not dst_web.is_dir():
+            return
+        try:
+            if dst_nm.exists() or dst_nm.is_symlink():
+                return
+            if sys.platform == "win32":
+                proc = subprocess.run(
+                    ["cmd.exe", "/c", "mklink", "/J", str(dst_nm), str(src_nm)],
+                    capture_output=True,
+                    text=True,
+                    timeout=10.0,
+                    check=False,
+                    **hidden_window_creationflags(),
+                )
+                if proc.returncode != 0:
+                    logger.debug("Non-fatal mklink /J skipped for %s: %s", dst_nm, (proc.stderr or proc.stdout).strip())
+            else:
+                os.symlink(src_nm, dst_nm, target_is_directory=True)
+        except Exception as exc:
+            logger.debug("Non-fatal web/node_modules link skipped for %s: %s", dst_nm, exc)
 
     def _commit_worktree_changes_sync(self, wt_path: Path, *, run_id: int, proposal: RSIProposal, base_sha: str) -> str:
         status_proc = run_git_sync(wt_path, ["status", "--porcelain"])

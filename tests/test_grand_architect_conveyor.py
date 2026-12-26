@@ -15,9 +15,12 @@ from core.rsi.conveyor import (
     ArchitectConveyorDaemon,
     ConveyorConfig,
     GrandArchitectProducer,
+    detect_hallucinated_or_oversized_ui_spec,
+    find_invalid_test_paths,
     is_invisible_bureaucracy_blueprint,
     title_similarity_jaccard,
 )
+from core.rsi.deployer import RSIDeployer, _unlink_worktree_node_modules, remove_worktree_and_branch
 from core.shades import GRAND_ARCHITECT_TOOLS, HeavenlyPrinciples
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.web_server import WorkbenchContext, build_workbench_app
@@ -556,6 +559,274 @@ def test_self_cleaning_pile_prunes_resolved_duplicates_and_excess_blocked(tmp_pa
 
     fresh = producer._discover_fresh_repo_targets("core/shades.py")
     assert "web/src/components/celestia/modules/ConclavesWorkspace.tsx" in fresh["celestia_ui_fresh"]
+
+
+def test_conveyor_hardening_tsx_tests_hallucinated_creates_watermark_and_web_wave_cap(tmp_path: Path) -> None:
+    mem = _make_memory(tmp_path)
+    bus = EventBus()
+    orch = _FakeOrchestrator(mem, bus)
+
+    cel_dir = tmp_path / "web" / "src" / "components" / "celestia"
+    mod_dir = cel_dir / "modules"
+    mod_dir.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+
+    # Create 3 large existing TSX files (~300 lines each) + 1 normal module + 1 backend module
+    big_tsx = "\n".join(f"export const line_{i} = {i};" for i in range(300)) + "\n"
+    for name in ("CelestiaLeftDock.tsx", "CelestiaInspectorDock.tsx", "CelestiaPrimitives.tsx"):
+        (cel_dir / name).write_text(big_tsx, encoding="utf-8")
+    for name in ("ArenaWorkspace.tsx", "ParliamentWorkspace.tsx", "OuroborosWorkspace.tsx"):
+        (mod_dir / name).write_text("export const M = 1;\n", encoding="utf-8")
+    (tmp_path / "core" / "steward.py").write_text("# steward\n", encoding="utf-8")
+    (tmp_path / "core" / "web_server.py").write_text("# web\n", encoding="utf-8")
+
+    # Seed resolved Arena item (#21) + 1 in_progress item (counts toward high_watermark=3!)
+    r21 = mem.upsert_rsi_backlog_item(
+        fingerprint="fp_res_21",
+        title="Arena Live Duel Bracket & Battle Log",
+        problem_statement="Bracket",
+        source="grand_architect",
+        priority=8,
+        suggested_files=["web/src/components/celestia/modules/ArenaWorkspace.tsx", "tests/test_arena_bracket.py"],
+    )
+    mem.update_rsi_backlog_item(r21["id"], status="resolved")
+
+    in_prog = mem.upsert_rsi_backlog_item(
+        fingerprint="fp_inprog_1",
+        title="Existing In-Flight Steward Action",
+        problem_statement="In flight",
+        source="grand_architect",
+        priority=8,
+        suggested_files=["core/steward.py", "tests/test_existing_inprog.py"],
+    )
+    mem.update_rsi_backlog_item(in_prog["id"], status="in_progress")
+
+    assert find_invalid_test_paths(["web/src/A.tsx", "tests/test_bad.tsx"]) == ["tests/test_bad.tsx"]
+    assert find_invalid_test_paths(["web/src/A.tsx", "tests/test_good.py"]) == []
+
+    fake_batch = {
+        "blueprints": [
+            {
+                "slug": "bad-tsx-test-spec",
+                "domain": "celestia",
+                "priority": 9,
+                "title": "Parliament Quick Search Filter Bar",
+                "problem_statement": "Filter bills quickly",
+                "user_value": "Fast bill search",
+                "proposed_architecture": "Add search input inside ParliamentWorkspace.tsx",
+                "files_in_scope": [
+                    "web/src/components/celestia/modules/ParliamentWorkspace.tsx",
+                    "tests/test_parliament_filter.tsx",
+                ],
+            },
+            {
+                "slug": "hallucinated-create-left-dock",
+                "domain": "celestia",
+                "priority": 9,
+                "title": "Celestia Left Dock Collapsible Sections",
+                "problem_statement": "Collapse dock sections",
+                "user_value": "Cleaner dock layout",
+                "proposed_architecture": "Create CelestiaLeftDock.tsx with collapsible accordions.",
+                "files_in_scope": [
+                    "web/src/components/celestia/CelestiaLeftDock.tsx",
+                    "tests/test_left_dock_collapse.py",
+                ],
+            },
+            {
+                "slug": "oversized-three-large-tsx",
+                "domain": "celestia",
+                "priority": 9,
+                "title": "Celestia Unified Layout Dock Overhaul",
+                "problem_statement": "Unify layout docks",
+                "user_value": "Unified dock styling",
+                "proposed_architecture": "Adjust layout tokens across dock components.",
+                "files_in_scope": [
+                    "web/src/components/celestia/CelestiaLeftDock.tsx",
+                    "web/src/components/celestia/CelestiaInspectorDock.tsx",
+                    "web/src/components/celestia/CelestiaPrimitives.tsx",
+                    "tests/test_dock_overhaul.py",
+                ],
+            },
+            {
+                "slug": "same-ui-near-dup-arena",
+                "domain": "celestia",
+                "priority": 9,
+                "title": "Celestia Arena Duel Replay Scrubber with Turn-by-Turn Log",
+                "problem_statement": "Scrub duel turns",
+                "user_value": "Inspect duel log",
+                "proposed_architecture": "Add replay scrubber inside ArenaWorkspace.tsx",
+                "files_in_scope": [
+                    "web/src/components/celestia/modules/ArenaWorkspace.tsx",
+                    "tests/test_arena_replay_scrubber.py",
+                ],
+            },
+            {
+                "slug": "valid-parliament-filter",
+                "domain": "celestia",
+                "priority": 9,
+                "title": "Parliament Live Bill Search & Filter Strip",
+                "problem_statement": "Filter enacted laws and pending bills quickly",
+                "user_value": "Instant bill filtering in Parliament tab",
+                "proposed_architecture": "Add compact filter controls inside ParliamentWorkspace.tsx.",
+                "files_in_scope": [
+                    "web/src/components/celestia/modules/ParliamentWorkspace.tsx",
+                    "tests/test_parliament_filter_strip.py",
+                ],
+            },
+            {
+                "slug": "valid-ouroboros-filter",
+                "domain": "celestia",
+                "priority": 8,
+                "title": "Ouroboros Run History Status Filter Chips",
+                "problem_statement": "Filter RSI runs by merged or failed status",
+                "user_value": "Quick status filtering in Ouroboros tab",
+                "proposed_architecture": "Add status chips inside OuroborosWorkspace.tsx.",
+                "files_in_scope": [
+                    "web/src/components/celestia/modules/OuroborosWorkspace.tsx",
+                    "tests/test_ouroboros_status_chips.py",
+                ],
+            },
+            {
+                "slug": "overflow-third-item-should-stop-at-watermark",
+                "domain": "kiri_core",
+                "priority": 8,
+                "title": "Steward Focus Mode Window Pinning Shortcut",
+                "problem_statement": "Pin active windows in Steward",
+                "user_value": "One-click focus pinning",
+                "proposed_architecture": "Add focus pinning helper in core/steward.py.",
+                "files_in_scope": ["core/steward.py", "tests/test_steward_pinning.py"],
+            },
+        ]
+    }
+    producer = GrandArchitectProducer(repo_root=tmp_path, memory=mem, architect_runner=lambda **_kw: fake_batch)
+    # high_watermark=3 with 1 in_progress -> ONLY 2 open slots allowed!
+    res = asyncio.run(producer.stock_blueprints(architect_shade_id="reason", high_watermark=3, max_new_per_sweep=6))
+    assert res["ok"] is True
+    assert res["stocked"] == 2
+    rej = res["rejected"]
+    assert any("invalid_test_path:bad-tsx-test-spec" in r for r in rej)
+    assert any("hallucinated_create_existing" in r for r in rej)
+    assert any("oversized_ui_blast_radius" in r for r in rej)
+    assert any("near_duplicate_same_ui:same-ui-near-dup-arena" in r for r in rej)
+
+    # Verify revalidate_pile_against_head auto-prunes legacy open items with .tsx test paths
+    legacy_bad = mem.upsert_rsi_backlog_item(
+        fingerprint="fp_legacy_tsx",
+        title="Legacy TSX Test Item",
+        problem_statement="Bad test ext",
+        source="grand_architect",
+        priority=8,
+        suggested_files=["web/src/components/celestia/CelestiaLeftDock.tsx", "tests/test_bad_legacy.tsx"],
+    )
+    reval = producer.revalidate_pile_against_head()
+    assert reval["pruned"] >= 1
+    assert mem.get_rsi_backlog_item(legacy_bad["id"])["status"] == "dismissed"
+
+    # Verify select_next_disjoint_wave caps web/src/ blueprints at 2 and fills slot 3 with backend core/*.py!
+    open_candidates = [
+        {"id": 1, "status": "open", "priority": 10, "title": "UI 1", "suggested_files": ["web/src/A.tsx", "tests/test_1.py"]},
+        {"id": 2, "status": "open", "priority": 9, "title": "UI 2", "suggested_files": ["web/src/B.tsx", "tests/test_2.py"]},
+        {"id": 3, "status": "open", "priority": 8, "title": "UI 3", "suggested_files": ["web/src/C.tsx", "tests/test_3.py"]},
+        {"id": 4, "status": "open", "priority": 7, "title": "Backend 1", "suggested_files": ["core/steward.py", "tests/test_4.py"]},
+    ]
+    conveyor = ArchitectConveyorDaemon(repo_root=tmp_path, memory=mem, orchestrator=orch, bus=bus, state_path=tmp_path / "c.json")
+    picked, _ = conveyor.select_next_disjoint_wave(open_candidates, max_items=3)
+    assert [it["id"] for it in picked] == [1, 2, 4]
+
+
+def test_deployer_worktree_timeout_fallback_and_post_merge_state_preserved(tmp_path: Path, monkeypatch: Any) -> None:
+    import subprocess
+    import core.rsi.deployer as deployer_mod
+
+    # 1. Initialize a real tiny git repo with a branch rsi/test-99
+    def _git(cwd: Path, *args: str) -> None:
+        proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
+        assert proc.returncode == 0, proc.stderr or proc.stdout
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@local")
+    (repo / "app.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "init")
+
+    wt = tmp_path / "wt_99"
+    _git(repo, "worktree", "add", "-b", "rsi/test-99", str(wt), "main")
+    (wt / "app.py").write_text("x = 2\n", encoding="utf-8")
+    _git(wt, "add", "app.py")
+    _git(wt, "commit", "-m", "rsi change")
+
+    # Simulate heavy node_modules inside worktree
+    (wt / "web" / "node_modules" / "pkg").mkdir(parents=True, exist_ok=True)
+    (wt / "web" / "node_modules" / "pkg" / "index.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    _unlink_worktree_node_modules(wt)
+    assert not (wt / "web" / "node_modules").exists()
+
+    # 2. Verify _merge_sync writes upgrade_state.json even if remove_worktree_and_branch raises TimeoutExpired!
+    def _boom(*_a: Any, **_kw: Any) -> None:
+        raise subprocess.TimeoutExpired(cmd=["git", "worktree", "remove"], timeout=60.0)
+
+    monkeypatch.setattr(deployer_mod, "remove_worktree_and_branch", _boom)
+    state_file = repo / "data" / "upgrade_state.json"
+    dep = RSIDeployer(
+        repo_root=repo,
+        memory=None,
+        upgrade_state_path=state_file,
+        expected_target_branch="main",
+        allow_untracked_files=True,
+    )
+    up_state = dep._merge_sync(
+        {"id": 99, "title": "Resilient Merge", "branch_name": "rsi/test-99", "worktree_path": str(wt)},
+    )
+    assert state_file.is_file()
+    persisted = json.loads(state_file.read_text(encoding="utf-8"))
+    assert persisted["run_id"] == 99
+    assert persisted["merged_sha"] == up_state["merged_sha"]
+    assert (repo / "app.py").read_text(encoding="utf-8") == "x = 2\n"
+
+    # 3. Verify real remove_worktree_and_branch handles TimeoutExpired on git worktree remove gracefully
+    monkeypatch.undo()
+    real_run_git = deployer_mod.run_git_sync
+
+    def _timeout_on_remove(cwd: Path, args: Any, *, timeout_s: float = 30.0) -> Any:
+        if list(args)[:2] == ["worktree", "remove"]:
+            raise subprocess.TimeoutExpired(cmd=["git", *args], timeout=timeout_s)
+        return real_run_git(cwd, args, timeout_s=timeout_s)
+
+    monkeypatch.setattr(deployer_mod, "run_git_sync", _timeout_on_remove)
+    remove_worktree_and_branch(repo, worktree_path=wt, branch_name="rsi/test-99", delete_branch=True)
+    assert not wt.exists()
+
+
+def test_event_bus_emit_nowait_handles_closed_loop_without_runtime_warning() -> None:
+    import warnings
+
+    bus = EventBus()
+    seen: list[str] = []
+
+    async def _handler(ev: Event) -> None:
+        seen.append(str(ev.payload.get("v")))
+
+    bus.subscribe("demo.topic", _handler)
+
+    # Bind an already-closed loop to reproduce TestClient teardown / cross-loop conditions
+    old_loop = asyncio.new_event_loop()
+    bus.bind_loop(old_loop)
+    old_loop.close()
+
+    async def _run() -> None:
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            bus.emit_nowait(Event(topic="demo.topic", payload={"v": "ok"}, source="test"))
+            await bus.drain(timeout=1.0)
+        runtime_warns = [w for w in caught if issubclass(w.category, RuntimeWarning)]
+        assert not runtime_warns
+
+    asyncio.run(_run())
+    assert seen == ["ok"]
+
 
 
 

@@ -4319,11 +4319,13 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
 
             try:
                 created = await asyncio.to_thread(_create_mem_sync)
-                if wctx.bus is not None and hasattr(wctx.bus, "emit_nowait"):
+                if wctx.bus is not None:
+                    mem_ev = Event(topic="memory.written", payload=dict(created), source="web_server", priority=Priority.LOW)
                     try:
-                        wctx.bus.emit_nowait(
-                            Event(topic="memory.written", payload=dict(created), source="web_server", priority=Priority.LOW)
-                        )
+                        if hasattr(wctx.bus, "publish"):
+                            await wctx.bus.publish(mem_ev)
+                        elif hasattr(wctx.bus, "emit_nowait"):
+                            wctx.bus.emit_nowait(mem_ev)
                     except Exception:
                         pass
                 return JSONResponse({"ok": True, "memory": created})

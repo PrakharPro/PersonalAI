@@ -315,13 +315,28 @@ class EventBus:
             task.add_done_callback(self._inflight.discard)
         return task
 
+    def _resolve_active_loop(self) -> asyncio.AbstractEventLoop:
+        """Return a live asyncio loop, refreshing `self._loop` if unset or closed."""
+        try:
+            running = asyncio.get_running_loop()
+            if self._loop is None or self._loop.is_closed() or self._loop is not running:
+                self._loop = running
+            return running
+        except RuntimeError:
+            loop = self._loop
+            if loop is None or loop.is_closed():
+                raise
+            return loop
+
     def _spawn_task(self, coro: Awaitable[Any], *, name: str) -> asyncio.Task[Any]:
-        loop = self._loop
-        if loop is None:
-            loop = asyncio.get_running_loop()
-            self._loop = loop
-        task = loop.create_task(coro, name=name)  # type: ignore[arg-type]
-        return self.track_task(task)
+        try:
+            loop = self._resolve_active_loop()
+            task = loop.create_task(coro, name=name)  # type: ignore[arg-type]
+            return self.track_task(task)
+        except Exception:
+            if inspect.iscoroutine(coro):
+                coro.close()
+            raise
 
     def _invoke_inline_sync(self, sub: _Subscription, event: Event) -> Awaitable[Any] | None:
         """Execute a synchronous handler inline with crash isolation; return awaitable if it returned one."""
@@ -359,10 +374,7 @@ class EventBus:
     def emit_nowait(self, event: Event) -> int:
         """Schedule matching handlers as isolated tasks (or inline for synchronous streaming callbacks)."""
         self._record_if_milestone(event)
-        loop = self._loop
-        if loop is None:
-            loop = asyncio.get_running_loop()
-            self._loop = loop
+        self._resolve_active_loop()
 
         matches = self._matching_subs(event.topic)
         if not matches:
@@ -373,21 +385,27 @@ class EventBus:
         other_subs = [sub for sub in matches if sub.priority > Priority.CRITICAL]
 
         async_critical_coros: list[Awaitable[Any]] = []
-        for sub in critical_subs:
-            if sub.is_coro:
-                async_critical_coros.append(self._run_isolated(sub, event))
-            else:
-                maybe_awaitable = self._invoke_inline_sync(sub, event)
-                if maybe_awaitable is not None:
-                    async_critical_coros.append(self._await_isolated(sub, event, maybe_awaitable))
+        try:
+            for sub in critical_subs:
+                if sub.is_coro:
+                    async_critical_coros.append(self._run_isolated(sub, event))
+                else:
+                    maybe_awaitable = self._invoke_inline_sync(sub, event)
+                    if maybe_awaitable is not None:
+                        async_critical_coros.append(self._await_isolated(sub, event, maybe_awaitable))
 
-        if async_critical_coros:
-            self._spawn_task(
-                self._dispatch_after_critical(event, async_critical_coros, other_subs, inline_sync=inline_sync),
-                name=f"bus:critical_gate:{event.topic}",
-            )
-        else:
-            self._dispatch_non_critical(event, other_subs, inline_sync=inline_sync)
+            if async_critical_coros:
+                self._spawn_task(
+                    self._dispatch_after_critical(event, async_critical_coros, other_subs, inline_sync=inline_sync),
+                    name=f"bus:critical_gate:{event.topic}",
+                )
+            else:
+                self._dispatch_non_critical(event, other_subs, inline_sync=inline_sync)
+        except Exception:
+            for c in async_critical_coros:
+                if inspect.iscoroutine(c):
+                    c.close()
+            raise
         return len(matches)
 
     async def _await_isolated(
@@ -425,8 +443,7 @@ class EventBus:
 
     async def publish(self, event: Event) -> int:
         """Bind the running loop if needed and dispatch matching handlers."""
-        if self._loop is None:
-            self._loop = asyncio.get_running_loop()
+        self._loop = asyncio.get_running_loop()
         return self.emit_nowait(event)
 
     def publish_threadsafe(self, event: Event) -> None:
