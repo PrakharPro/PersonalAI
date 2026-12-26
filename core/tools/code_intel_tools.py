@@ -14,6 +14,7 @@ from typing import Any, Final
 from core.tools.code_graph import query_code_graph
 from core.tools.dev_tools import _resolve_workspace_and_manager
 from core.tools.python_interpreter import register_lab_bench_tool
+from core.tools import venv_introspector
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.workspace import (
     WorkspaceAmbiguityError,
@@ -870,3 +871,4 @@ def register_code_intel_tools(registry: ToolRegistry) -> None:
         )
     )
     register_lab_bench_tool(registry)
+    venv_introspector.register_venv_introspect_tool(registry)
