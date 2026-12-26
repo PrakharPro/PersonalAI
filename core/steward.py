@@ -25,6 +25,7 @@ from typing import Any, Final
 import uuid
 
 from core.bus import Event, Priority
+from core.synapses import win32_window_steward_synapse
 from core.synapses.steward_miniapps_synapse import StewardMiniAppsSynapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools import skill_evolution
@@ -168,6 +169,7 @@ RONOVA_ACTION_TEMPLATES: Final[dict[str, dict[str, Any]]] = {
     "auto_workspace_sync": _rt("Ronova Jurisdiction", "Shifted command jurisdiction to match live focus.", "Realigned active territory before split attention dulled execution.", "Operating in the wrong repository burns turns and invites careless edits; seize the true ground immediately.", "Jurisdiction restored to prior workspace."),
     "workspace_sync": _rt("Ronova Jurisdiction", "Proposed jurisdiction shift to match sustained focus.", "Consolidated command over the workspace already holding attention.", "A divided context yields weak decisions; crown the active repository so every probe hits the right target.", "Jurisdiction shift rescinded."),
     "visual_diagnosis": _rt("Ronova Probe", "Pierced the debug spiral under the Eclipse Eye to expose the defect.", "Autopsied the live frame in RAM and isolated the bleeding fault.", "Blind retries bleed time and morale; cold scrutiny ends the spiral in one cut.", "Visual verdict leaves no disk scar to exhume."),
+    "som_desktop_rescue": _rt("Ronova Strike", "Pinned the offending dialog control via grounded Set-of-Mark targeting.", "Issued a 1-click Ring-1 strike against the verified UI control.", "Unverified clicks invite chaos; only safety-screened UIA coordinates earn the blade.", "Ronova notes the rescue click on {target} was dispatched under Ring-1 approval."),
     "ghost_shift_brief": _rt("Ronova Post-Mortem", "Filed the return autopsy of what died, passed, and survived in your absence.", "Prepared the shadow-shift ledger so you re-enter with total leverage.", "Returning blind forfeits the first move; a ruthless post-mortem puts the decisive next strike in hand.", "Post-mortem dossier acknowledged."),
     "skill_crystallization": _rt("Ronova Doctrine", "Etched a recurring ritual into permanent doctrine so manual toil dies.", "Codified repeated execution into a blade callable on command.", "Repeating manual steps by hand concedes leverage to entropy; automate the ritual once and bury the chore.", "Doctrine proposal withdrawn."),
     "automation_suggestion": _rt("Ronova Sentinel", "Deputized an automated enforcer to execute recurring failure on sight.", "Assigned standing watch so repeated friction meets immediate response.", "Recurring faults survive only where vigilance sleeps; bind a trigger and starve them of surprise.", "Standing sentinel order rescinded."),
@@ -2303,6 +2305,7 @@ class StewardEngine:
         self._automation_engine = automation_engine
         self._app_studio = app_studio
         self._diagnostic_synapse = diagnostic_synapse
+        self._som_rescue_synapse: Any = None
         self._dev_log_tailer = dev_log_tailer or DevLogTracebackTailerSense(clock=clock)
         self._dev_log_paths: list[Path] | None = (
             [Path(p) for p in dev_log_paths] if dev_log_paths is not None else None
@@ -4487,6 +4490,56 @@ class StewardEngine:
         self._emit("steward.ghost_shift.finished", out)
         return out
 
+    async def propose_som_desktop_rescue(
+        self, *, target_hwnd: int | None = None, window_title: str = "", process_name: str = "",
+        diagnosis: str = "", workspace_path: Path | str | None = None,
+        snapshot: Any = None, elements: Sequence[Any] | None = None,
+    ) -> dict[str, Any]:
+        """Stage a concrete Ring-1 som_desktop_rescue proposal guarded by FullscreenSnapshot/Decision."""
+        som_synapse = win32_window_steward_synapse.attach_som_rescue_hooks(self)
+        eff_hwnd = int(target_hwnd) if isinstance(target_hwnd, int) and not isinstance(target_hwnd, bool) and target_hwnd > 0 else None
+        live_snap, fs_decision = som_synapse.evaluate_window_guard(snapshot, hwnd=eff_hwnd)
+        if fs_decision.is_fullscreen:
+            return {
+                "ok": True, "grounded": False, "suppressed": True,
+                "reason": f"fullscreen_guard:{fs_decision.reason}",
+                "fullscreen_decision": {"is_fullscreen": True, "reason": str(fs_decision.reason)},
+                "som_rescue": None, "proposal": None, "diagnostic_miniapp": None,
+            }
+        cfg_lvl = _normalize_ronova_drama_level(str(self._config.get("ronova_drama_level") or "auto"), allow_auto=True)
+        eff_title, eff_proc = window_title or live_snap.title, process_name or live_snap.process
+        som_rescue = await som_synapse.collect_som_rescue_context(
+            target_hwnd=eff_hwnd, window_title=eff_title, process_name=eff_proc, diagnosis=diagnosis,
+            snapshot=live_snap, elements=elements, vagus_regime=self.current_vagus_regime(),
+            error_streak=self.recent_error_streak(), drama_override="" if cfg_lvl == "auto" else cfg_lvl,
+        )
+        act = som_rescue.get("one_click_action")
+        if not som_rescue.get("grounded") or not isinstance(act, Mapping):
+            return {
+                "ok": True, "grounded": False, "suppressed": False,
+                "reason": str(som_rescue.get("reason") or "no_safe_som_targets"),
+                "som_rescue": som_rescue, "proposal": None, "diagnostic_miniapp": None,
+            }
+        label = str(act.get("label") or f"SoM #{act.get('som_id')}")
+        prop, _ = self._stage_proposal(
+            kind="som_desktop_rescue",
+            dedupe_key=f"som_rescue:{act.get('hwnd') or 0}:{act.get('som_id') or 0}:{self._today_str()}",
+            title=f"1-Click SoM Rescue: Click '{label}' ({eff_proc or 'desktop'})",
+            summary=f"Grounded SoM #{act['som_id']} ({act.get('control_type') or 'Control'}) at ({act['x']}, {act['y']}) in '{eff_title or eff_proc or 'active window'}'.",
+            payload={"window_title": eff_title, "process": eff_proc, "diagnosis": diagnosis, "som_rescue": som_rescue},
+            verified_value=0.88, flow_depth=0.25,
+            ronova_context={"target_label": label, "count": len(som_rescue.get("targets") or ())},
+        )
+        ws = self._default_workspace_path(workspace_path)
+        diag = self._bridge_diagnostic_miniapp(
+            friction_kind="som_desktop_rescue", target_key=f"som:{eff_proc or ws.name}:{act.get('som_id')}",
+            title=f"SoM Desktop Rescue ({label})", summary=prop["summary"][:240], proposal=prop,
+            process_name=eff_proc, metadata={"workspace": str(ws), "som_id": act.get("som_id"), "x": act.get("x"), "y": act.get("y")}, force=True,
+        )
+        out = {"ok": True, "grounded": True, "suppressed": False, "som_rescue": som_rescue, "proposal": prop, "diagnostic_miniapp": diag}
+        self._emit("steward.som_rescue.proposed", out)
+        return out
+
     async def on_debug_spiral_event(self, payload: Mapping[str, Any] | None = None) -> dict[str, Any]:
         """Event-driven speculative error solver + RAM-only 120B VL visual diagnosis fallback on Key-2."""
         from core.vision import capture_error_screen_context
@@ -4591,17 +4644,31 @@ class StewardEngine:
         )
         with self._lock:
             self._stats["visual_diagnoses"] = int(self._stats.get("visual_diagnoses", 0)) + 1
+        som_rescue: dict[str, Any] | None = None
+        som_proposal: dict[str, Any] | None = None
+        try:
+            eff_hwnd = int(target_hwnd) if isinstance(target_hwnd, int) and not isinstance(target_hwnd, bool) else None
+            som_res = await self.propose_som_desktop_rescue(
+                target_hwnd=eff_hwnd, window_title=cap_title, process_name=cap_proc, diagnosis=diagnosis, workspace_path=ws,
+            )
+            som_rescue = som_res.get("som_rescue")
+            som_proposal = som_res.get("proposal")
+        except Exception:
+            logger.debug("Steward SoM rescue grounding failed", exc_info=True)
+        prop_payload: dict[str, Any] = {
+            "window_title": cap_title,
+            "process": cap_proc,
+            "diagnosis": diagnosis,
+            "resume_prompt": f"Apply this visual struggle diagnosis in {ws.name}: {diagnosis[:300]}",
+        }
+        if som_rescue is not None:
+            prop_payload["som_rescue"] = som_rescue
         prop, _ = self._stage_proposal(
             kind="visual_diagnosis",
             dedupe_key=f"visual:{ws}:{self._today_str()}:{int(now_m // cd_s)}",
             title=f"120B VL Visual Diagnosis ({cap_proc or ws.name})",
             summary=diagnosis[:340],
-            payload={
-                "window_title": cap_title,
-                "process": cap_proc,
-                "diagnosis": diagnosis,
-                "resume_prompt": f"Apply this visual struggle diagnosis in {ws.name}: {diagnosis[:300]}",
-            },
+            payload=prop_payload,
             verified_value=0.86,
             flow_depth=0.30,
             ronova_context={"target_label": cap_proc or ws.name},
@@ -4611,7 +4678,7 @@ class StewardEngine:
             title=f"Visual Diagnosis Console ({cap_proc or ws.name})", summary=diagnosis[:240],
             proposal=prop, process_name=cap_proc, metadata={"workspace": str(ws)},
         )
-        out = {"ok": True, "diagnosis": diagnosis, "model": vis_res.get("model"), "proposal": prop, "diagnostic_miniapp": diag}
+        out = {"ok": True, "diagnosis": diagnosis, "model": vis_res.get("model"), "proposal": prop, "diagnostic_miniapp": diag, "som_rescue": som_rescue, "som_proposal": som_proposal}
         self._emit("steward.visual_diagnosis.ready", out)
         return out
 
@@ -5737,6 +5804,22 @@ class StewardEngine:
                 "after_snapshot": after_snap,
                 "ledger_entry": entry,
             }
+        elif kind in ("som_desktop_rescue", "visual_diagnosis") and isinstance(payload.get("som_rescue"), Mapping) and isinstance(payload["som_rescue"].get("one_click_action"), Mapping):
+            som_synapse = win32_window_steward_synapse.attach_som_rescue_hooks(self)
+            action_res = await som_synapse.execute_rescue_target(payload["som_rescue"])
+            if action_res.get("ok"):
+                with self._lock:
+                    self._stats["som_rescues_executed"] = int(self._stats.get("som_rescues_executed", 0)) + 1
+                entry = self._record_ledger(
+                    ring=1,
+                    kind="som_desktop_rescue",
+                    title=f"SoM Rescue Click: {action_res.get('target_name') or 'target'}",
+                    summary=f"Executed 1-click grounded SoM #{action_res.get('som_id')} rescue at ({action_res.get('x')}, {action_res.get('y')}).",
+                    undoable=False,
+                    metadata={"proposal_id": proposal_id, "som_id": action_res.get("som_id"), "x": action_res.get("x"), "y": action_res.get("y"), "hwnd": action_res.get("hwnd")},
+                    ronova_context={"target_label": str(action_res.get("target_name") or payload.get("process") or "desktop")},
+                )
+                action_res["ledger_entry"] = entry
         else:
             action_res = {"ok": True, "acknowledged": True, "kind": kind}
 
@@ -6238,6 +6321,13 @@ def register_steward_tools(registry: ToolRegistry, steward: StewardEngine) -> No
             res = {"ok": True, "status": steward.configure(**dict(cfg_patch))}
         elif action == "migrate_skills":
             res = _run_skill_migration(dry_run=bool(args.get("dry_run", False)))
+        elif action == "som_desktop_rescue":
+            raw_hwnd = args.get("target_hwnd")
+            res = await steward.propose_som_desktop_rescue(
+                target_hwnd=int(raw_hwnd) if isinstance(raw_hwnd, int) and not isinstance(raw_hwnd, bool) else None,
+                window_title=str(args.get("window_title") or ""), process_name=str(args.get("process_name") or ""),
+                diagnosis=str(args.get("diagnosis") or ""), workspace_path=str(args.get("workspace_path") or "") or None,
+            )
         else:
             res = {"ok": False, "error": f"Unknown steward action: {action}"}
         return ToolResult(
@@ -6281,10 +6371,15 @@ def register_steward_tools(registry: ToolRegistry, steward: StewardEngine) -> No
             parameters={
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["approve", "dismiss", "undo", "ack_handover", "configure", "migrate_skills"]},
+                    "action": {"type": "string", "enum": ["approve", "dismiss", "undo", "ack_handover", "configure", "migrate_skills", "som_desktop_rescue"]},
                     "id": {"type": "string"},
                     "config": {"type": "object"},
                     "dry_run": {"type": "boolean"},
+                    "target_hwnd": {"type": "integer"},
+                    "diagnosis": {"type": "string"},
+                    "window_title": {"type": "string"},
+                    "process_name": {"type": "string"},
+                    "workspace_path": {"type": "string"},
                 },
                 "required": ["action"],
             },

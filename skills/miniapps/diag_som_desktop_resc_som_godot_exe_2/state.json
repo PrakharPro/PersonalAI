@@ -1,0 +1,22 @@
+{
+  "notes": "",
+  "resolved": false,
+  "drama_tier": "surgical",
+  "occurrences": 1,
+  "history": [
+    {
+      "ts": "2026-12-26T17:22:32Z",
+      "kind": "som_desktop_rescue",
+      "target_key": "som:godot.exe:2",
+      "title": "SoM Desktop Rescue (Toggle navigation sidebar)",
+      "summary": "[Ronova • Eclipse Audit] Issued a 1-click Ring-1 strike against the verified UI control. Grounded SoM #2 (Button) at (30, 24) in 'Godot Engine - Shader Editor'.",
+      "proposal_id": "prop_a85b063e",
+      "pid": 0,
+      "port": 0,
+      "process_name": "godot.exe",
+      "drama_tier": "surgical",
+      "occurrences": 1
+    }
+  ],
+  "last_updated": 1798305752.0846639
+}
