@@ -16,6 +16,7 @@ from typing import Any
 import uuid
 
 from core.bus import Event, Priority
+from core.cognition import compute_escalator
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_reasoner")
@@ -208,6 +209,44 @@ def _render_reasoning_tree_html(
 </html>"""
 
 
+def resolve_compute_plan(
+    *,
+    compute_gear: str | None = None,
+    route_recommendation: Mapping[str, Any] | None = None,
+    branches: int | None = None,
+    depth: int | None = None,
+    verify_code: bool | None = None,
+) -> dict[str, Any]:
+    """Resolve effective branch/depth/verify plan from explicit args or RoutingTelemetryEngine recommendation."""
+    rec = route_recommendation if isinstance(route_recommendation, Mapping) else {}
+    esc_block = rec.get("compute_escalation") if isinstance(rec.get("compute_escalation"), Mapping) else {}
+    rec_gear = str(rec.get("compute_gear") or esc_block.get("gear") or "").strip().lower()
+    raw_gear = str(compute_gear or "").strip().lower()
+    if raw_gear:
+        eff_gear = raw_gear
+    elif rec_gear:
+        eff_gear = rec_gear
+    else:
+        eff_gear = "branch_and_critic" if (depth is None or int(depth) >= 2) else "verify"
+
+    defaults_by_gear: dict[str, tuple[int, int, bool]] = {
+        "reflex": (2, 1, False),
+        "verify": (2, 1, True),
+        "branch_and_critic": (3, 2, True),
+    }
+    def_b, def_d, def_v = defaults_by_gear.get(eff_gear, (3, 2, True))
+    params = esc_block.get("celestia_params") if isinstance(esc_block.get("celestia_params"), Mapping) else {}
+    raw_b = params.get("branches", def_b) if branches is None else branches
+    raw_d = params.get("depth", def_d) if depth is None else depth
+    raw_v = params.get("verify_code", def_v) if verify_code is None else verify_code
+    return {
+        "gear": eff_gear,
+        "branches": max(2, min(4, int(raw_b))),
+        "depth": max(1, min(3, int(raw_d))),
+        "verify_code": bool(raw_v),
+    }
+
+
 class CelestiaReasoner:
     """Tree-of-Thought Best-of-N parallel reasoner with subprocess code verification, pruning, and HTML tree export."""
 
@@ -218,11 +257,13 @@ class CelestiaReasoner:
         brain: Any = None,
         bus: Any = None,
         max_history: int = 30,
+        escalator: compute_escalator.ComputeEscalator | None = None,
     ) -> None:
         self._trees_path = Path(trees_path)
         self._brain = brain
         self._bus = bus
         self._max_history = max(5, int(max_history))
+        self._escalator = escalator
         self._runs: list[dict[str, Any]] = []
         self._load()
 
@@ -349,9 +390,9 @@ class CelestiaReasoner:
         self,
         problem: str,
         *,
-        branches: int = 3,
-        depth: int = 2,
-        verify_code: bool = True,
+        branches: int | None = None,
+        depth: int | None = None,
+        verify_code: bool | None = None,
         workspace_path: str | None = None,
         brain: Any = None,
         branch_runner: BranchRunnerFn | None = None,
@@ -360,12 +401,24 @@ class CelestiaReasoner:
         thread_id: str = "default",
         run_id: str | None = None,
         cancel_event: asyncio.Event | None = None,
+        compute_gear: str | None = None,
+        route_recommendation: Mapping[str, Any] | None = None,
+        escalator: compute_escalator.ComputeEscalator | None = None,
     ) -> dict[str, Any]:
         clean_problem = str(problem or "").strip()
         if not clean_problem:
             raise ValueError("Problem must not be empty.")
-        n_branches = max(2, min(4, int(branches or 3)))
-        n_depth = max(1, min(3, int(depth or 2)))
+        raw_gear = str(compute_gear or "").strip().lower()
+        plan = resolve_compute_plan(
+            compute_gear=compute_gear,
+            route_recommendation=route_recommendation,
+            branches=branches,
+            depth=depth,
+            verify_code=verify_code,
+        )
+        n_branches = plan["branches"]
+        n_depth = plan["depth"]
+        eff_verify_code = plan["verify_code"]
         eff_brain = brain if brain is not None else self._brain
         eff_bus = bus if bus is not None else self._bus
         eff_ws = str(workspace_path or "").strip()
@@ -408,7 +461,7 @@ class CelestiaReasoner:
             snippet = _extract_python_snippet(proposal, str(raw.get("code_snippet") or ""))
             ver_ok: bool | None = None
             ver_out = ""
-            if verify_code and snippet:
+            if eff_verify_code and snippet:
                 ver_ok, ver_out = await asyncio.to_thread(_run_python_snippet_sync, snippet)
             score, axes = self._score_branch(raw.get("scores"), ver_ok)
             node_obj = {
@@ -512,6 +565,25 @@ class CelestiaReasoner:
         elif eff_bus is not None:
             self._emit(eff_bus, "chat.artifact", artifact_payload, priority=Priority.HIGH)
 
+        duration_ms = int((time.monotonic() - t0) * 1000)
+        baseline = d1_nodes[0]
+        voi_flipped = (
+            (best_node["id"] != baseline["id"])
+            or (best_node["verification_ok"] is True and baseline["verification_ok"] is not True)
+            or (best_node["score"] > baseline["score"] + 1.0)
+        )
+        eff_escalator = escalator if escalator is not None else self._escalator
+        eff_gear = plan["gear"]
+        if eff_escalator is not None or raw_gear in ("verify", "branch_and_critic") or route_recommendation is not None:
+            compute_escalator.record_voi_outcome(
+                eff_gear,
+                flipped=voi_flipped,
+                task_kind="reasoning",
+                latency_ms=duration_ms,
+                note=f"winner={best_node['id']}",
+                escalator=eff_escalator,
+            )
+
         result = {
             "ok": True,
             "run_id": eff_run_id,
@@ -522,7 +594,9 @@ class CelestiaReasoner:
             "nodes": nodes,
             "edges": edges,
             "html_report": html_report,
-            "duration_ms": int((time.monotonic() - t0) * 1000),
+            "compute_gear": eff_gear,
+            "voi_flipped": voi_flipped,
+            "duration_ms": duration_ms,
             "created_at": time.time(),
         }
         self._runs.append(result)
@@ -554,16 +628,25 @@ def register_celestia_reasoner_tools(registry: ToolRegistry, reasoner: CelestiaR
         if not problem:
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "problem is required."}), summary="empty problem")
         eng = _resolve(ctx)
+        route_rec: dict[str, Any] | None = None
+        tel_escalator: compute_escalator.ComputeEscalator | None = None
+        if ctx.state is not None:
+            tel = getattr(ctx.state, "telemetry_engine", None)
+            if tel is not None and hasattr(tel, "recommend_route"):
+                route_rec = await asyncio.to_thread(tel.recommend_route, problem)
+                tel_escalator = getattr(tel, "_escalator", None)
         res = await eng.reason(
             problem,
-            branches=int(args.get("branches") or 3),
-            depth=int(args.get("depth") or 2),
-            verify_code=bool(args.get("verify_code", True)),
+            branches=int(args["branches"]) if args.get("branches") is not None else None,
+            depth=int(args["depth"]) if args.get("depth") is not None else None,
+            verify_code=bool(args["verify_code"]) if args.get("verify_code") is not None else None,
             workspace_path=ctx.active_workspace_path,
             brain=ctx.brain,
             bus=ctx.bus,
             on_artifact=ctx.on_artifact,
             thread_id=ctx.thread_id,
+            route_recommendation=route_rec,
+            escalator=tel_escalator,
         )
         compact = {k: v for k, v in res.items() if k != "html_report"}
         compact["html_published"] = True
