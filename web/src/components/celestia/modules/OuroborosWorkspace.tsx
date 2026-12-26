@@ -44,6 +44,7 @@ import {
   type CycleCausalLink,
   type CycleFilterCategory,
 } from "./ouroborosCycleExplorer";
+import { OuroborosStewardActionsStrip } from "./OuroborosStewardActionsStrip";
 
 const GOV_MODES = [
   { id: "apex", label: "Apex", desc: "Max cloud intelligence" },
@@ -485,6 +486,12 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
           ))}
         </div>
       )}
+
+      {/* One-Click Steward Windows OS Actions Panel */}
+      <OuroborosStewardActionsStrip
+        compact={isCompact}
+        onActionFeedback={(msg) => setNotice(msg)}
+      />
 
       {/* Ouroboros-Prime: Grand Architect & 24/7 Perpetual RSI Conveyor */}
       <section className="cel-panel p-4 space-y-3" data-testid="darwinian-rsi-pipeline">

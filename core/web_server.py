@@ -7630,6 +7630,46 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         code = 200 if res.get("ok") else 400
         return JSONResponse(_to_jsonable(res), status_code=code)
 
+    async def api_steward_pending_actions(_request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        pending = st_eng.list_pending_actions()
+        recent = st_eng.list_recent_undoable_actions(limit=8)
+        return JSONResponse(
+            {
+                "ok": True,
+                "actions": _to_jsonable(pending),
+                "pending_actions": _to_jsonable(pending),
+                "recent_actions": _to_jsonable(recent),
+                "count": len(pending),
+            }
+        )
+
+    async def api_steward_execute_action(request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        action_id = str(body.get("action_id") or body.get("id") or "").strip()
+        if not action_id:
+            return JSONResponse({"ok": False, "error": "action_id is required"}, status_code=400)
+        res = await st_eng.execute_action(action_id)
+        code = 200 if res.get("ok") else 400
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
+    async def api_steward_undo_action(request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        action_id = str(body.get("action_id") or body.get("id") or "").strip()
+        if not action_id:
+            return JSONResponse({"ok": False, "error": "action_id is required"}, status_code=400)
+        res = await st_eng.undo_action(action_id)
+        code = 200 if res.get("ok") else 400
+        return JSONResponse(_to_jsonable(res), status_code=code)
+
     async def api_steward_handover_ack(_request: Request) -> JSONResponse:
         st_eng = _get_steward_engine(wctx)
         if st_eng is None:
@@ -9455,6 +9495,12 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/steward/proposals/{proposal_id}/approve", api_steward_proposal_approve, methods=["POST"]),
         Route("/api/steward/proposals/{proposal_id}/dismiss", api_steward_proposal_dismiss, methods=["POST"]),
         Route("/api/steward/actions/{action_id}/undo", api_steward_action_undo, methods=["POST"]),
+        Route("/api/steward/pending_actions", api_steward_pending_actions, methods=["GET"]),
+        Route("/api/steward/execute_action", api_steward_execute_action, methods=["POST"]),
+        Route("/api/steward/undo_action", api_steward_undo_action, methods=["POST"]),
+        Route("/steward/pending_actions", api_steward_pending_actions, methods=["GET"]),
+        Route("/steward/execute_action", api_steward_execute_action, methods=["POST"]),
+        Route("/steward/undo_action", api_steward_undo_action, methods=["POST"]),
         Route("/api/steward/handover/ack", api_steward_handover_ack, methods=["POST"]),
         Route("/api/steward/user-twin", api_steward_user_twin_get, methods=["GET"]),
         Route("/api/steward/user-twin/rules", api_steward_user_twin_rules, methods=["POST"]),

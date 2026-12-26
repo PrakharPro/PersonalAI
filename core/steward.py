@@ -169,8 +169,116 @@ RONOVA_ACTION_TEMPLATES: Final[dict[str, dict[str, Any]]] = {
     "skill_crystallization": _rt("Ronova Doctrine", "Etched a recurring ritual into permanent doctrine so manual toil dies.", "Codified repeated execution into a blade callable on command.", "Repeating manual steps by hand concedes leverage to entropy; automate the ritual once and bury the chore.", "Doctrine proposal withdrawn."),
     "automation_suggestion": _rt("Ronova Sentinel", "Deputized an automated enforcer to execute recurring failure on sight.", "Assigned standing watch so repeated friction meets immediate response.", "Recurring faults survive only where vigilance sleeps; bind a trigger and starve them of surprise.", "Standing sentinel order rescinded."),
     "prune_memories": _rt("Ronova Quietus", "Consigned stale low-salience memories to soft quietus in the Eclipse Archive.", "Culled aged, low-weight recollections clogging active recall.", "An archive bloated with dead trivia blinds its sovereign; purge minor ghosts while keeping resurrection one click away.", "Ronova rescinds quietus: {count} memory record(s) exhumed into active recall. May their revival justify the clutter."),
+    "open_file": _rt("Ronova Summons", "Unsealed the requested file into active focus.", "Opened the target artifact directly on the desktop.", "Delay between intent and visibility bleeds momentum; put the artifact straight in hand with clean undo tracking.", "Ronova closes focus tracking for {target} and restores prior desktop focus state."),
+    "launch_app": _rt("Ronova Invocation", "Launched an approved Windows utility for immediate work.", "Invoked the requested desktop tool under clean PID custody.", "Unmonitored spawns linger as noise; every launch carries a PID record for one-click reversal.", "Ronova revokes invocation: terminated {target}."),
+    "write_note": _rt("Ronova Inscription", "Inscribed the requested note atomically inside the workspace.", "Committed workspace text with pre-write bytes sealed for Undo.", "Unbacked edits forfeit reversibility; exact prior bytes sit in custody for one-click rollback.", "Ronova erases the inscription on {target} and restores prior file bytes."),
+    "toggle_setting": _rt("Ronova Decree", "Flipped the requested operational toggle immediately.", "Updated runtime configuration under snapshot custody.", "Silent state drift breeds confusion; every toggle records its prior boolean for instant reversal.", "Ronova restores {target} to its previous setting state."),
     "default": _rt("Ronova Edict", "Executed under the Eclipse Eye with sparse institutional finality.", "Enforced stewardship order to protect host leverage.", "Unexamined drift compounds quietly until it dictates terms; intervene cleanly and record every cut.", "Ronova rescinds edict: {count} item(s) restored from custody."),
 }
+
+SAFE_LAUNCH_APPS: Final[frozenset[str]] = frozenset(
+    {
+        "notepad", "notepad.exe",
+        "calc", "calc.exe",
+        "explorer", "explorer.exe",
+        "mspaint", "mspaint.exe",
+        "code", "code.exe",
+        "wt", "wt.exe",
+        "snippingtool", "snippingtool.exe",
+        "taskmgr", "taskmgr.exe",
+        "obsidian", "obsidian.exe",
+    }
+)
+BLOCKED_LAUNCH_APPS: Final[frozenset[str]] = frozenset(
+    {
+        "cmd", "cmd.exe",
+        "powershell", "powershell.exe",
+        "pwsh", "pwsh.exe",
+        "regedit", "regedit.exe",
+        "diskpart", "diskpart.exe",
+        "format", "format.com",
+        "shutdown", "shutdown.exe",
+        "wscript", "wscript.exe",
+        "cscript", "cscript.exe",
+        "mshta", "mshta.exe",
+    }
+)
+IMMUTABLE_STEWARD_WRITE_NAMES: Final[frozenset[str]] = frozenset({"launcher.py", "catastrophic_fuse.py"})
+TOGGLEABLE_CONFIG_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "enabled",
+        "auto_quarantine_temp",
+        "auto_reap_orphans",
+        "auto_sync_workspace",
+        "auto_triage_downloads",
+        "dev_port_medic_enabled",
+        "ghost_shift_enabled",
+        "auto_apply_verified_patches",
+        "speculative_solver_enabled",
+        "visual_struggle_enabled",
+        "proactive_os_enabled",
+        "auto_sync_proactive_workspace",
+        "ronova_flavor_enabled",
+        "auto_prune_memories",
+    }
+)
+TOGGLEABLE_STATE_KEYS: Final[frozenset[str]] = frozenset({"dnd_mode", "privacy_mode", "overlay_compact"})
+UNDOABLE_STEWARD_KINDS: Final[frozenset[str]] = frozenset(
+    {
+        "open_file",
+        "launch_app",
+        "write_note",
+        "write_file",
+        "toggle_setting",
+        "workspace_sync",
+        "quarantine_clutter",
+        "triage_downloads",
+        "apply_shadow_patch",
+        "prune_memories",
+    }
+)
+OS_ACTION_CATEGORIES: Final[dict[str, str]] = {
+    "open_file": "file",
+    "launch_app": "app",
+    "write_note": "note",
+    "write_file": "note",
+    "toggle_setting": "setting",
+    "workspace_sync": "workspace",
+    "quarantine_clutter": "cleanup",
+    "triage_downloads": "cleanup",
+    "apply_shadow_patch": "patch",
+    "prune_memories": "memory",
+}
+
+
+def default_file_opener(path: Path) -> tuple[bool, str]:
+    """Open an existing local file with the OS default handler."""
+    if not path.exists():
+        return False, f"file_not_found:{path}"
+    if sys.platform == "win32" and hasattr(os, "startfile"):
+        try:
+            os.startfile(str(path))  # type: ignore[attr-defined]
+            return True, f"opened:{path.name}"
+        except OSError as exc:
+            return False, str(exc)[:180]
+    return True, f"opened:{path.name}"
+
+
+def default_app_launcher(app_name: str, args: Sequence[str] = ()) -> tuple[bool, int | None, str]:
+    """Launch an allowlisted desktop application without invoking a shell."""
+    exe = shutil.which(app_name)
+    if not exe:
+        cand = Path(app_name)
+        if cand.is_file():
+            exe = str(cand)
+    if not exe:
+        return False, None, f"app_not_found:{app_name}"
+    cmd = [exe, *[str(a) for a in args]]
+    try:
+        proc = subprocess.Popen(cmd, shell=False, **hidden_window_creationflags())
+        return True, int(proc.pid), f"launched:{Path(exe).name}:{proc.pid}"
+    except Exception as exc:
+        return False, None, str(exc)[:180]
 
 
 def _normalize_ronova_drama_level(raw: str, *, allow_auto: bool = False) -> str:
@@ -2163,6 +2271,8 @@ class StewardEngine:
         process_scanner: Callable[[], list[dict[str, Any]]] | None = None,
         process_killer: Callable[[int, str], tuple[bool, str]] | None = None,
         port_scanner: Callable[[], list[dict[str, Any]]] | None = None,
+        file_opener: Callable[[Path], tuple[bool, str]] | None = None,
+        app_launcher: Callable[[str, Sequence[str]], tuple[bool, int | None, str]] | None = None,
         screen_capturer: Callable[[], Any] | None = None,
         screen_ocr_fn: Callable[..., Any] | None = None,
     ) -> None:
@@ -2188,6 +2298,10 @@ class StewardEngine:
         self._process_scanner = process_scanner or default_process_scanner
         self._process_killer = process_killer or default_process_killer
         self._port_scanner = port_scanner or default_dev_port_scanner
+        self._file_opener = file_opener or default_file_opener
+        self._app_launcher = app_launcher or default_app_launcher
+        self._opened_files: list[str] = []
+        self._last_opened_file: str = ""
         self._screen_capturer = screen_capturer or _default_screen_capturer
         self._screen_ocr_fn = screen_ocr_fn
         self._explicit_workspaces: list[Path] | None = (
@@ -4891,8 +5005,364 @@ class StewardEngine:
         return {"ok": True, "candidate_count": len(candidates), "candidates": cand_dicts, "proposal": prop, "ronova": prop.get("payload", {}).get("ronova")}
 
     # ------------------------------------------------------------------
-    # Proposal Actions, Undo & Configuration
+    # One-Click Windows OS Actions, Proposals, Undo & Configuration
     # ------------------------------------------------------------------
+
+    def _format_pending_action(self, prop: Mapping[str, Any]) -> dict[str, Any]:
+        kind = str(prop.get("kind") or "")
+        payload = dict(prop.get("payload") or {}) if isinstance(prop.get("payload"), Mapping) else {}
+        target = str(
+            payload.get("path")
+            or payload.get("app")
+            or payload.get("key")
+            or payload.get("target_workspace")
+            or payload.get("target_file")
+            or ""
+        )
+        aid = str(prop.get("id") or "")
+        return {
+            "action_id": aid,
+            "id": aid,
+            "kind": kind,
+            "category": OS_ACTION_CATEGORIES.get(kind, "action"),
+            "title": str(prop.get("title") or kind),
+            "summary": str(prop.get("summary") or ""),
+            "status": str(prop.get("status") or "pending"),
+            "ts": str(prop.get("ts") or ""),
+            "evi": float(prop.get("evi") or 0.0),
+            "undoable": kind in UNDOABLE_STEWARD_KINDS,
+            "target": target,
+            "payload": payload,
+        }
+
+    def stage_os_action(
+        self,
+        *,
+        kind: str,
+        title: str,
+        summary: str = "",
+        payload: Mapping[str, Any] | None = None,
+        dedupe_key: str = "",
+        verified_value: float = 0.80,
+    ) -> dict[str, Any]:
+        norm_kind = str(kind or "").strip().lower()
+        if norm_kind == "write_file":
+            norm_kind = "write_note"
+        if norm_kind not in ("open_file", "launch_app", "write_note", "toggle_setting", "workspace_sync"):
+            raise ValueError(f"Unsupported OS action kind: {kind}")
+        raw_payload = dict(payload or {})
+        eff_key = dedupe_key or f"os:{norm_kind}:{hashlib.sha256(json.dumps(raw_payload, sort_keys=True, default=str).encode('utf-8')).hexdigest()[:10]}"
+        prop, _ = self._stage_proposal(
+            kind=norm_kind,
+            dedupe_key=eff_key,
+            title=str(title or norm_kind),
+            summary=str(summary or f"One-click steward action ({norm_kind})."),
+            payload=raw_payload,
+            verified_value=verified_value,
+            flow_depth=0.20,
+            ronova_context={"undoable": True},
+        )
+        return self._format_pending_action(prop)
+
+    def list_pending_actions(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return [
+                self._format_pending_action(p)
+                for p in reversed(self._proposals)
+                if p.get("status") == "pending"
+            ]
+
+    def list_recent_undoable_actions(self, *, limit: int = 8) -> list[dict[str, Any]]:
+        cap = max(1, int(limit))
+        out: list[dict[str, Any]] = []
+        with self._lock:
+            for item in reversed(self._ledger):
+                meta = item.get("metadata") if isinstance(item.get("metadata"), Mapping) else {}
+                if not item.get("undoable") and not meta.get("proposal_id"):
+                    continue
+                aid = str(item.get("id") or "")
+                undone = bool(item.get("undone", False))
+                out.append(
+                    {
+                        "action_id": aid,
+                        "id": aid,
+                        "proposal_id": str(meta.get("proposal_id") or ""),
+                        "kind": str(item.get("kind") or ""),
+                        "title": str(item.get("title") or ""),
+                        "summary": str(item.get("summary") or ""),
+                        "status": "undone" if undone else "executed",
+                        "ts": str(item.get("ts") or ""),
+                        "undoable": bool(item.get("undoable", False)),
+                        "undone": undone,
+                        "before_snapshot": dict(meta.get("before_snapshot") or {}) if isinstance(meta.get("before_snapshot"), Mapping) else {},
+                        "after_snapshot": dict(meta.get("after_snapshot") or {}) if isinstance(meta.get("after_snapshot"), Mapping) else {},
+                        "undo_dialog": str(item.get("undo_dialog") or ""),
+                    }
+                )
+                if len(out) >= cap:
+                    break
+        return out
+
+    def _is_sensitive_steward_path(self, path: Path) -> bool:
+        parts_low = [p.lower() for p in path.parts]
+        name_low = path.name.lower()
+        if ".git" in parts_low or name_low == ".env" or name_low.startswith(".env."):
+            return True
+        if name_low in IMMUTABLE_STEWARD_WRITE_NAMES:
+            return True
+        return False
+
+    def _execute_open_file_sync(self, payload: Mapping[str, Any], *, proposal_id: str = "") -> dict[str, Any]:
+        raw_path = str(payload.get("path") or "").strip()
+        if not raw_path:
+            return {"ok": False, "error": "missing_file_path"}
+        blocked, b_reason = check_privacy_blackout(window_title=raw_path)
+        if blocked:
+            return {"ok": False, "error": f"privacy_blackout:{b_reason}"}
+        ws = self._default_workspace_path(payload.get("workspace"))
+        cand = Path(raw_path)
+        target = cand.resolve(strict=False) if cand.is_absolute() else (ws / cand).resolve(strict=False)
+        if self._is_sensitive_steward_path(target):
+            return {"ok": False, "error": f"protected_path:{target.name}"}
+        if not target.exists():
+            return {"ok": False, "error": f"file_not_found:{target}"}
+        with self._lock:
+            was_opened = str(target) in self._opened_files
+            prev_last = self._last_opened_file
+        before_snap = {"path": str(target), "exists": True, "opened": was_opened, "last_opened_file": prev_last}
+        ok_open, detail = self._file_opener(target)
+        if not ok_open:
+            return {"ok": False, "error": detail, "before_snapshot": before_snap, "after_snapshot": dict(before_snap)}
+        with self._lock:
+            self._last_opened_file = str(target)
+            if str(target) not in self._opened_files:
+                self._opened_files.append(str(target))
+        after_snap = {"path": str(target), "exists": True, "opened": True, "last_opened_file": str(target), "detail": detail}
+        entry = self._record_ledger(
+            ring=1,
+            kind="open_file",
+            title=f"Opened {target.name}",
+            summary=f"Opened `{target.name}` ({detail}).",
+            undoable=True,
+            metadata={
+                "undo_kind": "open_file",
+                "proposal_id": proposal_id,
+                "path": str(target),
+                "was_opened_before": was_opened,
+                "previous_last_opened": prev_last,
+                "before_snapshot": before_snap,
+                "after_snapshot": after_snap,
+            },
+            ronova_context={"target_label": target.name, "undoable": True},
+        )
+        return {"ok": True, "detail": detail, "before_snapshot": before_snap, "after_snapshot": after_snap, "ledger_entry": entry}
+
+    def _execute_launch_app_sync(self, payload: Mapping[str, Any], *, proposal_id: str = "") -> dict[str, Any]:
+        app = str(payload.get("app") or "").strip()
+        raw_args = payload.get("args") or ()
+        args = [str(a) for a in raw_args] if isinstance(raw_args, Sequence) and not isinstance(raw_args, (str, bytes)) else []
+        if not app:
+            return {"ok": False, "error": "missing_app_name"}
+        blocked, b_reason = check_privacy_blackout(window_title=f"{app} {' '.join(args)}")
+        if blocked:
+            return {"ok": False, "error": f"privacy_blackout:{b_reason}"}
+        base = Path(app).name.lower()
+        if base in BLOCKED_LAUNCH_APPS or base not in SAFE_LAUNCH_APPS:
+            return {"ok": False, "error": f"app_not_allowlisted:{base}"}
+        before_snap = {"app": app, "args": args, "launched": False, "pid": None}
+        ok_launch, pid, detail = self._app_launcher(app, args)
+        if not ok_launch:
+            return {"ok": False, "error": detail, "before_snapshot": before_snap, "after_snapshot": dict(before_snap)}
+        after_snap = {"app": app, "args": args, "launched": True, "pid": pid, "detail": detail}
+        entry = self._record_ledger(
+            ring=1,
+            kind="launch_app",
+            title=f"Launched {base}",
+            summary=f"Started `{base}` (PID {pid if pid is not None else 'n/a'}).",
+            undoable=True,
+            metadata={
+                "undo_kind": "launch_app",
+                "proposal_id": proposal_id,
+                "app": app,
+                "app_name": base,
+                "pid": pid,
+                "before_snapshot": before_snap,
+                "after_snapshot": after_snap,
+            },
+            ronova_context={"target_label": base, "undoable": True},
+        )
+        return {"ok": True, "pid": pid, "detail": detail, "before_snapshot": before_snap, "after_snapshot": after_snap, "ledger_entry": entry}
+
+    def _execute_write_note_sync(self, payload: Mapping[str, Any], *, proposal_id: str = "") -> dict[str, Any]:
+        raw_path = str(payload.get("path") or "").strip()
+        if not raw_path:
+            return {"ok": False, "error": "missing_note_path"}
+        blocked, b_reason = check_privacy_blackout(window_title=raw_path)
+        if blocked:
+            return {"ok": False, "error": f"privacy_blackout:{b_reason}"}
+        ws = self._default_workspace_path(payload.get("workspace"))
+        cand = Path(raw_path)
+        target = cand.resolve(strict=False) if cand.is_absolute() else (ws / cand).resolve(strict=False)
+        try:
+            rel = target.relative_to(ws)
+        except ValueError:
+            return {"ok": False, "error": "note_target_escapes_workspace"}
+        if target.is_symlink() or self._is_sensitive_steward_path(target):
+            return {"ok": False, "error": f"protected_path:{target.name}"}
+        content = str(payload.get("content") or "")
+        mode = str(payload.get("mode") or "overwrite").strip().lower()
+        existed_before = target.is_file()
+        backup_path_str = ""
+        orig_bytes = b""
+        if existed_before:
+            orig_bytes = target.read_bytes()
+            backup_dir = self._quarantine_dir / f"note_{uuid.uuid4().hex[:8]}"
+            backup_dir.mkdir(parents=True, exist_ok=True)
+            backup_file = backup_dir / "before.bin"
+            backup_file.write_bytes(orig_bytes)
+            backup_path_str = str(backup_file)
+            before_snap: dict[str, Any] = {
+                "path": str(target),
+                "existed": True,
+                "size_bytes": len(orig_bytes),
+                "sha256": hashlib.sha256(orig_bytes).hexdigest(),
+                "content_preview": orig_bytes.decode("utf-8", errors="replace")[:160],
+            }
+        else:
+            before_snap = {"path": str(target), "existed": False, "size_bytes": 0, "sha256": None, "content_preview": ""}
+        new_text = (orig_bytes.decode("utf-8", errors="replace") + content) if (mode == "append" and existed_before) else content
+        new_bytes = new_text.encode("utf-8")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_file = target.with_name(f".{target.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.steward.tmp")
+        tmp_file.write_bytes(new_bytes)
+        os.replace(tmp_file, target)
+        after_snap = {
+            "path": str(target),
+            "existed": True,
+            "size_bytes": len(new_bytes),
+            "sha256": hashlib.sha256(new_bytes).hexdigest(),
+            "content_preview": new_text[:160],
+        }
+        entry = self._record_ledger(
+            ring=1,
+            kind="write_note",
+            title=f"Wrote note {rel.as_posix()}",
+            summary=f"{'Appended to' if mode == 'append' and existed_before else 'Wrote'} `{rel.as_posix()}` ({len(new_bytes)} bytes). Undo restores prior state.",
+            undoable=True,
+            metadata={
+                "undo_kind": "write_note",
+                "proposal_id": proposal_id,
+                "target_path": str(target),
+                "existed_before": existed_before,
+                "backup_path": backup_path_str,
+                "before_snapshot": before_snap,
+                "after_snapshot": after_snap,
+            },
+            ronova_context={"target_label": rel.as_posix(), "undoable": True},
+        )
+        return {"ok": True, "path": str(target), "before_snapshot": before_snap, "after_snapshot": after_snap, "ledger_entry": entry}
+
+    def _execute_toggle_setting_sync(self, payload: Mapping[str, Any], *, proposal_id: str = "") -> dict[str, Any]:
+        key = str(payload.get("key") or "").strip()
+        if not key:
+            return {"ok": False, "error": "missing_setting_key"}
+        target_scope = str(payload.get("target") or "").strip().lower()
+        if target_scope == "runtime_state" or (not target_scope and key in TOGGLEABLE_STATE_KEYS):
+            if key not in TOGGLEABLE_STATE_KEYS:
+                return {"ok": False, "error": f"setting_not_toggleable:{key}"}
+            if self._state is None:
+                return {"ok": False, "error": "runtime_state_unavailable"}
+            old_val = bool(getattr(self._state, key, False))
+            new_val = bool(payload["value"]) if "value" in payload and payload.get("value") is not None else (not old_val)
+            setattr(self._state, key, new_val)
+            resolved_scope = "runtime_state"
+        else:
+            if key not in TOGGLEABLE_CONFIG_KEYS:
+                return {"ok": False, "error": f"setting_not_toggleable:{key}"}
+            with self._lock:
+                old_val = bool(self._config.get(key, False))
+                new_val = bool(payload["value"]) if "value" in payload and payload.get("value") is not None else (not old_val)
+                self._config[key] = new_val
+            self._persist()
+            self._emit("steward.config.updated", {"config": dict(self._config)})
+            resolved_scope = "steward_config"
+        before_snap = {"target": resolved_scope, "key": key, "value": old_val}
+        after_snap = {"target": resolved_scope, "key": key, "value": new_val}
+        entry = self._record_ledger(
+            ring=1,
+            kind="toggle_setting",
+            title=f"Toggled {key} → {'ON' if new_val else 'OFF'}",
+            summary=f"Changed `{key}` from {old_val} to {new_val} ({resolved_scope}).",
+            undoable=True,
+            metadata={
+                "undo_kind": "toggle_setting",
+                "proposal_id": proposal_id,
+                "target": resolved_scope,
+                "key": key,
+                "before_snapshot": before_snap,
+                "after_snapshot": after_snap,
+            },
+            ronova_context={"target_label": key, "undoable": True},
+        )
+        return {"ok": True, "key": key, "target": resolved_scope, "value": new_val, "before_snapshot": before_snap, "after_snapshot": after_snap, "ledger_entry": entry}
+
+    async def execute_action(self, action_id: str) -> dict[str, Any]:
+        """Execute a pending steward action and return before/after snapshots."""
+        aid = str(action_id or "").strip()
+        with self._lock:
+            prop = next((p for p in self._proposals if p.get("id") == aid), None)
+            if prop is None:
+                return {"ok": False, "error": f"Action not found: {aid}", "action_id": aid, "before_snapshot": {}, "after_snapshot": {}}
+            if prop.get("status") != "pending":
+                return {"ok": False, "error": f"Action already {prop.get('status')}", "action_id": aid, "before_snapshot": {}, "after_snapshot": {}}
+            default_before = {"status": str(prop.get("status") or "pending"), "kind": str(prop.get("kind") or "")}
+        ap = await self.approve_proposal(aid)
+        if not ap.get("ok"):
+            return {
+                "ok": False,
+                "error": str(ap.get("error") or "execute_failed"),
+                "action_id": aid,
+                "before_snapshot": ap.get("before_snapshot") or default_before,
+                "after_snapshot": ap.get("after_snapshot") or default_before,
+            }
+        res = ap.get("result") if isinstance(ap.get("result"), Mapping) else {}
+        before_snap = dict(res.get("before_snapshot") or default_before)
+        after_snap = dict(res.get("after_snapshot") or {"status": "approved", "kind": str((ap.get("proposal") or {}).get("kind") or "")})
+        ledger_entry = res.get("ledger_entry") if isinstance(res.get("ledger_entry"), Mapping) else {}
+        ledger_action_id = str(ledger_entry.get("id") or "")
+        if ledger_action_id:
+            updated = False
+            with self._lock:
+                for item in self._ledger:
+                    if item.get("id") == ledger_action_id:
+                        meta = item.setdefault("metadata", {})
+                        if isinstance(meta, dict):
+                            if not meta.get("proposal_id"):
+                                meta["proposal_id"] = aid
+                                updated = True
+                            if "before_snapshot" not in meta:
+                                meta["before_snapshot"] = dict(before_snap)
+                                updated = True
+                            if "after_snapshot" not in meta:
+                                meta["after_snapshot"] = dict(after_snap)
+                                updated = True
+                        break
+            if updated:
+                self._persist()
+        out_prop = ap.get("proposal") if isinstance(ap.get("proposal"), Mapping) else {}
+        return {
+            "ok": True,
+            "action_id": aid,
+            "ledger_action_id": ledger_action_id or aid,
+            "kind": str(out_prop.get("kind") or ""),
+            "title": str(out_prop.get("title") or ""),
+            "undoable": bool(ledger_entry.get("undoable", False)),
+            "before_snapshot": before_snap,
+            "after_snapshot": after_snap,
+            "ledger_entry": dict(ledger_entry),
+            "proposal": dict(out_prop),
+            "result": dict(res),
+        }
 
     async def approve_proposal(self, proposal_id: str) -> dict[str, Any]:
         with self._lock:
@@ -5085,6 +5555,14 @@ class StewardEngine:
                     ronova_context={"target_label": a_name[:48]},
                 )
                 action_res = {"ok": True, "automation_id": au_id, "created": au_created, "ledger_entry": entry}
+        elif kind == "open_file":
+            action_res = await asyncio.to_thread(self._execute_open_file_sync, payload, proposal_id=proposal_id)
+        elif kind == "launch_app":
+            action_res = await asyncio.to_thread(self._execute_launch_app_sync, payload, proposal_id=proposal_id)
+        elif kind in ("write_note", "write_file"):
+            action_res = await asyncio.to_thread(self._execute_write_note_sync, payload, proposal_id=proposal_id)
+        elif kind == "toggle_setting":
+            action_res = await asyncio.to_thread(self._execute_toggle_setting_sync, payload, proposal_id=proposal_id)
         elif kind == "workspace_sync":
             target_ws = str(payload.get("target_workspace") or "").strip()
             if not target_ws:
@@ -5097,17 +5575,33 @@ class StewardEngine:
                 setattr(self._state, "active_workspace_path", target_ws)
             with self._lock:
                 self._stats["workspace_auto_syncs"] = int(self._stats.get("workspace_auto_syncs", 0)) + 1
+            before_snap = {"workspace": prev_ws}
+            after_snap = {"workspace": target_ws}
             entry = self._record_ledger(
                 ring=1,
                 kind="workspace_sync",
                 title=f"Synced workspace → {Path(target_ws).name or target_ws}",
                 summary=f"Approved proactive switch from '{prev_ws or 'unset'}' to '{target_ws}'.",
-                undoable=False,
-                metadata={"proposal_id": proposal_id, "workspace": target_ws, "previous_workspace": prev_ws},
-                ronova_context={"target_label": Path(target_ws).name or target_ws},
+                undoable=True,
+                metadata={
+                    "undo_kind": "workspace_sync",
+                    "proposal_id": proposal_id,
+                    "workspace": target_ws,
+                    "previous_workspace": prev_ws,
+                    "before_snapshot": before_snap,
+                    "after_snapshot": after_snap,
+                },
+                ronova_context={"target_label": Path(target_ws).name or target_ws, "undoable": True},
             )
             self._emit("steward.workspace.synced", {"workspace": target_ws, "previous": prev_ws, "source": "proactive_os"})
-            action_res = {"ok": True, "workspace": target_ws, "previous": prev_ws, "ledger_entry": entry}
+            action_res = {
+                "ok": True,
+                "workspace": target_ws,
+                "previous": prev_ws,
+                "before_snapshot": before_snap,
+                "after_snapshot": after_snap,
+                "ledger_entry": entry,
+            }
         else:
             action_res = {"ok": True, "acknowledged": True, "kind": kind}
 
@@ -5154,15 +5648,116 @@ class StewardEngine:
         with self._lock:
             item = next((a for a in self._ledger if a.get("id") == action_id), None)
             if item is None:
+                item = next(
+                    (
+                        a
+                        for a in reversed(self._ledger)
+                        if isinstance(a.get("metadata"), Mapping)
+                        and str(a["metadata"].get("proposal_id") or "") == action_id
+                    ),
+                    None,
+                )
+            if item is None:
                 return {"ok": False, "error": f"Action not found: {action_id}"}
             if not item.get("undoable"):
                 return {"ok": False, "error": "This action is not undoable"}
             if item.get("undone"):
                 return {"ok": False, "error": "Action was already undone"}
+            ledger_id = str(item.get("id") or action_id)
             meta = dict(item.get("metadata") or {})
             item_kind = str(item.get("kind") or "")
+            undo_kind = str(meta.get("undo_kind") or "")
             drama_tier = str(item.get("drama_tier") or "imperious")
             manifest_path = Path(str(meta.get("manifest_path") or ""))
+
+        if undo_kind in ("write_note", "toggle_setting", "launch_app", "open_file", "workspace_sync"):
+            before_snap = dict(meta.get("before_snapshot") or {}) if isinstance(meta.get("before_snapshot"), Mapping) else {}
+            after_snap = dict(meta.get("after_snapshot") or {}) if isinstance(meta.get("after_snapshot"), Mapping) else {}
+            restored_labels: list[str] = []
+            target_lbl = ""
+            if undo_kind == "write_note":
+                target_path = Path(str(meta.get("target_path") or ""))
+                target_lbl = target_path.name
+                if bool(meta.get("existed_before", False)):
+                    backup_p = Path(str(meta.get("backup_path") or ""))
+                    if not backup_p.is_file():
+                        return {"ok": False, "error": f"Note backup missing: {backup_p}"}
+
+                    def _restore_note_bytes() -> None:
+                        data = backup_p.read_bytes()
+                        target_path.parent.mkdir(parents=True, exist_ok=True)
+                        tmp_f = target_path.with_name(f".{target_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.undo.tmp")
+                        tmp_f.write_bytes(data)
+                        os.replace(tmp_f, target_path)
+
+                    await asyncio.to_thread(_restore_note_bytes)
+                else:
+                    await asyncio.to_thread(lambda: target_path.unlink(missing_ok=True))
+                restored_labels = [str(target_path)]
+            elif undo_kind == "toggle_setting":
+                key = str(meta.get("key") or "")
+                target_lbl = key
+                prev_val = bool(before_snap.get("value", False))
+                if str(meta.get("target") or "") == "runtime_state":
+                    if self._state is None:
+                        return {"ok": False, "error": "runtime_state_unavailable"}
+                    setattr(self._state, key, prev_val)
+                else:
+                    with self._lock:
+                        self._config[key] = prev_val
+                    self._persist()
+                    self._emit("steward.config.updated", {"config": dict(self._config)})
+                restored_labels = [f"{key}={prev_val}"]
+            elif undo_kind == "launch_app":
+                app_name = str(meta.get("app_name") or meta.get("app") or "")
+                pid = meta.get("pid")
+                target_lbl = app_name or f"PID {pid}"
+                if isinstance(pid, int) and pid > 0 and app_name.lower() not in PROTECTED_PROCESS_NAMES:
+                    ok_kill, detail = await asyncio.to_thread(self._process_killer, pid, app_name)
+                    if not ok_kill:
+                        return {"ok": False, "error": f"undo_launch_failed:{detail}"}
+                    restored_labels = [f"terminated:{app_name}:{pid}"]
+                else:
+                    restored_labels = [f"cleared:{app_name}"]
+            elif undo_kind == "open_file":
+                opened_path = str(meta.get("path") or "")
+                target_lbl = Path(opened_path).name if opened_path else "file"
+                with self._lock:
+                    self._last_opened_file = str(meta.get("previous_last_opened") or "")
+                    if not bool(meta.get("was_opened_before", False)) and opened_path in self._opened_files:
+                        self._opened_files.remove(opened_path)
+                restored_labels = [opened_path] if opened_path else []
+            elif undo_kind == "workspace_sync":
+                prev_ws = str(before_snap.get("workspace") or meta.get("previous_workspace") or "")
+                target_lbl = Path(prev_ws).name if prev_ws else "unset"
+                if self._state is not None:
+                    setattr(self._state, "active_workspace_path", prev_ws)
+                restored_labels = [prev_ws]
+
+            undo_dialog = format_ronova_undo_dialog(
+                item_kind,
+                restored_count=len(restored_labels),
+                target_label=target_lbl,
+                drama_tier=drama_tier,
+            )
+            with self._lock:
+                item["undone"] = True
+                item["undone_at"] = self._now_iso()
+                item["undo_dialog"] = undo_dialog
+                self._stats["actions_undone"] = int(self._stats.get("actions_undone", 0)) + 1
+            self._persist()
+            out_payload = {
+                "ok": True,
+                "action_id": ledger_id,
+                "proposal_id": str(meta.get("proposal_id") or ""),
+                "restored": restored_labels,
+                "before_snapshot": after_snap,
+                "after_snapshot": before_snap,
+                "undo_dialog": undo_dialog,
+                "ronova_verdict": undo_dialog,
+            }
+            self._emit("steward.action.undone", out_payload)
+            return out_payload
 
         if not manifest_path.is_file():
             return {"ok": False, "error": f"Quarantine manifest missing: {manifest_path}"}
