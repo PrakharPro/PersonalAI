@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections import deque
 import asyncio
 import html
 import json
@@ -386,6 +387,99 @@ class DeepResearchEngine:
 
     def __init__(self, *, max_concurrency: int = 6) -> None:
         self._max_concurrency = max(1, min(16, int(max_concurrency)))
+        self._brief_queue: deque[dict[str, Any]] = deque(maxlen=64)
+        self._brief_history: dict[str, dict[str, Any]] = {}
+        self._brief_by_fingerprint: dict[str, str] = {}
+
+    def enqueue_research_brief(
+        self,
+        query: str,
+        *,
+        source: str = "browser_bridge_research_synapse",
+        reason: str = "",
+        depth: str = "standard",
+        max_sources: int = 6,
+        priority: str = "key2_background",
+        fingerprint: str = "",
+        context: dict[str, Any] | None = None,
+        bus: Any = None,
+        thread_id: str = "default",
+        auto_run: bool = False,
+        brain: Any = None,
+        search_fn: SearchFn | None = None,
+        fetch_fn: FetchFn | None = None,
+        on_artifact: ArtifactFn | None = None,
+    ) -> dict[str, Any]:
+        """Queue a Key-2 background research brief with fingerprint deduplication."""
+        clean_q = " ".join(str(query or "").split()).strip()
+        if not clean_q:
+            return {"ok": False, "queued": False, "error": "Research brief query must not be empty."}
+        eff_depth = "deep" if str(depth or "standard").strip().lower() == "deep" else "standard"
+        fp = str(fingerprint or "").strip().lower() or " ".join(sorted(_tokenize(clean_q))[:6]) or clean_q.lower()[:80]
+        prev_id = self._brief_by_fingerprint.get(fp)
+        existing = self._brief_history.get(prev_id) if prev_id else None
+        if existing is not None and existing.get("status") in ("queued", "running"):
+            return {"ok": True, "queued": False, "deduplicated": True, "queue_depth": len(self._brief_queue), "brief": dict(existing)}
+
+        record: dict[str, Any] = {
+            "brief_id": f"brief_{uuid.uuid4().hex[:10]}", "query": clean_q,
+            "source": str(source or "browser_bridge_research_synapse"), "reason": str(reason or "").strip(),
+            "depth": eff_depth, "max_sources": max(2, min(20, int(max_sources or 6))),
+            "priority": str(priority or "key2_background"), "fingerprint": fp,
+            "context": dict(context or {}), "thread_id": str(thread_id or "default"),
+            "status": "queued", "queued_at": time.time(), "result_artifact_id": "",
+        }
+        self._brief_queue.append(record)
+        self._brief_history[record["brief_id"]] = record
+        self._brief_by_fingerprint[fp] = record["brief_id"]
+        if bus is not None and hasattr(bus, "emit_nowait"):
+            try:
+                bus.emit_nowait(Event(topic="research.brief.queued", payload=dict(record), source="deep_research", priority=Priority.NORMAL))
+            except Exception:
+                logger.debug("Failed to emit research.brief.queued", exc_info=True)
+        if auto_run:
+            try:
+                asyncio.get_running_loop().create_task(
+                    self.process_next_brief(brain=brain, search_fn=search_fn, fetch_fn=fetch_fn, on_artifact=on_artifact, bus=bus)
+                )
+            except RuntimeError:
+                pass
+        return {"ok": True, "queued": True, "deduplicated": False, "queue_depth": len(self._brief_queue), "brief": dict(record)}
+
+    async def process_next_brief(
+        self,
+        *,
+        brain: Any = None,
+        search_fn: SearchFn | None = None,
+        fetch_fn: FetchFn | None = None,
+        on_artifact: ArtifactFn | None = None,
+        bus: Any = None,
+    ) -> dict[str, Any] | None:
+        """Pop and execute the oldest queued background research brief."""
+        if not self._brief_queue:
+            return None
+        brief = self._brief_queue.popleft()
+        brief["status"] = "running"
+        res = await self.run_research(
+            brief["query"], depth=brief["depth"], max_sources=brief["max_sources"],
+            brain=brain, search_fn=search_fn, fetch_fn=fetch_fn,
+            on_artifact=on_artifact, bus=bus, thread_id=brief["thread_id"],
+        )
+        ok = bool(res.get("ok"))
+        brief["status"] = "completed" if ok else "failed"
+        brief["result_artifact_id"] = str(res.get("artifact_id") or "")
+        brief["completed_at"] = time.time()
+        if bus is not None and hasattr(bus, "emit_nowait"):
+            try:
+                bus.emit_nowait(Event(
+                    topic="research.brief.completed",
+                    payload={"brief_id": brief["brief_id"], "query": brief["query"], "status": brief["status"],
+                             "ok": ok, "artifact_id": brief["result_artifact_id"], "source_count": int(res.get("source_count") or 0)},
+                    source="deep_research", priority=Priority.NORMAL,
+                ))
+            except Exception:
+                logger.debug("Failed to emit research.brief.completed", exc_info=True)
+        return {"ok": ok, "brief": dict(brief), "research": res}
 
     async def _emit_progress(
         self,
@@ -692,6 +786,44 @@ _GLOBAL_RESEARCH_ENGINE = DeepResearchEngine()
 
 def get_research_engine() -> DeepResearchEngine:
     return _GLOBAL_RESEARCH_ENGINE
+
+
+def enqueue_research_brief(
+    query: str,
+    *,
+    source: str = "browser_bridge_research_synapse",
+    reason: str = "",
+    depth: str = "standard",
+    max_sources: int = 6,
+    priority: str = "key2_background",
+    fingerprint: str = "",
+    context: dict[str, Any] | None = None,
+    bus: Any = None,
+    thread_id: str = "default",
+    auto_run: bool = False,
+    brain: Any = None,
+    search_fn: SearchFn | None = None,
+    fetch_fn: FetchFn | None = None,
+    on_artifact: ArtifactFn | None = None,
+) -> dict[str, Any]:
+    """Queue a Key-2 background research brief on the global DeepResearchEngine."""
+    return _GLOBAL_RESEARCH_ENGINE.enqueue_research_brief(
+        query,
+        source=source,
+        reason=reason,
+        depth=depth,
+        max_sources=max_sources,
+        priority=priority,
+        fingerprint=fingerprint,
+        context=context,
+        bus=bus,
+        thread_id=thread_id,
+        auto_run=auto_run,
+        brain=brain,
+        search_fn=search_fn,
+        fetch_fn=fetch_fn,
+        on_artifact=on_artifact,
+    )
 
 
 def register_research_tools(
