@@ -22,6 +22,7 @@ from core.cognition.belief_ledger_synapse import BeliefLedgerSynapse
 from core.reasoner import failure_aware_reasoner
 from core.recall import DEFAULT_RECALL_DB_PATH, TemporalRecallEngine
 from core.synapses.celestia_reasoner_cognition_synapse import CelestiaReasonerCognitionSynapse
+from core.synapses.claim_verifier_reasoner_synapse import verify_reasoner_claims
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_reasoner")
@@ -432,6 +433,14 @@ class CelestiaReasoner:
         plan["claim_verification_passed"] = cognition.falsified_claims == 0
         plan["claim_summary"] = cognition.claim_summary
         plan["cognition_verification"] = cognition.to_dict()
+        claim_audit = verify_reasoner_claims(draft_text, repo_root=ws_root)
+        plan["claim_findings"] = [f.to_dict() for f in claim_audit.findings]
+        plan["falsified_claims"] = [f.to_dict() for f in claim_audit.falsified]
+        plan["claim_audit"] = claim_audit.to_dict()
+        if not claim_audit.passed:
+            plan["claim_verification_passed"] = False
+            if not plan.get("claim_summary") or plan["claim_summary"] == "Skipped claim verification.":
+                plan["claim_summary"] = claim_audit.summary
         return plan
 
     def _load(self) -> None:
