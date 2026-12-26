@@ -25,6 +25,7 @@ import urllib.parse
 
 import httpx
 
+from core.memory_eviction_hook import invalidate_on_recall
 from core.personalities import (
     PersonaSettings,
     compose_dynamic_system_prompt,
@@ -3334,6 +3335,7 @@ class HybridBrain:
         idx_ver, idx_embedder = self._resolve_indexer_cache_meta(indexer)
         cache_active = bool(use_cache and self.config.rag_cache_enabled and self._context_cache.max_entries > 0)
         if cache_active:
+            invalidate_on_recall(self._context_cache, stats=self.stats)
             cached = self._context_cache.lookup(
                 query,
                 scope=scope,
