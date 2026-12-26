@@ -5389,6 +5389,22 @@ class HybridBrain:
                 "content": f"{raw_content[:1200].rstrip()}\n... [compacted mid-turn] ...\n{raw_content[-600:].lstrip()}\n{spill_note}",
             }
             compacted += 1
+        if compacted > 0:
+            try:
+                now_ts = time.time()
+                spill_files = sorted(
+                    (p for p in eff_dir.glob("*.txt") if p.is_file()),
+                    key=lambda p: p.stat().st_mtime,
+                    reverse=True,
+                )
+                for pos, sp in enumerate(spill_files):
+                    try:
+                        if pos >= 60 or (now_ts - sp.stat().st_mtime) > 86400.0:
+                            sp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            except OSError:
+                pass
         return compacted
 
     def _to_ollama_messages(self, messages: list[dict[str, Any]], *, image_b64: str | None) -> list[dict[str, Any]]:
@@ -7292,7 +7308,7 @@ class HybridBrain:
             except Exception:
                 pass
         # Post-turn zero-LLM experience distillation (learned fixes, procedural playbooks, entity graph)
-        if exp_engine is not None and getattr(resp, "tool_traces", ()) and hasattr(exp_engine, "distill_turn_experience"):
+        if exp_engine is not None and not is_worker and not isolated_turn and getattr(resp, "tool_traces", ()) and hasattr(exp_engine, "distill_turn_experience"):
             try:
                 exp_engine.distill_turn_experience(
                     user_text,

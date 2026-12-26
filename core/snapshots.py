@@ -232,11 +232,12 @@ class CheckpointManager:
                 file_map[rel] = {"sha256": digest, "size": len(data)}
 
             cp_id = f"cp_{int(time.time())}_{uuid.uuid4().hex[:6]}"
+            eff_source = str(source or "manual").strip()
             entry: dict[str, Any] = {
                 "id": cp_id,
                 "workspace_path": str(root),
                 "label": str(label or f"Checkpoint {cp_id}").strip(),
-                "source": str(source or "manual").strip(),
+                "source": eff_source,
                 "full_workspace": full_workspace,
                 "created_at": time.time(),
                 "file_count": len(file_map),
@@ -245,7 +246,10 @@ class CheckpointManager:
                 "files": file_map,
             }
             self._checkpoints[cp_id] = entry
-            self._save_index_unlocked()
+            if eff_source.lower() not in ("manual", "user"):
+                self._prune_auto_checkpoints_unlocked(max_auto=15)
+            else:
+                self._save_index_unlocked()
 
         summary = self._summary_entry(entry)
         self._emit("checkpoint.created", dict(summary))
@@ -435,6 +439,42 @@ class CheckpointManager:
         self._emit("checkpoint.restored", dict(payload))
         return payload
 
+    def _gc_orphan_blobs_unlocked(self) -> int:
+        referenced: set[str] = set()
+        for entry in self._checkpoints.values():
+            for fmeta in (entry.get("files") or {}).values():
+                if isinstance(fmeta, Mapping):
+                    sha = fmeta.get("sha256")
+                    if _is_valid_sha256(sha):
+                        referenced.add(str(sha))
+        removed_blobs = 0
+        if self._blobs_dir.is_dir():
+            for bp in self._blobs_dir.iterdir():
+                if bp.is_file() and bp.name not in referenced:
+                    try:
+                        bp.unlink(missing_ok=True)
+                        removed_blobs += 1
+                    except OSError:
+                        pass
+        return removed_blobs
+
+    def _prune_auto_checkpoints_unlocked(self, max_auto: int = 15) -> int:
+        keep_n = max(1, int(max_auto))
+        auto_entries = [
+            (cid, float(meta.get("created_at", 0.0)))
+            for cid, meta in self._checkpoints.items()
+            if str(meta.get("source") or "").strip().lower() not in ("manual", "user")
+        ]
+        auto_entries.sort(key=lambda item: item[1], reverse=True)
+        pruned = 0
+        for cid, _ts in auto_entries[keep_n:]:
+            self._checkpoints.pop(cid, None)
+            pruned += 1
+        self._save_index_unlocked()
+        if pruned > 0:
+            self._gc_orphan_blobs_unlocked()
+        return pruned
+
     def delete_checkpoint(self, checkpoint_id: str) -> bool:
         if not isinstance(checkpoint_id, str) or not checkpoint_id.strip():
             return False
@@ -444,23 +484,7 @@ class CheckpointManager:
             if removed is None:
                 return False
             self._save_index_unlocked()
-            # Garbage-collect unreferenced blobs
-            referenced: set[str] = set()
-            for entry in self._checkpoints.values():
-                for fmeta in (entry.get("files") or {}).values():
-                    if isinstance(fmeta, Mapping):
-                        sha = fmeta.get("sha256")
-                        if _is_valid_sha256(sha):
-                            referenced.add(str(sha))
-            for fmeta in (removed.get("files") or {}).values():
-                if not isinstance(fmeta, Mapping):
-                    continue
-                sha = str(fmeta.get("sha256") or "")
-                if _is_valid_sha256(sha) and sha not in referenced:
-                    try:
-                        (self._blobs_dir / sha).unlink(missing_ok=True)
-                    except OSError:
-                        pass
+            self._gc_orphan_blobs_unlocked()
             return True
 
 

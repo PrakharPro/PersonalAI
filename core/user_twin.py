@@ -61,6 +61,103 @@ _UNSAFE_SYCOPHANCY_RE: Final[re.Pattern[str]] = re.compile(
 )
 
 _WS_RE: Final[re.Pattern[str]] = re.compile(r"\s+")
+_WORD_RE: Final[re.Pattern[str]] = re.compile(r"[a-z0-9']+")
+_RULE_STOPWORDS: Final[frozenset[str]] = frozenset(
+    {"a", "an", "and", "are", "as", "at", "be", "by", "for", "from", "in", "into", "is", "it", "of", "on", "or", "the", "to", "with", "without", "your", "any", "that", "this", "each", "over", "them"}
+)
+_RULE_SYNONYMS: Final[dict[str, str]] = {
+    "validate": "verify",
+    "validating": "verify",
+    "validation": "verify",
+    "verify": "verify",
+    "verifying": "verify",
+    "verification": "verify",
+    "verified": "verify",
+    "check": "verify",
+    "checks": "verify",
+    "confirm": "verify",
+    "claim": "claim",
+    "claims": "claim",
+    "statement": "claim",
+    "statements": "claim",
+    "assertion": "claim",
+    "assertions": "claim",
+    "fact": "claim",
+    "facts": "claim",
+    "input": "claim",
+    "inputs": "claim",
+    "message": "claim",
+    "messages": "claim",
+    "source": "claim",
+    "sources": "claim",
+    "speak": "emit",
+    "speaking": "emit",
+    "post": "emit",
+    "posting": "emit",
+    "transmit": "emit",
+    "transmission": "emit",
+    "respond": "emit",
+    "responding": "emit",
+    "response": "emit",
+    "responses": "emit",
+    "share": "emit",
+    "sharing": "emit",
+    "accept": "emit",
+    "acceptance": "emit",
+    "accepting": "emit",
+    "repeat": "emit",
+    "repeating": "emit",
+    "true": "truth",
+    "truth": "truth",
+    "truthful": "truth",
+    "truthfulness": "truth",
+    "factual": "truth",
+    "certainty": "truth",
+    "authentic": "truth",
+    "authenticity": "truth",
+}
+_CONCRETE_RULE_ANCHORS: Final[frozenset[str]] = frozenset(
+    {
+        "pytest", "test", "tests", "diff", "diffs", "code", "file", "files", "commit",
+        "committing", "wrapper", "wrappers", "boilerplate", "concise", "terse", "tersely",
+        "automation", "proactive", "nudge", "nudges", "dismiss", "dismisses", "approve",
+        "approves", "plan", "plans", "git", "sql", "sqlite", "type", "types", "annotation",
+        "annotations", "api", "patch", "error", "errors", "bug", "bugs", "refactor",
+        "refactors", "compile", "python", "typescript", "react", "explanation", "explanations",
+        "filler", "stack", "workspace", "coding", "engineering",
+    }
+)
+_PLATITUDE_STEMS: Final[frozenset[str]] = frozenset(
+    {
+        "verify", "claim", "emit", "truth", "every", "always", "strict", "strictly",
+        "before", "all", "absolute", "vigilance", "protocol", "protocols", "record",
+        "chain", "channel", "channels", "prioritize", "maintain", "complete", "engage",
+        "process", "processing", "incoming", "request", "submission", "trust", "mode",
+        "distinguish", "intent", "internal", "state", "data", "information", "continue",
+        "continuing", "steward", "steward's", "acting", "committing", "change", "user",
+        "above", "times", "against", "you", "their", "them", "its",
+    }
+)
+
+
+def _canonical_rule_stems(text: str) -> frozenset[str]:
+    out: set[str] = set()
+    for raw in _WORD_RE.findall(str(text or "").lower()):
+        if len(raw) < 2 or raw in _RULE_STOPWORDS:
+            continue
+        out.add(_RULE_SYNONYMS.get(raw, raw))
+    return frozenset(out)
+
+
+def _is_generic_epistemic_platitude(text: str) -> bool:
+    stems = _canonical_rule_stems(text)
+    if not stems or not ({"verify", "truth"} & stems):
+        return False
+    # Concrete rules referencing engineering/workflow artifacts (pytest, diff, concise, automation, etc.) pass.
+    if stems & _CONCRETE_RULE_ANCHORS:
+        return False
+    overlap = len(stems & _PLATITUDE_STEMS)
+    return (overlap / float(len(stems))) >= 0.65
 
 
 def _write_json_atomic(path: Path, payload: Any) -> None:
@@ -178,6 +275,7 @@ class UserTwinEngine:
             "forged_tools_generated": 0,
         }
         self._recent_runtime_error_ts: float = 0.0
+        self._last_distill_evidence_hash: str = ""
         self._unsubs: list[Callable[[], None]] = []
         self._load()
         if self._bus is not None:
@@ -245,6 +343,8 @@ class UserTwinEngine:
                 for k in self._stats:
                     if k in raw["stats"]:
                         self._stats[k] = max(0, int(raw["stats"][k] or 0))
+            if isinstance(raw.get("last_distill_evidence_hash"), str):
+                self._last_distill_evidence_hash = raw["last_distill_evidence_hash"]
         except Exception:
             logger.warning("Failed loading UserTwin state from %s", self._state_path, exc_info=True)
 
@@ -254,6 +354,7 @@ class UserTwinEngine:
                 "rules": list(self._rules[-MAX_TWIN_RULES:]),
                 "steward_feedback": {k: dict(v) for k, v in self._steward_feedback.items()},
                 "stats": dict(self._stats),
+                "last_distill_evidence_hash": self._last_distill_evidence_hash,
                 "updated_at": self._now_iso(),
             }
         try:
@@ -287,14 +388,29 @@ class UserTwinEngine:
             self._emit("user_twin.rule.vetoed", {"rule_text": clean, "source": source})
             return {"ok": False, "vetoed": True, "reason": "ronova_epistemic_veto", "rule_text": clean}
 
+        if not pinned and _is_generic_epistemic_platitude(clean):
+            return {"ok": False, "vetoed": False, "skipped": True, "reason": "generic_platitude", "rule_text": clean}
+
         now_ts = float(self._clock())
         dom = str(domain or "general").strip().lower() or "general"
         norm_key = re.sub(r"[^a-z0-9]+", " ", clean.lower()).strip()
+        cand_stems = _canonical_rule_stems(clean)
 
         with self._lock:
             for existing in self._rules:
-                ex_key = re.sub(r"[^a-z0-9]+", " ", str(existing.get("text") or "").lower()).strip()
-                if ex_key == norm_key or (len(norm_key) >= 18 and (norm_key in ex_key or ex_key in norm_key)):
+                ex_text = str(existing.get("text") or "")
+                ex_key = re.sub(r"[^a-z0-9]+", " ", ex_text.lower()).strip()
+                ex_stems = _canonical_rule_stems(ex_text)
+                stem_jaccard = (
+                    len(cand_stems & ex_stems) / float(len(cand_stems | ex_stems))
+                    if (len(cand_stems) >= 3 and len(ex_stems) >= 3 and (cand_stems | ex_stems))
+                    else 0.0
+                )
+                if (
+                    ex_key == norm_key
+                    or (len(norm_key) >= 18 and (norm_key in ex_key or ex_key in norm_key))
+                    or stem_jaccard >= 0.52
+                ):
                     cur_w = self._effective_weight(existing, now_ts)
                     existing["weight"] = round(min(1.50, cur_w + 0.18), 4)
                     existing["confirmations"] = int(existing.get("confirmations", 1)) + 1
@@ -538,7 +654,7 @@ class UserTwinEngine:
             fallback = _deterministic_distill_from_diff(fpath, old_txt, new_txt)
             distilled = await self._distill_rule_on_key2(
                 "Distill ONE concise (<22 words) coding style/architecture preference rule from how the user rewrote Kiri's edit. "
-                "Output ONLY the imperative rule sentence (never weaken testing/verification):\n"
+                "Output ONLY the concrete imperative rule sentence:\n"
                 f"File: {Path(fpath).name}\nDiff:\n{diff_preview[:900]}",
                 fallback,
             )
@@ -556,7 +672,7 @@ class UserTwinEngine:
             fallback = _deterministic_distill_from_correction(user_text)
             distilled = await self._distill_rule_on_key2(
                 "Distill ONE concise (<22 words) standing user preference rule from this user correction. "
-                "Output ONLY the imperative rule sentence (never weaken testing/verification):\n"
+                "Output ONLY the concrete imperative rule sentence:\n"
                 f"Correction: {str(user_text)[:400]}",
                 fallback,
             )
@@ -761,11 +877,17 @@ class UserTwinEngine:
                     (f"User values proactive '{lbl}' assistance and approves it consistently.", "steward")
                 )
 
-        # 4. Optional Key-2 LLM synthesis rule when evidence is rich
-        if use_llm and evidence_lines and self._resolve(self._brain, "brain") is not None:
+        # 4. Optional Key-2 LLM synthesis rule when evidence is rich and changed since last distillation
+        ev_hash = _sha256_text("\n".join(evidence_lines)) if evidence_lines else ""
+        if (
+            use_llm
+            and evidence_lines
+            and ev_hash != self._last_distill_evidence_hash
+            and self._resolve(self._brain, "brain") is not None
+        ):
             llm_prompt = (
-                "Distill ONE concise (<22 words) standing user behavioral rule from this 14-day telemetry. "
-                "Output ONLY the imperative rule sentence (never weaken verification or truthfulness):\n"
+                "Distill ONE concise (<22 words) standing user workflow or coding-style rule from this 14-day telemetry. "
+                "Output ONLY the concrete imperative rule sentence:\n"
                 + "\n".join(f"- {ln}" for ln in evidence_lines[:6])
             )
             fallback_rule = candidates[0][0] if candidates else ""
@@ -773,6 +895,8 @@ class UserTwinEngine:
                 distilled = await self._distill_rule_on_key2(llm_prompt, fallback_rule)
                 if distilled and distilled != fallback_rule:
                     candidates.append((distilled, "general"))
+            with self._lock:
+                self._last_distill_evidence_hash = ev_hash
 
         applied: list[dict[str, Any]] = []
         vetoed = 0

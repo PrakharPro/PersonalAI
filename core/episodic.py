@@ -232,11 +232,28 @@ def create_open_loop(
     prio = max(1, min(10, int(priority)))
 
     if hasattr(memory, "list_open_loops"):
+        _stop = {"the", "and", "for", "with", "that", "this", "from", "was", "were", "are", "been", "not", "has", "have", "all", "still", "more", "about", "into", "one", "observation", "recurring", "thread"}
+
+        def _loop_tokens(text: str) -> frozenset[str]:
+            return frozenset(
+                tok
+                for tok in re.findall(r"[a-z0-9_]{3,}", text.casefold())
+                if tok not in _stop
+            )
+
         topic_norm = clean_topic.casefold()
+        cand_toks = _loop_tokens(f"{clean_topic} {clean_ctx}")
         for existing in memory.list_open_loops(statuses=("open", "surfaced"), limit=25):
-            ex_topic = _clean_text(existing.get("topic", ""), max_len=100).casefold()
-            if ex_topic == topic_norm:
+            ex_topic_raw = _clean_text(existing.get("topic", ""), max_len=100)
+            ex_ctx_raw = _clean_text(existing.get("context_summary", ""), max_len=240)
+            if ex_topic_raw.casefold() == topic_norm:
                 return dict(existing)
+            ex_toks = _loop_tokens(f"{ex_topic_raw} {ex_ctx_raw}")
+            if len(cand_toks) >= 3 and len(ex_toks) >= 3:
+                inter = len(cand_toks & ex_toks)
+                union = len(cand_toks | ex_toks)
+                if union > 0 and (inter / float(union)) >= 0.45:
+                    return dict(existing)
 
     kwargs: dict[str, Any] = {
         "topic": clean_topic,

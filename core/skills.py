@@ -55,6 +55,25 @@ _GENERIC_TOOL_WORDS: frozenset[str] = frozenset(
 )
 
 
+_EPHEMERAL_SKILL_PATTERN_RE = re.compile(
+    r"(?:\b(?:mtg|bb|ov|run|trial|cmp|bill|law|edict|disp|aud|prop|act)[-_][0-9a-f]{4,}\b"
+    r"|\bexecute\s+accord\b"
+    r"|\bobjective\s*:\s*audit\b"
+    r"|\blockdown\s+l-?\d"
+    r"|\bby\s+order\s+of\s+the\s+heavenly\s+principles\b"
+    r"|\bpolitical\s+escalation\b"
+    r"|\bautonomous\s+shade\b"
+    r"|</?shade-"
+    r"|\bbackground\s+agent\s+task\b"
+    r"|\bcuriosity\s+wondering\b"
+    r"|\bcrown\s+charter\b"
+    r"|\bveto\s+override\b"
+    r"|\bparliamentary\s+override\b"
+    r"|\bstatutory\s+denominator\b)",
+    re.IGNORECASE,
+)
+
+
 def _slugify(name: str) -> str:
     slug = _SLUG_RE.sub("-", str(name or "skill").strip().lower()).strip("-_")
     return slug[:60] or "skill"
@@ -711,6 +730,13 @@ class SkillManager:
 
         clean_desc = str(description if description is not None else "").strip()
         clean_sig = str(playbook_signature or "").strip()
+        if _EPHEMERAL_SKILL_PATTERN_RE.search(f"{clean_name} {clean_desc} {clean_sig}"):
+            return {
+                "ok": False,
+                "created": False,
+                "error": "epistemic_quarantine: ephemeral or Celestia theater pattern blocked",
+                "validation": None,
+            }
         clean_steps = [str(s or "").strip() for s in (steps or ()) if str(s or "").strip()]
         numbered = "\n".join(f"{idx}. {step}" for idx, step in enumerate(clean_steps, start=1))
         instructions = f"# {clean_name}\n\n## Steps\n{numbered}" if numbered else f"# {clean_name}"

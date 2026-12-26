@@ -39,11 +39,20 @@ _PROSE_SLOT_RE = re.compile(
 )
 _TRAILING_PREPS: frozenset[str] = frozenset({"in", "for", "on", "of", "at", "to", "with", "from", "by", "and"})
 _EPHEMERAL_INTERNAL_PLAYBOOK_RE = re.compile(
-    r"(?:\b(?:mtg|bb|ov|run|trial)-[0-9a-f]{6,}\b"
+    r"(?:\b(?:mtg|bb|ov|run|trial|cmp|bill|law|edict|disp|aud|prop|act)[-_][0-9a-f]{4,}\b"
     r"|\bexecute\s+accord\b"
     r"|\bobjective\s*:\s*audit\b"
     r"|\blockdown\s+l-?\d"
-    r"|\bby\s+order\s+of\s+the\s+heavenly\s+principles\b)",
+    r"|\bby\s+order\s+of\s+the\s+heavenly\s+principles\b"
+    r"|\bpolitical\s+escalation\b"
+    r"|\bautonomous\s+shade\b"
+    r"|</?shade-"
+    r"|\bbackground\s+agent\s+task\b"
+    r"|\bcuriosity\s+wondering\b"
+    r"|\bcrown\s+charter\b"
+    r"|\bveto\s+override\b"
+    r"|\bparliamentary\s+override\b"
+    r"|\bstatutory\s+denominator\b)",
     re.IGNORECASE,
 )
 
@@ -773,15 +782,19 @@ class OuroborosEngine:
                         candidate_domains = ["general"]
 
                     for dom in dict.fromkeys(candidate_domains):
-                        ev_res = await _maybe_await(
-                            evolver.evolve_domain(
-                                dom,
-                                experience_engine=exp,
-                                telemetry_engine=telemetry,
-                                brain=self._brain,
-                                bus=self._bus,
-                            )
-                        )
+                        ev_kw: dict[str, Any] = {
+                            "experience_engine": exp,
+                            "telemetry_engine": telemetry,
+                            "brain": self._brain,
+                            "bus": self._bus,
+                        }
+                        try:
+                            sig_params = inspect.signature(evolver.evolve_domain).parameters
+                            if "require_empirical_signal" in sig_params:
+                                ev_kw["require_empirical_signal"] = True
+                        except (TypeError, ValueError):
+                            pass
+                        ev_res = await _maybe_await(evolver.evolve_domain(dom, **ev_kw))
                         if isinstance(ev_res, Mapping):
                             promoted = bool(ev_res.get("promoted", False))
                             champ = ev_res.get("champion") if isinstance(ev_res.get("champion"), Mapping) else {}

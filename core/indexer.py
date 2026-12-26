@@ -56,6 +56,20 @@ SKIP_DIR_NAMES: Final[frozenset[str]] = frozenset(
         "coverage",
     }
 )
+SKIP_FILE_NAMES: Final[frozenset[str]] = frozenset(
+    {
+        "package-lock.json",
+        "yarn.lock",
+        "pnpm-lock.yaml",
+        "bun.lock",
+        "bun.lockb",
+        "poetry.lock",
+        "cargo.lock",
+        "uv.lock",
+        "composer.lock",
+        "gemfile.lock",
+    }
+)
 
 PYTHON_EXTS: Final[frozenset[str]] = frozenset({".py", ".pyw", ".pyi"})
 CODE_REGEX_EXTS: Final[frozenset[str]] = frozenset(
@@ -860,12 +874,16 @@ class KnowledgeIndexer:
 
     def _walk_supported_files(self, root: Path) -> list[Path]:
         if root.is_file():
+            if root.name.lower() in SKIP_FILE_NAMES or root.name.startswith("~$"):
+                return []
             return [root] if root.suffix.lower() in SUPPORTED_EXTS else []
         found: list[Path] = []
         for dirpath, dirnames, filenames in os.walk(root):
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIR_NAMES and not d.startswith(".git")]
             base = Path(dirpath)
             for fname in filenames:
+                if fname.lower() in SKIP_FILE_NAMES or fname.startswith("~$"):
+                    continue
                 fp = base / fname
                 if fp.suffix.lower() in SUPPORTED_EXTS:
                     found.append(fp)
@@ -1134,7 +1152,12 @@ class KnowledgeIndexer:
                 "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
             }
 
-        if fp.suffix.lower() not in SUPPORTED_EXTS or st.st_size > MAX_FILE_BYTES:
+        if (
+            fp.name.lower() in SKIP_FILE_NAMES
+            or fp.name.startswith("~$")
+            or fp.suffix.lower() not in SUPPORTED_EXTS
+            or st.st_size > MAX_FILE_BYTES
+        ):
             if prev_row is not None:
                 with self._write_tx() as conn:
                     conn.execute("DELETE FROM knowledge_chunks WHERE file_path = ?", (fp_str,))
@@ -1381,16 +1404,51 @@ class KnowledgeIndexer:
         path_str = str(resolved)
         clean_label = str(label or resolved.name or path_str).strip()[:120]
         now_iso = _utc_now_iso()
+        covered_parent: dict[str, Any] | None = None
+        removed_children = False
         with self._write_tx() as conn:
-            conn.execute(
-                """
-                INSERT INTO knowledge_folders (path, label, kind, created_at)
-                VALUES (?, ?, ?, ?)
-                ON CONFLICT(path) DO UPDATE SET label = excluded.label, kind = excluded.kind
-                """,
-                (path_str, clean_label, clean_kind, now_iso),
-            )
-            row = conn.execute("SELECT * FROM knowledge_folders WHERE path = ?", (path_str,)).fetchone()
+            existing_rows = conn.execute(
+                "SELECT id, path, label, kind, created_at FROM knowledge_folders WHERE kind = ?",
+                (clean_kind,),
+            ).fetchall()
+            subsumed_paths: list[tuple[int, str]] = []
+            for ex in existing_rows:
+                ex_p = Path(str(ex["path"])).resolve()
+                if ex_p == resolved:
+                    continue
+                if resolved.is_relative_to(ex_p):
+                    covered_parent = {
+                        "id": int(ex["id"]),
+                        "path": str(ex["path"]),
+                        "label": str(ex["label"]),
+                        "kind": str(ex["kind"]),
+                        "created_at": str(ex["created_at"]),
+                        "covered_by_parent": True,
+                    }
+                    break
+                if ex_p.is_relative_to(resolved):
+                    subsumed_paths.append((int(ex["id"]), str(ex["path"])))
+            if covered_parent is None:
+                for child_id, child_path in subsumed_paths:
+                    conn.execute("DELETE FROM knowledge_chunks WHERE root_path = ?", (child_path,))
+                    conn.execute("DELETE FROM indexed_files WHERE root_path = ?", (child_path,))
+                    conn.execute("DELETE FROM knowledge_folders WHERE id = ?", (child_id,))
+                    removed_children = True
+                conn.execute(
+                    """
+                    INSERT INTO knowledge_folders (path, label, kind, created_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(path) DO UPDATE SET label = excluded.label, kind = excluded.kind
+                    """,
+                    (path_str, clean_label, clean_kind, now_iso),
+                )
+                row = conn.execute("SELECT * FROM knowledge_folders WHERE path = ?", (path_str,)).fetchone()
+            else:
+                row = None
+        if covered_parent is not None:
+            return covered_parent
+        if removed_children:
+            self._invalidate_vector_cache()
         assert row is not None
         out = {
             "id": int(row["id"]),

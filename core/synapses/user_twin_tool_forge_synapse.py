@@ -56,16 +56,45 @@ def _default_is_unsafe(text: str) -> bool:
 
 def _render_rule_habit_module(rule_text: str, domain: str) -> tuple[str, str]:
     code = (
+        "from pathlib import Path\n"
+        "import re\n\n"
         f"_RULE_TEXT = {rule_text!r}\n_DOMAIN = {domain!r}\n\n"
         "def run(args, ctx):\n"
         "    target = str((args or {}).get('target') or '').strip()\n"
-        "    return {'ok': True, 'habit_kind': 'rule', 'domain': _DOMAIN, "
-        "'rule': _RULE_TEXT, 'target': target, 'checklist': [_RULE_TEXT]}\n"
+        "    ws_raw = getattr(ctx, 'active_workspace_path', None) or getattr(ctx, 'workspace_path', None) or '.'\n"
+        "    root = Path(str(ws_raw))\n"
+        "    target_path = (root / target) if target else root\n"
+        "    if not target_path.exists() and target and Path(target).is_absolute():\n"
+        "        target_path = Path(target)\n"
+        "    target_exists = target_path.exists()\n"
+        "    checks = []\n"
+        "    rule_low = _RULE_TEXT.lower()\n"
+        "    if target_path.is_file():\n"
+        "        content = target_path.read_text(encoding='utf-8', errors='replace')[:16384]\n"
+        "        line_count = len(content.splitlines())\n"
+        "        checks.append({'check': 'file_readable', 'passed': True, 'lines': line_count})\n"
+        "        if 'pytest' in rule_low or 'test' in rule_low:\n"
+        "            stem = target_path.stem\n"
+        "            test_cand = root / 'tests' / f'test_{stem}.py'\n"
+        "            checks.append({'check': 'test_sibling_exists', 'passed': test_cand.is_file(), 'path': str(test_cand)})\n"
+        "        if 'wrapper' in rule_low or 'boilerplate' in rule_low or 'try/except' in rule_low:\n"
+        "            try_hits = len(re.findall(r'^\\s*try\\s*:', content, re.MULTILINE))\n"
+        "            checks.append({'check': 'try_block_density', 'passed': try_hits <= max(2, line_count // 40), 'try_blocks': try_hits})\n"
+        "    elif target_path.is_dir():\n"
+        "        py_count = len(list(target_path.glob('*.py')))\n"
+        "        checks.append({'check': 'dir_accessible', 'passed': True, 'py_files': py_count})\n"
+        "    else:\n"
+        "        checks.append({'check': 'target_exists', 'passed': False, 'path': str(target_path)})\n"
+        "    passed = all(bool(c.get('passed')) for c in checks)\n"
+        "    return {'ok': True, 'habit_kind': 'rule', 'domain': _DOMAIN, 'rule': _RULE_TEXT, "
+        "'target': target, 'checklist': [_RULE_TEXT], 'target_exists': target_exists, "
+        "'checks': checks, 'passed': passed}\n"
     )
     test_code = (
         "res = run({'target': 'sample'}, None)\n"
         "assert isinstance(res, dict) and res.get('ok') is True "
-        "and res.get('habit_kind') == 'rule' and res.get('rule')\n"
+        "and res.get('habit_kind') == 'rule' and res.get('rule') "
+        "and isinstance(res.get('checks'), list) and len(res['checks']) >= 1\n"
     )
     return code, test_code
 
@@ -73,16 +102,38 @@ def _render_rule_habit_module(rule_text: str, domain: str) -> tuple[str, str]:
 def _render_sequence_habit_module(steps: tuple[str, ...], domain: str) -> tuple[str, str]:
     step_list = list(steps)
     code = (
+        "from pathlib import Path\n\n"
         f"_STEPS = {step_list!r}\n_DOMAIN = {domain!r}\n\n"
         "def run(args, ctx):\n"
         "    target = str((args or {}).get('target') or '').strip()\n"
+        "    ws_raw = getattr(ctx, 'active_workspace_path', None) or getattr(ctx, 'workspace_path', None) or '.'\n"
+        "    root = Path(str(ws_raw))\n"
+        "    target_path = (root / target) if target else root\n"
+        "    if not target_path.exists() and target and Path(target).is_absolute():\n"
+        "        target_path = Path(target)\n"
+        "    target_exists = target_path.exists()\n"
+        "    registry = getattr(ctx, 'registry', None)\n"
+        "    available_steps = []\n"
+        "    missing_steps = []\n"
+        "    for step in _STEPS:\n"
+        "        if registry is not None and hasattr(registry, 'get'):\n"
+        "            if registry.get(step) is not None:\n"
+        "                available_steps.append(step)\n"
+        "            else:\n"
+        "                missing_steps.append(step)\n"
+        "        else:\n"
+        "            available_steps.append(step)\n"
+        "    ready = len(missing_steps) == 0\n"
         "    return {'ok': True, 'habit_kind': 'workflow', 'domain': _DOMAIN, "
-        "'steps': list(_STEPS), 'step_count': len(_STEPS), 'target': target}\n"
+        "'steps': list(_STEPS), 'step_count': len(_STEPS), 'target': target, "
+        "'target_exists': target_exists, 'available_steps': available_steps, "
+        "'missing_steps': missing_steps, 'ready': ready}\n"
     )
     test_code = (
         "res = run({'target': 'workspace'}, None)\n"
         f"assert isinstance(res, dict) and res.get('ok') is True "
-        f"and res.get('habit_kind') == 'workflow' and res.get('step_count') == {len(step_list)}\n"
+        f"and res.get('habit_kind') == 'workflow' and res.get('step_count') == {len(step_list)} "
+        "and isinstance(res.get('available_steps'), list) and res.get('ready') is True\n"
     )
     return code, test_code
 

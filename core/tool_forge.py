@@ -58,12 +58,32 @@ def _validate_tool_source(code: str) -> tuple[bool, str]:
         tree = ast.parse(src, filename="<forged_tool>")
     except SyntaxError as exc:
         return False, f"SyntaxError at line {exc.lineno}: {exc.msg}"
-    has_run = any(
-        isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "run"
-        for node in tree.body
+    run_node = next(
+        (
+            node
+            for node in tree.body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == "run"
+        ),
+        None,
     )
-    if not has_run:
+    if run_node is None:
         return False, "Forged tool module must define a top-level `def run(args, ctx)` or `async def run(args, ctx)` function."
+    body = [
+        stmt
+        for stmt in run_node.body
+        if not (isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) and isinstance(stmt.value.value, str))
+    ]
+    if not body or all(isinstance(stmt, ast.Pass) for stmt in body):
+        return False, "Forged tool `run()` must contain real logic, not an empty/pass stub."
+    if (
+        len(body) == 1
+        and isinstance(body[0], ast.Return)
+        and (
+            body[0].value is None
+            or isinstance(body[0].value, ast.Constant)
+        )
+    ):
+        return False, "Forged tool `run()` must perform real computation, not return a static literal."
     return True, ""
 
 
@@ -169,11 +189,17 @@ class ToolForge:
         self,
         registry: ToolRegistry | None = None,
         *,
-        forged_dir: Path | str = Path("skills/forged_tools"),
+        forged_dir: Path | str | None = None,
+        seed_dir: Path | str | None = None,
         bus: Any = None,
     ) -> None:
         self._registry: ToolRegistry | None = registry
-        self._forged_dir = Path(forged_dir)
+        if forged_dir is None:
+            self._forged_dir = Path("data/forged_tools")
+            self._seed_dir: Path | None = Path(seed_dir) if seed_dir is not None else Path("skills/forged_tools")
+        else:
+            self._forged_dir = Path(forged_dir)
+            self._seed_dir = Path(seed_dir) if seed_dir is not None else None
         self._registry_file = self._forged_dir / "_registry.json"
         self._bus = bus
         self._lock = threading.RLock()
@@ -183,6 +209,25 @@ class ToolForge:
     @property
     def forged_dir(self) -> Path:
         return self._forged_dir
+
+    @property
+    def seed_dir(self) -> Path | None:
+        return self._seed_dir
+
+    def _module_path_for(self, slug: str, meta: Mapping[str, Any] | None = None) -> Path:
+        runtime_path = self._forged_dir / f"{slug}.py"
+        if runtime_path.is_file():
+            return runtime_path
+        src_dir = str((meta or {}).get("_source_dir") or "").strip()
+        if src_dir:
+            cand = Path(src_dir) / f"{slug}.py"
+            if cand.is_file():
+                return cand
+        if self._seed_dir is not None:
+            seed_path = self._seed_dir / f"{slug}.py"
+            if seed_path.is_file():
+                return seed_path
+        return runtime_path
 
     @property
     def registry(self) -> ToolRegistry | None:
@@ -205,21 +250,46 @@ class ToolForge:
         self._bus = bus
 
     def _load_metadata_unlocked(self) -> None:
-        if not self._registry_file.is_file():
-            self._meta = {}
-            return
-        try:
-            raw = json.loads(self._registry_file.read_text(encoding="utf-8"))
-            tools_map = raw.get("tools", raw) if isinstance(raw, dict) else {}
-            if isinstance(tools_map, dict):
-                self._meta = {str(k): dict(v) for k, v in tools_map.items() if isinstance(v, dict)}
-        except Exception as exc:
-            logger.warning("Failed reading forged tools registry %s: %s", self._registry_file, exc)
-            self._meta = {}
+        merged: dict[str, dict[str, Any]] = {}
+        if self._seed_dir is not None and self._seed_dir.resolve() != self._forged_dir.resolve():
+            seed_reg = self._seed_dir / "_registry.json"
+            if seed_reg.is_file():
+                try:
+                    raw_seed = json.loads(seed_reg.read_text(encoding="utf-8"))
+                    seed_map = raw_seed.get("tools", raw_seed) if isinstance(raw_seed, dict) else {}
+                    if isinstance(seed_map, dict):
+                        for k, v in seed_map.items():
+                            if isinstance(v, dict):
+                                rec = dict(v)
+                                rec["_source_dir"] = str(self._seed_dir)
+                                rec["read_only_seed"] = True
+                                merged[str(k)] = rec
+                except Exception as exc:
+                    logger.warning("Failed reading seed forged tools registry %s: %s", seed_reg, exc)
+        if self._registry_file.is_file():
+            try:
+                raw = json.loads(self._registry_file.read_text(encoding="utf-8"))
+                tools_map = raw.get("tools", raw) if isinstance(raw, dict) else {}
+                if isinstance(tools_map, dict):
+                    for k, v in tools_map.items():
+                        if isinstance(v, dict):
+                            rec = dict(v)
+                            rec.pop("_source_dir", None)
+                            rec["read_only_seed"] = False
+                            merged[str(k)] = rec
+            except Exception as exc:
+                logger.warning("Failed reading forged tools registry %s: %s", self._registry_file, exc)
+        self._meta = merged
 
     def _save_metadata_unlocked(self) -> None:
         self._forged_dir.mkdir(parents=True, exist_ok=True)
-        payload = {"version": 1, "updated_at": time.time(), "tools": self._meta}
+        runtime_tools: dict[str, dict[str, Any]] = {}
+        for slug, rec in self._meta.items():
+            if rec.get("read_only_seed"):
+                continue
+            clean_rec = {k: v for k, v in rec.items() if k not in ("_source_dir", "read_only_seed")}
+            runtime_tools[slug] = clean_rec
+        payload = {"version": 1, "updated_at": time.time(), "tools": runtime_tools}
         tmp = self._registry_file.with_suffix(".tmp")
         tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True), encoding="utf-8")
         os.replace(tmp, self._registry_file)
@@ -261,7 +331,7 @@ class ToolForge:
     def _hot_register_unlocked(self, slug: str, meta: dict[str, Any]) -> bool:
         if self._registry is None:
             return False
-        mod_path = self._forged_dir / f"{slug}.py"
+        mod_path = self._module_path_for(slug, meta)
         if not mod_path.is_file():
             return False
 
@@ -471,7 +541,7 @@ class ToolForge:
             if slug is None:
                 return None
             meta = dict(self._meta[slug])
-            mod_path = self._forged_dir / f"{slug}.py"
+            mod_path = self._module_path_for(slug, meta)
             meta["code"] = mod_path.read_text(encoding="utf-8") if mod_path.is_file() else ""
             return meta
 
@@ -481,7 +551,7 @@ class ToolForge:
             slug = self._resolve_slug_unlocked(name)
             if slug is None:
                 return {"ok": False, "error": f"Forged tool not found: {name!r}"}
-            mod_path = self._forged_dir / f"{slug}.py"
+            mod_path = self._module_path_for(slug, self._meta[slug])
             if not mod_path.is_file():
                 return {"ok": False, "error": f"Source file missing: {mod_path}"}
             eff_test = str(self._meta[slug].get("test_code") or "") if test_code is None else str(test_code)

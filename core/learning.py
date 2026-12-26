@@ -82,6 +82,35 @@ _TOKEN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{1,48}")
 _NORM_WS_RE = re.compile(r"\s+")
 _NORM_HEX_RE = re.compile(r"\b0x[0-9a-fA-F]{4,}\b")
 _NORM_LINE_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
+_EPHEMERAL_ID_RE = re.compile(
+    r"^(?:cmp|mtg|bill|law|disp|edict|prop|act|pred|run|ov|bb|aud|tw|ut|cp|ouro)[-_][0-9a-f]{4,}$",
+    re.IGNORECASE,
+)
+_SHADE_TAG_RE = re.compile(r"</?shade-[a-z0-9_-]+[^>]*>", re.IGNORECASE)
+_CELESTIA_THEATER_RE = re.compile(
+    r"(?:\[(?:POLITICAL ESCALATION|AUTONOMOUS SHADE|Automation\s*#\d+)|\bExecute\s+Accord\b|\bBackground\s+agent\s+task\s*#\d+|</?shade-stance\b)",
+    re.IGNORECASE,
+)
+_CELESTIA_ONLY_TOOLS: frozenset[str] = frozenset(
+    {
+        "propose_parliament_bill",
+        "propose_crown_charter",
+        "file_throne_complaint",
+        "override_throne_veto",
+        "celestia_blackboard",
+        "shade_meeting",
+        "shade_consult",
+        "shade_handoff",
+        "economy_ledger",
+        "parliament_ledger",
+        "request_token_bypass",
+        "issue_token_advisory",
+        "political_calculus",
+    }
+)
+_NOISE_ENTITIES: frozenset[str] = frozenset(
+    {"no_action", "political_escalation", "autonomous_pulse", "private_accord"}
+)
 
 
 def _utc_now_iso() -> str:
@@ -175,6 +204,8 @@ def _fts_quote(token: str) -> str:
 
 
 def _summarize_args(args: Any, *, max_len: int = 120) -> str:
+    if isinstance(args, str):
+        return _clean_text(args, max_len=max_len)
     if not isinstance(args, dict) or not args:
         return ""
     parts: list[str] = []
@@ -193,6 +224,12 @@ def _trace_ok(trace: dict[str, Any]) -> bool:
         return bool(trace["ok"])
     if "success" in trace:
         return bool(trace["success"])
+    if "status" in trace:
+        st = str(trace.get("status") or "").strip().lower()
+        if st in ("err", "error", "failed", "fail", "denied", "blocked", "timeout"):
+            return False
+        if st in ("ok", "success", "completed", "passed"):
+            return True
     return not bool(trace.get("error"))
 
 
@@ -200,9 +237,20 @@ def _trace_error(trace: dict[str, Any]) -> str:
     err = str(trace.get("error") or "").strip()
     if err:
         return err
-    out = str(trace.get("output") or trace.get("result") or "").strip()
-    if out and not _trace_ok(trace):
-        return out
+    if not _trace_ok(trace):
+        for key in ("output", "output_preview", "result", "summary"):
+            raw = str(trace.get(key) or "").strip()
+            if not raw:
+                continue
+            if raw.startswith("{"):
+                try:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, dict) and parsed.get("error"):
+                        return str(parsed["error"]).strip()
+                except Exception:
+                    pass
+            if raw.lower() not in ("err", "error", "failed"):
+                return raw
     return ""
 
 
@@ -549,7 +597,7 @@ class ExperienceEngine:
             raise ValueError("title and non-empty steps are required for record_playbook.")
         if not clean_trigger:
             clean_trigger = clean_title
-        clean_summary = _clean_text(summary, max_len=360)
+        clean_summary = _clean_text(_SHADE_TAG_RE.sub("", str(summary or "")), max_len=360)
         scope = _normalize_scope(workspace_scope)
         steps_json = json.dumps(clean_steps, ensure_ascii=False)
         dur = max(0.0, float(duration_ms or 0.0))
@@ -733,6 +781,12 @@ class ExperienceEngine:
         """Fast zero-LLM heuristic distiller extracting error->fixes, playbooks, and graph entities."""
         scope = _normalize_scope(workspace_scope)
         traces = [t for t in (tool_traces or []) if isinstance(t, dict)]
+        clean_reply_text = _SHADE_TAG_RE.sub("", str(final_reply or ""))
+        if _CELESTIA_THEATER_RE.search(str(user_text or "")) or (
+            traces and all(_trace_name(t).lower() in _CELESTIA_ONLY_TOOLS for t in traces if _trace_name(t))
+            and any(_trace_name(t) for t in traces)
+        ):
+            return {"fixes": [], "playbooks": [], "entities": [], "edges": [], "skipped": "epistemic_quarantine"}
         fixes_recorded: list[dict[str, Any]] = []
         playbooks_recorded: list[dict[str, Any]] = []
         entities_upserted: list[dict[str, Any]] = []
@@ -765,8 +819,8 @@ class ExperienceEngine:
                     for k in range(fail_pos + 1, idx)
                     if _trace_name(traces[k]) and _trace_ok(traces[k])
                 ]
-                succ_args = _summarize_args(tr.get("args", tr.get("arguments")))
-                fail_args = _summarize_args(fail_tr.get("args", fail_tr.get("arguments")))
+                succ_args = _summarize_args(tr.get("args", tr.get("arguments", tr.get("args_preview"))))
+                fail_args = _summarize_args(fail_tr.get("args", fail_tr.get("arguments", fail_tr.get("args_preview"))))
                 fix_parts: list[str] = []
                 if intervening:
                     fix_parts.append("Run " + " -> ".join(intervening[:3]))
@@ -795,13 +849,13 @@ class ExperienceEngine:
             total_dur = 0.0
             for tr in ok_traces[:10]:
                 tname = _trace_name(tr)
-                s_args = _summarize_args(tr.get("args", tr.get("arguments")), max_len=90)
+                s_args = _summarize_args(tr.get("args", tr.get("arguments", tr.get("args_preview"))), max_len=90)
                 steps.append(f"{tname}({s_args})" if s_args else tname)
                 total_dur += _trace_duration_ms(tr)
             trigger_tokens = _extract_tokens(user_text, max_tokens=8)
             trigger_pattern = " ".join(trigger_tokens) if trigger_tokens else _clean_text(user_text, max_len=120)
             clean_title = _clean_text(user_text, max_len=84) or (" -> ".join(_trace_name(t) for t in ok_traces[:4]))
-            summary = _clean_text(final_reply, max_len=240)
+            summary = _clean_text(clean_reply_text, max_len=240)
             pb = self.record_playbook(
                 title=clean_title,
                 trigger_pattern=trigger_pattern,
@@ -817,8 +871,8 @@ class ExperienceEngine:
             part
             for part in (
                 str(user_text or ""),
-                str(final_reply or ""),
-                " ".join(_summarize_args(tr.get("args", tr.get("arguments")), max_len=160) for tr in traces[:8]),
+                clean_reply_text,
+                " ".join(_summarize_args(tr.get("args", tr.get("arguments", tr.get("args_preview"))), max_len=160) for tr in traces[:8]),
             )
             if part
         )
@@ -837,7 +891,15 @@ class ExperienceEngine:
         def _add_entity(name: str, kind: str) -> None:
             clean = _clean_text(name, max_len=120)
             low = clean.casefold()
-            if not clean or len(clean) < 2 or low in seen_names or low == anchor_name.casefold():
+            if (
+                not clean
+                or len(clean) < 2
+                or low in seen_names
+                or low == anchor_name.casefold()
+                or low in _NOISE_ENTITIES
+                or low in _CELESTIA_ONLY_TOOLS
+                or _EPHEMERAL_ID_RE.match(clean)
+            ):
                 return
             seen_names.add(low)
             extracted.append((clean, kind))

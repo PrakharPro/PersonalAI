@@ -634,6 +634,8 @@ class PromptEvolverEngine:
         mutator_fn: Callable[..., Any] | None = None,
         judge_fn: Callable[..., Any] | None = None,
         bus: Any = None,
+        require_empirical_signal: bool = False,
+        min_real_trials: int = 3,
     ) -> dict[str, Any]:
         dom = _normalize_domain(domain)
         if self._conn is None:
@@ -641,6 +643,24 @@ class PromptEvolverEngine:
 
         champion = self.get_champion(dom)
         lessons = _extract_fix_lessons(experience_engine, dom)
+        if (
+            require_empirical_signal
+            and int(champion.get("real_trials", 0) or 0) < max(1, int(min_real_trials))
+            and not lessons
+        ):
+            return {
+                "ok": True,
+                "domain": dom,
+                "promoted": False,
+                "skipped": True,
+                "reason": "awaiting_real_trials",
+                "delta_score": 0.0,
+                "champion": champion,
+                "fitness": champion.get("fitness_score"),
+                "challengers_evaluated": 0,
+                "lessons_used": 0,
+                "summary": f"Skipped synthetic evolution for {dom}: awaiting real_trials>={min_real_trials} or learned fixes.",
+            }
         telemetry = _extract_telemetry_notes(telemetry_engine, dom)
 
         # Re-evaluate current champion under the current lesson/telemetry rubric + real survival posterior

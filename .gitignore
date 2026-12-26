@@ -32,6 +32,7 @@ node_modules/
 web/dist/
 data/organize_manifests/
 data/skills/
+data/forged_tools/
 data/mcp_servers.json
 data/tool_spillover/
 data/uploads/

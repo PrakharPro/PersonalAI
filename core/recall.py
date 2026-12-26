@@ -172,6 +172,19 @@ def _extract_domain(url: str) -> str:
         return ""
 
 
+def _is_low_signal_window(app_name: str, window_title: str, content: str = "") -> bool:
+    app_low = str(app_name or "").strip().lower()
+    title_low = str(window_title or "").strip().lower()
+    body_low = str(content or "").strip().lower()
+    if app_low == "explorer.exe" and title_low in ("", "program manager", "system tray overflow window."):
+        return True
+    if app_low == "pythonw.exe" and title_low in ("", "pythonw"):
+        return True
+    if body_low in ("explorer.exe", "explorer.exe — program manager", "explorer.exe — system tray overflow window.", "pythonw.exe — pythonw"):
+        return True
+    return False
+
+
 class TemporalRecallEngine:
     """Photographic temporal recall timeline & clipboard vault backed by SQLite WAL + FTS5."""
 
@@ -360,17 +373,18 @@ class TemporalRecallEngine:
 
         with self._write_tx() as conn:
             if window_s > 0.0:
-                latest = conn.execute(
-                    "SELECT * FROM recall_snapshots WHERE kind = ? ORDER BY id DESC LIMIT 1",
+                recent_rows = conn.execute(
+                    "SELECT * FROM recall_snapshots WHERE kind = ? ORDER BY id DESC LIMIT 5",
                     (clean_kind,),
-                ).fetchone()
-                if latest is not None and str(latest["content_hash"]) == chash:
-                    prev_dt = _parse_iso(str(latest["created_at"]))
-                    delta_s = abs((now_dt - prev_dt).total_seconds())
-                    if delta_s <= window_s:
-                        snap = self._row_to_snapshot(latest)
-                        snap["deduped"] = True
-                        return snap
+                ).fetchall()
+                for latest in recent_rows:
+                    if str(latest["content_hash"]) == chash:
+                        prev_dt = _parse_iso(str(latest["created_at"]))
+                        delta_s = abs((now_dt - prev_dt).total_seconds())
+                        if delta_s <= window_s:
+                            snap = self._row_to_snapshot(latest)
+                            snap["deduped"] = True
+                            return snap
 
             cur = conn.execute(
                 """
@@ -432,7 +446,7 @@ class TemporalRecallEngine:
                 body = str(payload.get("content") or payload.get("text") or payload.get("ocr_text") or "").strip()
                 if not body:
                     body = " — ".join(p for p in (app, title) if p)
-                if not body:
+                if not body or _is_low_signal_window(app, title, body):
                     return
                 self.record_snapshot("window", body, app_name=app, window_title=title)
             except Exception as exc:
