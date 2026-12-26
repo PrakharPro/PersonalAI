@@ -15,7 +15,7 @@ from typing import Any
 import uuid
 
 from core.bus import Event, Priority
-from core.security import arena_secret_redactor
+from core.security import arena_secret_redactor, autopsy_arena
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_arena")
@@ -197,13 +197,27 @@ class SimulationArena:
         brain: Any = None,
         bus: Any = None,
         max_history: int = 30,
+        autopsy_rules_path: Path | str | None = None,
+        autopsy_engine: Any = None,
     ) -> None:
         self._arena_path = Path(arena_path)
         self._brain = brain
         self._bus = bus
         self._max_history = max(5, int(max_history))
         self._runs: list[dict[str, Any]] = []
+        rules_path = (
+            Path(autopsy_rules_path)
+            if autopsy_rules_path is not None
+            else self._arena_path.with_name("arena_avoidance_rules.json")
+        )
+        self._autopsy_bridge = autopsy_arena.AutopsyArenaBridge(
+            rules_path=rules_path,
+            engine=autopsy_engine,
+        )
         self._load()
+
+    def list_avoidance_rules(self, *, active_only: bool = True) -> list[dict[str, Any]]:
+        return self._autopsy_bridge.list_rules(active_only=active_only)
 
     def _load(self) -> None:
         if not self._arena_path.is_file():
@@ -308,6 +322,42 @@ class SimulationArena:
 
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Arena stress_test cancelled")
+
+        replay = autopsy_arena.check_arena_replay(
+            bridge=self._autopsy_bridge,
+            target=clean_target,
+            kind=eff_kind,
+            test_code=test_code,
+        )
+        if replay.blocked:
+            blocked_result = {
+                "ok": True,
+                "blocked": True,
+                "run_id": eff_run_id,
+                "target": clean_target,
+                "kind": eff_kind,
+                "verdict": "BLOCKED",
+                "confidence": 100,
+                "blue_defense": "",
+                "red_attack": "",
+                "blue_summary": "",
+                "red_summary": "",
+                "probe_passed": None,
+                "probe_output": "",
+                "vulnerabilities": [replay.reason],
+                "hardening_patches": [],
+                "summary_md": replay.reason,
+                "reason": replay.reason,
+                "blocked_by_rules": list(replay.matched_rules),
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "created_at": time.time(),
+            }
+            self._runs.append(blocked_result)
+            self._runs = self._runs[-self._max_history :]
+            self._persist()
+            self._emit(eff_bus, "arena.breach.blocked", blocked_result, priority=Priority.HIGH)
+            self._emit(eff_bus, "arena.finished", blocked_result, priority=Priority.HIGH)
+            return blocked_result
 
         # Round 1: Blue-Team Advocate & Red-Team Stress-Tester in parallel
         self._emit(eff_bus, "arena.round.update", {"run_id": eff_run_id, "round": "blue_vs_red", "kind": eff_kind, "target": clean_target})
@@ -444,8 +494,24 @@ class SimulationArena:
         elif eff_bus is not None:
             self._emit(eff_bus, "chat.artifact", artifact_payload, priority=Priority.HIGH)
 
+        autopsy_rule_dict: dict[str, Any] | None = None
+        if verdict == "VULNERABLE" or probe_passed is False:
+            autopsy_res = autopsy_arena.record_breach_autopsy(
+                bridge=self._autopsy_bridge,
+                target=clean_target,
+                kind=eff_kind,
+                test_code=test_code,
+                vulnerabilities=vulnerabilities,
+                probe_output=probe_output,
+                run_id=eff_run_id,
+                breach_source="probe_failed" if probe_passed is False else "verdict_vulnerable",
+                bus=eff_bus,
+            )
+            autopsy_rule_dict = autopsy_res.rule.to_dict()
+
         result = {
             "ok": True,
+            "blocked": False,
             "run_id": eff_run_id,
             "target": clean_target,
             "kind": eff_kind,
@@ -464,6 +530,8 @@ class SimulationArena:
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "created_at": time.time(),
         }
+        if autopsy_rule_dict is not None:
+            result["autopsy_rule"] = autopsy_rule_dict
         self._runs.append(result)
         self._runs = self._runs[-self._max_history :]
         self._persist()
@@ -474,6 +542,52 @@ class SimulationArena:
             priority=Priority.HIGH,
         )
         return result
+
+    async def run_simulation(
+        self,
+        target: str,
+        *,
+        kind: str = "code",
+        test_code: str = "",
+        brain: Any = None,
+        agent_runner: ArenaAgentRunnerFn | None = None,
+        bus: Any = None,
+        on_artifact: Callable[[dict[str, Any]], Any] | None = None,
+        thread_id: str = "default",
+        run_id: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> dict[str, Any]:
+        """Run an arena simulation and convert any runtime breach exception into an avoidance rule."""
+        eff_bus = bus if bus is not None else self._bus
+        eff_run_id = str(run_id or "").strip() or f"arena_{uuid.uuid4().hex[:8]}"
+        try:
+            return await self.stress_test(
+                target,
+                kind=kind,
+                test_code=test_code,
+                brain=brain,
+                agent_runner=agent_runner,
+                bus=bus,
+                on_artifact=on_artifact,
+                thread_id=thread_id,
+                run_id=eff_run_id,
+                cancel_event=cancel_event,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if str(target or "").strip():
+                autopsy_arena.record_breach_autopsy(
+                    bridge=self._autopsy_bridge,
+                    target=target,
+                    kind=kind,
+                    test_code=test_code,
+                    error=exc,
+                    run_id=eff_run_id,
+                    breach_source="exception",
+                    bus=eff_bus,
+                )
+            raise
 
 
 def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None = None) -> None:
@@ -493,7 +607,7 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
         if not target:
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "target is required."}), summary="empty target")
         eng = _resolve(ctx)
-        res = await eng.stress_test(
+        res = await eng.run_simulation(
             target,
             kind=str(args.get("kind") or "code"),
             test_code=str(args.get("test_code") or ""),
@@ -504,6 +618,7 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
         )
         compact = {k: v for k, v in res.items() if k != "html_report"}
         compact["html_published"] = True
+        compact["avoidance_rules_count"] = len(eng.list_avoidance_rules())
         return ToolResult(
             ok=True,
             output=json.dumps(compact, ensure_ascii=False),
