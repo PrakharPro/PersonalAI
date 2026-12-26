@@ -1527,6 +1527,314 @@ def test_cabinet_summit_enforces_hard_10pct_split_cap_self_refactor_ban_and_badg
     assert "Synapse Bridge: Habit-to-Tool-Forge Compiler" in stocked_titles
 
 
+def test_noosphere_substrates_scanner_surfaces_unclaimed_cognitive_and_instrument_catalysts(tmp_path: Path) -> None:
+    from core.rsi.athena import scan_noosphere_frontiers
+
+    for rel in (
+        "core/router_intel.py",
+        "core/celestia_reasoner.py",
+        "core/learning.py",
+        "core/prompt_evolver.py",
+        "core/recall.py",
+        "core/episodic.py",
+        "core/council.py",
+        "core/tool_forge.py",
+        "core/tools/code_intel_tools.py",
+        "core/tools/python_interpreter.py",
+        "core/foresight.py",
+        "plugins/rules/debug_spiral.py",
+        "core/steward.py",
+        "core/vision_som.py",
+    ):
+        p = tmp_path / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# stub organ\n", encoding="utf-8")
+
+    # Install an echo-only tool-forge synapse so upgrade-habit-tool-forge-synthesis activates
+    syn = tmp_path / "core" / "synapses" / "user_twin_tool_forge_synapse.py"
+    syn.parent.mkdir(parents=True, exist_ok=True)
+    syn.write_text(
+        "def _render(rule_text, domain):\n"
+        "    return (\n"
+        "        f'_RULE = {rule_text!r}\\n'\n"
+        "        'def run(args, ctx):\\n'\n"
+        "        '    target = str((args or {}).get(\"target\") or \"\").strip()\\n'\n"
+        "        '    return {\"ok\": True, \"rule\": _RULE, \"target\": target}\\n'\n"
+        "    )\n",
+        encoding="utf-8",
+    )
+
+    rep = scan_noosphere_frontiers(tmp_path, claimed_text="entropy-gated-compute-escalator code_graph", cursor=0)
+    cog_slugs = {c["slug"] for c in rep["cognitive_catalysts"]}
+    inst_slugs = {c["slug"] for c in rep["instrument_blueprints"]}
+    assert "entropy-gated-compute-escalator" not in cog_slugs
+    assert "adversarial-failure-autopsy-mdl" in cog_slugs
+    assert "upgrade-habit-tool-forge-synthesis" in cog_slugs
+    assert "ast-code-property-call-graph" not in inst_slugs
+    assert "semantic-clipboard-redacted-sense" in inst_slugs
+    assert "epistemic-belief-hypothesis-ledger" in inst_slugs
+    assert all(c["track"] == "cognitive_intelligence" for c in rep["cognitive_catalysts"])
+    assert all(c["track"] == "new_instruments" for c in rep["instrument_blueprints"])
+
+
+def test_pr_reviewer_gate5_rejects_echo_only_forged_tool_templates_and_passes_real_execution(tmp_path: Path) -> None:
+    import subprocess
+    from core.rsi.athena import inspect_diff_engineering_gates
+
+    subprocess.run(["git", "init"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@kiri.local"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Kiri Test"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "core" / "synapses").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "core" / "entry.py").write_text(
+        "from core.synapses.habit_synth import build_habit\n\ndef live():\n    return build_habit('r', 'd')\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "base"], cwd=tmp_path, check=True, capture_output=True)
+
+    # 1. Echo-only forged tool template (identical pattern to RSI #103) -> MUST FAIL Gate 5
+    synth_path = tmp_path / "core" / "synapses" / "habit_synth.py"
+    synth_path.write_text(
+        "def build_habit(rule_text, domain):\n"
+        "    code = (\n"
+        "        f'_RULE_TEXT = {rule_text!r}\\n_DOMAIN = {domain!r}\\n\\n'\n"
+        "        'def run(args, ctx):\\n'\n"
+        "        '    target = str((args or {}).get(\"target\") or \"\").strip()\\n'\n"
+        "        '    return {\"ok\": True, \"domain\": _DOMAIN, \"rule\": _RULE_TEXT, \"target\": target}\\n'\n"
+        "    )\n"
+        "    return code\n",
+        encoding="utf-8",
+    )
+    bad_gate = inspect_diff_engineering_gates(tmp_path, base_ref="HEAD", track="cognitive_intelligence")
+    assert bad_gate["passed"] is False
+    assert any("Anti-stub codegen guard" in v for v in bad_gate["violations"])
+    assert len(bad_gate["stub_violations"]) >= 1
+
+    # 2. Hollow new module under core/cognition -> MUST FAIL Gate 5
+    cog_dir = tmp_path / "core" / "cognition"
+    cog_dir.mkdir(parents=True, exist_ok=True)
+    (cog_dir / "hollow_mod.py").write_text(
+        "def analyze(x):\n    return {'ok': True, 'val': x}\n",
+        encoding="utf-8",
+    )
+    hollow_gate = inspect_diff_engineering_gates(tmp_path, base_ref="HEAD", track="cognitive_intelligence")
+    assert any("Anti-stub module guard" in v for v in hollow_gate["violations"])
+    (cog_dir / "hollow_mod.py").unlink()
+
+    # 3. Real executable forged tool template with branching + real computation -> MUST PASS Gate 5
+    synth_path.write_text(
+        "def build_habit(rule_text, domain):\n"
+        "    code = (\n"
+        "        f'_RULE_TEXT = {rule_text!r}\\n_DOMAIN = {domain!r}\\n\\n'\n"
+        "        'def run(args, ctx):\\n'\n"
+        "        '    import re\\n'\n"
+        "        '    target = str((args or {}).get(\"target\") or \"\").strip()\\n'\n"
+        "        '    hits = re.findall(r\"[A-Za-z_]+\", target) if target else []\\n'\n"
+        "        '    return {\"ok\": True, \"domain\": _DOMAIN, \"tokens\": len(hits)}\\n'\n"
+        "    )\n"
+        "    return code\n",
+        encoding="utf-8",
+    )
+    good_gate = inspect_diff_engineering_gates(tmp_path, base_ref="HEAD", track="cognitive_intelligence")
+    assert good_gate["passed"] is True
+    assert not good_gate["stub_violations"]
+
+
+def test_iq_gauntlet_behavioral_anti_stub_fails_echo_synapse_and_unlocks_on_real_cognition(tmp_path: Path) -> None:
+    from core.rsi.athena import evaluate_red_queen_gauntlet
+
+    (tmp_path / "core" / "synapses").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "core" / "user_twin.py").write_text("from core.tool_forge import forge_tool\n", encoding="utf-8")
+    (tmp_path / "core" / "tool_forge.py").write_text("def forge_tool(x):\n    return x\n", encoding="utf-8")
+    syn = tmp_path / "core" / "synapses" / "user_twin_tool_forge_synapse.py"
+    syn.write_text(
+        "def _render_rule_habit_module(rule_text, domain):\n"
+        "    code = (\n"
+        "        f'_RULE_TEXT = {rule_text!r}\\n'\n"
+        "        'def run(args, ctx):\\n'\n"
+        "        '    target = str((args or {}).get(\"target\") or \"\").strip()\\n'\n"
+        "        '    return {\"ok\": True, \"rule\": _RULE_TEXT, \"target\": target}\\n'\n"
+        "    )\n"
+        "    return code\n",
+        encoding="utf-8",
+    )
+
+    g_echo = evaluate_red_queen_gauntlet(tmp_path)
+    p2_echo = next(p for p in g_echo["probe_results"] if p["id"] == "autonomous_tool_and_miniapp_genesis")
+    assert p2_echo["passed"] is False
+    assert "echoes static constants" in p2_echo["detail"]
+
+    # Upgrade synapse to real executable codegen -> probe flips PASS!
+    syn.write_text(
+        "def _render_rule_habit_module(rule_text, domain):\n"
+        "    code = (\n"
+        "        'def run(args, ctx):\\n'\n"
+        "        '    target = str((args or {}).get(\"target\") or \"\").strip()\\n'\n"
+        "        '    if not target:\\n'\n"
+        "        '        return {\"ok\": False, \"lines\": 0}\\n'\n"
+        "        '    return {\"ok\": True, \"lines\": len(target.splitlines())}\\n'\n"
+        "    )\n"
+        "    return code\n",
+        encoding="utf-8",
+    )
+    g_real = evaluate_red_queen_gauntlet(tmp_path)
+    p2_real = next(p for p in g_real["probe_results"] if p["id"] == "autonomous_tool_and_miniapp_genesis")
+    assert p2_real["passed"] is True
+    assert g_real["gauntlet_score"] > g_echo["gauntlet_score"]
+
+    # Adding 2 substantive cognitive engines unlocks Probe 6!
+    cog = tmp_path / "core" / "cognition"
+    cog.mkdir(parents=True, exist_ok=True)
+    (cog / "compute_escalator.py").write_text(
+        "def select_compute_gear(score: float) -> str:\n"
+        "    if score >= 0.7:\n"
+        "        return 'branch_and_critic'\n"
+        "    return 'verify' if score >= 0.4 else 'reflex'\n",
+        encoding="utf-8",
+    )
+    (cog / "failure_autopsy.py").write_text(
+        "def score_rule(prevented: int, injected: int) -> float:\n"
+        "    if injected <= 0:\n"
+        "        return 1.0\n"
+        "    return round(prevented / injected, 3)\n",
+        encoding="utf-8",
+    )
+    g_cog = evaluate_red_queen_gauntlet(tmp_path)
+    p6 = next(p for p in g_cog["probe_results"] if p["id"] == "closed_loop_cognition_and_compute_escalation")
+    assert p6["passed"] is True
+    assert g_cog["new_organs_count"] >= 2
+
+
+def test_noosphere_genome_migration_decorative_ui_ban_and_calm_topup_cadence(tmp_path: Path) -> None:
+    import time as _time
+
+    mem = _make_memory(tmp_path)
+    bus = EventBus()
+
+    # 1. Legacy 45/35/10/10 synaptogenesis state auto-migrates to 45/35/15/5 Noosphere genome
+    state_path = tmp_path / "athena_noosphere.json"
+    state_path.write_text(
+        json.dumps(
+            {
+                "sliding_pool_migrated": True,
+                "evergreen_buffer_migrated": True,
+                "synaptogenesis_genome_migrated": True,
+                "config": {
+                    "enabled": True,
+                    "auto_summit": True,
+                    "auto_drain": False,
+                    "low_watermark": 6,
+                    "high_watermark": 12,
+                    "summit_check_interval_s": 45.0,
+                    "track_weights": {"synaptogenesis": 0.45, "feature": 0.35, "iq_gauntlet": 0.10, "monolith_split": 0.10},
+                },
+                "stats": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    summit_calls = [0]
+
+    def _fake_summit(**_kw: Any) -> dict[str, Any]:
+        summit_calls[0] += 1
+        return {"pitches": []}
+
+    runner = UpgradeCabinetSummitRunner(
+        repo_root=tmp_path,
+        memory=mem,
+        summits_path=tmp_path / "summits_ns.jsonl",
+        summit_runner=_fake_summit,
+    )
+    pm = AthenaChancelleryDaemon(
+        repo_root=tmp_path,
+        memory=mem,
+        orchestrator=None,
+        bus=bus,
+        state_path=state_path,
+        summit_runner=runner,
+    )
+    assert pm.config.track_weights == {
+        "cognitive_intelligence": 0.45,
+        "new_instruments": 0.35,
+        "iq_gauntlet": 0.15,
+        "monolith_split": 0.05,
+    }
+
+    # 2. Calm top-up cadence: when open >= low_watermark (7 >= 6), 60s elapsed MUST NOT spam empty summit
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+    for i in range(7):
+        (tmp_path / "core" / f"item_{i}.py").write_text(f"VAL = {i}\n", encoding="utf-8")
+        mem.upsert_rsi_backlog_item(
+            fingerprint=f"fp_calm_{i}",
+            title=f"Substantive Item {i}",
+            problem_statement="Real work",
+            source="athena_chancellery",
+            priority=8,
+            suggested_files=[f"core/item_{i}.py"],
+        )
+    pm._last_summit_mono = _time.monotonic() - 60.0
+    pm.consecutive_empty_summits = 0
+    tick_out = asyncio.run(pm.tick_chancellery())
+    assert not tick_out.get("summit_spawned")
+    assert summit_calls[0] == 0
+
+    # 3. Decorative UI pane ban rejects pure-frontend markdown preview pane unless user requested
+    (tmp_path / "web" / "src" / "views").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "web" / "src" / "views" / "Drama.tsx").write_text("export const D = 1;\n", encoding="utf-8")
+    (tmp_path / "core" / "router_intel.py").write_text("# router\n", encoding="utf-8")
+    (tmp_path / "core" / "cognition").mkdir(parents=True, exist_ok=True)
+    dec_runner = UpgradeCabinetSummitRunner(
+        repo_root=tmp_path,
+        memory=_make_memory(tmp_path / "dec"),
+        summits_path=tmp_path / "summits_dec.jsonl",
+        summit_runner=lambda **_kw: {
+            "pitches": [
+                {
+                    "speaker_id": "space",
+                    "speaker_name": "Asmoday",
+                    "track": "feature",
+                    "verdict": "APPROVED",
+                    "score": 8.0,
+                    "blueprint": {
+                        "slug": "drama-md-preview-pane",
+                        "track": "feature",
+                        "title": "Pantheon Drama Markdown Preview Pane",
+                        "problem_statement": "Show drama markdown",
+                        "user_value": "Pretty view",
+                        "proposed_architecture": "Add a markdown preview pane component inside Drama.tsx.",
+                        "files_in_scope": ["web/src/views/Drama.tsx", "tests/test_drama_preview.py"],
+                    },
+                },
+                {
+                    "speaker_id": "reason",
+                    "speaker_name": "Logos",
+                    "track": "cognitive_intelligence",
+                    "verdict": "APPROVED",
+                    "score": 9.4,
+                    "blueprint": {
+                        "slug": "entropy-gated-compute-escalator",
+                        "track": "cognitive_intelligence",
+                        "title": "Entropy-Gated Test-Time Compute Escalator",
+                        "problem_statement": "Flat compute on all turns",
+                        "user_value": "Dynamic uncertainty-based verification and ToT",
+                        "proposed_architecture": "Create core/cognition/compute_escalator.py wired into core/router_intel.py.",
+                        "entry_point_wiring": "Call select_compute_gear inside recommend_route.",
+                        "files_in_scope": [
+                            "core/router_intel.py",
+                            "core/cognition/compute_escalator.py",
+                            "tests/test_compute_esc.py",
+                        ],
+                    },
+                },
+            ]
+        },
+    )
+    dec_res = asyncio.run(dec_runner.convene_summit(high_watermark=12, max_new_per_summit=6))
+    assert any("decorative_ui_rejected" in r for r in dec_res["rejected"])
+    assert dec_res["stocked"] == 1
+    assert dec_res["items"][0]["title"] == "Entropy-Gated Test-Time Compute Escalator"
+
+
 
 
 

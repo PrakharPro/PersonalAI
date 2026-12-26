@@ -15,6 +15,8 @@ from core.rsi.analyzer import RSIProposal
 from core.rsi.athena.codebase_map import (
     MONOLITH_WARN_LOC,
     classify_engineering_track,
+    detect_echo_only_templates_in_source,
+    detect_hollow_stub_module,
     extract_global_shortcuts,
     extract_python_public_definitions,
     extract_python_public_definitions_and_refs,
@@ -45,7 +47,7 @@ _ATHENA_PR_REVIEW_SYSTEM_PROMPT = (
     "- NEVER penalize extracted submodules created in compliance with Turn-1 `repair_instructions`, and NEVER invent brand-new stylistic or UX-preference objections that were omitted on Turn 1!\n\n"
     "Evaluate the diff honestly on four strict axes (0.0 to 10.0):\n"
     "1. `wiring_completeness`: Are ALL new backend helpers, routes, and UI components actually wired end-to-end into live runtime callers / views (not dead island code tested only by isolated unit tests)?\n"
-    "2. `user_value`: For `synaptogenesis`, `feature`, and `iq_gauntlet` tracks, grade real **`capability_delta`** — what can Kiri now sense, forge, automate, anticipate, or solve end-to-end that she literally could NOT do before? Penalize zero-capability file shuffles or passive read-only status badges disguised as features; reward bounded (<=360 LOC) cross-organ bridges with live triggers and behavioral tests.\n"
+    "2. `user_value`: Grade real **Cognitive & Instrument Capability Delta** — what can Kiri now reason about, verify, sense, compute, forge, or solve end-to-end that she literally could NOT do before? Score <= 4.5 (`REQUEST_CHANGES`) on echo-only forged tool templates (returning static dicts/constants), duplicate sticky-note wrappers around UserTwin directives, zero-capability file shuffles, or passive decorative UI panels lacking a real backend intelligence/instrument. Reward bounded (<=360 LOC) cognitive engines, new secret-redacted senses, analytical tools, and real input-transforming execution with behavioral tests.\n"
     "3. `modularity`: Is the code clean, lean, well-decomposed into appropriate modules (not stuffing huge blocks into already-massive files)?\n"
     "4. `non_redundancy`: Does it avoid duplicating existing features, shortcuts (like Ctrl+K), routes, or palettes?\n\n"
     "DECISION RULES:\n"
@@ -439,6 +441,47 @@ def inspect_diff_engineering_gates(
             f"Wire {preview} into the real live execution path / UI view (or remove unused dead exports if unneeded)."
         )
 
+    # Gate 5: Anti-stub / anti-echo codegen guard
+    stub_violations: list[str] = []
+    _stub_guarded_prefixes = ("core/synapses/", "core/cognition/", "core/tools/", "plugins/senses/")
+    for rel in sorted(non_test_deltas.keys()):
+        if not rel.endswith(".py"):
+            continue
+        post_txt = prod_corpus.get(rel, "")
+        if not post_txt:
+            continue
+        pre_loc = int(non_test_deltas[rel]["pre_loc"])
+        pre_txt = _git_file_text(wt, base_ref, rel) if pre_loc > 0 else ""
+
+        pre_echo = set(detect_echo_only_templates_in_source(pre_txt)) if pre_txt else set()
+        new_echo = [h for h in detect_echo_only_templates_in_source(post_txt) if h not in pre_echo]
+        if new_echo:
+            preview = ", ".join(new_echo[:4])
+            msg = (
+                f"Anti-stub codegen guard: '{rel}' generates echo-only forged tool template(s) ({preview}) "
+                "that return static constants without real computation or ctx execution."
+            )
+            stub_violations.append(msg)
+            violations.append(msg)
+            repair_hints.append(
+                f"Replace the static dict-echo template(s) in '{rel}' with real input-dependent computation "
+                "(e.g., ctx.registry execution, AST/file/regex analysis, branching logic) and assert distinct outputs for distinct inputs in pytest."
+            )
+
+        if pre_loc == 0 and rel.startswith(_stub_guarded_prefixes):
+            hollow = detect_hollow_stub_module(post_txt)
+            if hollow:
+                preview = ", ".join(hollow[:4])
+                msg = (
+                    f"Anti-stub module guard: new module '{rel}' contains only hollow/echo stub functions "
+                    f"without real computation ({preview})."
+                )
+                stub_violations.append(msg)
+                violations.append(msg)
+                repair_hints.append(
+                    f"Implement real computational/branching/organ-integration logic in '{rel}' instead of pass/literal echo stubs."
+                )
+
     return {
         "passed": len(violations) == 0,
         "net_non_test_loc": net_non_test_loc,
@@ -446,6 +489,7 @@ def inspect_diff_engineering_gates(
         "eff_loc_cap": eff_cap,
         "per_file_deltas": deltas,
         "island_symbols": island_symbols,
+        "stub_violations": stub_violations,
         "violations": tuple(violations),
         "repair_hints": tuple(repair_hints),
     }

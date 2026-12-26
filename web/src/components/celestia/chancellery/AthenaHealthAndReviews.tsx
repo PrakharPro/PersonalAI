@@ -21,11 +21,11 @@ export function AthenaHealthAndReviews({
   const routeCollisions = health?.route_collisions || [];
   const healthScore = health?.health_score ?? 100;
 
-  const tcSynapse = trackCounts?.synaptogenesis ?? 0;
-  const tcFeature = (trackCounts?.feature ?? 0) + (trackCounts?.wiring_polish ?? 0);
+  const tcCog = (trackCounts?.cognitive_intelligence ?? 0) + (trackCounts?.synaptogenesis ?? 0);
+  const tcInst = (trackCounts?.new_instruments ?? 0) + (trackCounts?.feature ?? 0) + (trackCounts?.wiring_polish ?? 0);
   const tcIq = trackCounts?.iq_gauntlet ?? 0;
   const tcSplit = trackCounts?.monolith_split ?? 0;
-  const tcTotal = Math.max(1, tcSynapse + tcFeature + tcIq + tcSplit);
+  const tcTotal = Math.max(1, tcCog + tcInst + tcIq + tcSplit);
 
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-3" data-testid="athena-health-and-reviews">
@@ -47,29 +47,29 @@ export function AthenaHealthAndReviews({
           </button>
         </div>
 
-        {/* 4-Track Evolution Genome Mix Bar */}
+        {/* Noosphere 4-Track Evolution Genome Mix Bar */}
         <div className="space-y-1">
           <div className="flex items-center justify-between text-[10.5px] font-mono text-[var(--cel-text-3)]">
-            <span>EVOLUTION GENOME (45% SYN · 35% CAP · 10% IQ · 10% SPL)</span>
+            <span>NOOSPHERE GENOME (45% COG · 35% INST · 15% IQ · 5% SPL)</span>
             <span>
-              SYN:{tcSynapse} · CAP:{tcFeature} · IQ:{tcIq} · SPL:{tcSplit}
+              COG:{tcCog} · INST:{tcInst} · IQ:{tcIq} · SPL:{tcSplit}
             </span>
           </div>
           <div className="h-2 rounded-full overflow-hidden flex bg-[var(--cel-void)] border border-[var(--cel-hairline)]">
             <div
-              style={{ width: `${(tcSynapse / tcTotal) * 100}%`, backgroundColor: "var(--cel-gold)" }}
-              title={`Synaptogenesis: ${tcSynapse}`}
+              style={{ width: `${(tcCog / tcTotal) * 100}%`, backgroundColor: "var(--cel-iris)" }}
+              title={`Cognitive Intelligence & Synaptogenesis: ${tcCog}`}
             />
             <div
-              style={{ width: `${(tcFeature / tcTotal) * 100}%`, backgroundColor: "var(--cel-cyan)" }}
-              title={`Capability Features: ${tcFeature}`}
+              style={{ width: `${(tcInst / tcTotal) * 100}%`, backgroundColor: "var(--cel-cyan)" }}
+              title={`New Instruments, Senses & Features: ${tcInst}`}
             />
             <div
               style={{ width: `${(tcIq / tcTotal) * 100}%`, backgroundColor: "var(--cel-state-ok)" }}
-              title={`IQ Gauntlet: ${tcIq}`}
+              title={`Behavioral IQ Gauntlet: ${tcIq}`}
             />
             <div
-              style={{ width: `${(tcSplit / tcTotal) * 100}%`, backgroundColor: "var(--cel-iris)" }}
+              style={{ width: `${(tcSplit / tcTotal) * 100}%`, backgroundColor: "var(--cel-gold)" }}
               title={`Monolith Splits: ${tcSplit}`}
             />
           </div>

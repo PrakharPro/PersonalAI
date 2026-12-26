@@ -23,6 +23,8 @@ import { AthenaSummitViewer } from "./AthenaSummitViewer";
 type ChancellerySubTab = "queue" | "summits" | "health";
 
 const TRACK_BADGE: Record<string, { label: string; tone: CelestiaTone }> = {
+  cognitive_intelligence: { label: "COGNITION", tone: "iris" },
+  new_instruments: { label: "INSTRUMENT", tone: "cyan" },
   synaptogenesis: { label: "SYNAPSE", tone: "gold" },
   feature: { label: "FEATURE", tone: "cyan" },
   iq_gauntlet: { label: "IQ GAUNTLET", tone: "ok" },
@@ -212,7 +214,7 @@ export function AthenaChancelleryPanel({
           />
           {athena?.evolution_fitness && (
             <StatusChip
-              label={`SYNAPSE ${Math.round(athena.evolution_fitness.synapse_density_pct)}% · IQ T${athena.evolution_fitness.unlocked_tier} (${athena.evolution_fitness.gauntlet_score})`}
+              label={`ORGANS ${athena.evolution_fitness.total_organs} · IQ T${athena.evolution_fitness.unlocked_tier} (${athena.evolution_fitness.gauntlet_score})`}
               tone="ok"
               size="sm"
             />

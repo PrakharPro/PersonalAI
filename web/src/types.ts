@@ -1021,7 +1021,7 @@ export interface ArchitectBlueprintItem {
   status?: "open" | "in_progress" | "blocked" | "resolved" | "dismissed" | string;
   source?: string;
   domain?: "celestia" | "kiri_core" | string;
-  track?: "synaptogenesis" | "feature" | "iq_gauntlet" | "wiring_polish" | "monolith_split" | string;
+  track?: "cognitive_intelligence" | "new_instruments" | "synaptogenesis" | "feature" | "iq_gauntlet" | "wiring_polish" | "monolith_split" | string;
   proposer_name?: string;
   athena_score?: number | null;
   files_in_scope?: string[];
@@ -1081,7 +1081,7 @@ export interface AthenaSummitPitch {
   speaker_name: string;
   pitch_dialogue: string;
   title?: string;
-  track?: "synaptogenesis" | "feature" | "iq_gauntlet" | "wiring_polish" | "monolith_split" | string;
+  track?: "cognitive_intelligence" | "new_instruments" | "synaptogenesis" | "feature" | "iq_gauntlet" | "wiring_polish" | "monolith_split" | string;
   verdict: "APPROVED" | "DEFERRED" | "REJECTED" | string;
   score?: number;
   athena_response?: string;
@@ -1168,6 +1168,8 @@ export interface AthenaStatusSnapshot extends Partial<ArchitectConveyorStatus> {
     gauntlet_score: number;
     synapse_density_pct: number;
     unlocked_tier: number;
+    passed_count?: number;
+    total_probes?: number;
     active_synapses_count: number;
     total_organs: number;
   };

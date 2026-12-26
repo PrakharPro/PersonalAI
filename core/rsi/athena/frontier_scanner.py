@@ -8,6 +8,7 @@ from typing import Any
 
 from core.rsi.athena.codebase_map import extract_ts_exported_symbols
 from core.rsi.athena.iq_gauntlet import evaluate_red_queen_gauntlet
+from core.rsi.athena.noosphere_substrates import scan_noosphere_frontiers
 from core.rsi.athena.synaptogenesis import scan_organ_synaptogenesis
 from core.rsi.config import run_git_sync
 from core.rsi.conveyor import _blueprint_fingerprint, _slugify, title_similarity_jaccard
@@ -24,55 +25,55 @@ _DIFF_STAT_PATH_RE = re.compile(r"([A-Za-z0-9_./\\-]+\.(?:py|ts|tsx))")
 
 PRODUCT_HORIZON_THEMES: tuple[dict[str, str], ...] = (
     {
-        "id": "desktop_superpowers",
-        "title": "Proactive Desktop, Clipboard & Error-Anticipation Superpowers",
-        "focus": "Upgrade live workspace/OS assistance, error diagnostics, quick-action triggers, and Command Center ergonomics.",
+        "id": "adaptive_test_time_compute",
+        "title": "Entropy-Gated Test-Time Compute, Verify-Before-Speak & VoI Routing",
+        "focus": "Shift hard/high-error turns into adaptive verification, Tree-of-Thought, and Value-of-Information feedback loops.",
     },
     {
-        "id": "celestia_cockpit",
-        "title": "Interactive Celestia Cockpit, Drill-Down Timelines & Visual Telemetry",
-        "focus": "Add crisp visual drill-downs, filters, comparison views, and responsive status indicators in Celestia workspaces.",
+        "id": "new_analytical_instruments",
+        "title": "AST Call-Graph Index, Sandboxed Lab Bench & Venv Signature Introspection",
+        "focus": "Give Kiri structural code-graph queries, empirical micro-experiment tooling, and exact .venv AST introspection.",
     },
     {
-        "id": "deep_memory_rag",
-        "title": "Deep Memory, Knowledge Graph Pinboards & Instant RAG Citations",
-        "focus": "Enhance memory search precision, temporal recall UX, citation previews, and hybrid RAG responsiveness.",
+        "id": "closed_loop_failure_learning",
+        "title": "Adversarial Failure Autopsy, Replay Verification & MDL Heuristic Pruning",
+        "focus": "Convert repeated tool errors and user corrections into verified rules and starve zero-ROI prompt bloat.",
     },
     {
-        "id": "pantheon_drama",
-        "title": "Living Pantheon Drama, Cross-Conclave Memory & Executive Statecraft",
-        "focus": "Deepen Shade personality diversity, Throne counterplay, conclave interactivity, and Parliament visibility.",
+        "id": "high_bandwidth_senses",
+        "title": "Secret-Redacted Semantic Clipboard, Git Thrash Velocity & Dev-Log Tailer Senses",
+        "focus": "Expand Kiri's sensory cortex with mandatory secret-redacted local error, clipboard, and edit-thrash signals.",
     },
     {
-        "id": "coding_observability",
-        "title": "Autonomous Coding Cockpit, Live Diff Explorer & Run Diagnostics",
-        "focus": "Improve RunsView inspection, failure root-cause UX, project build telemetry, and workspace diff workflows.",
+        "id": "rem_memory_and_belief_graphs",
+        "title": "REM Memory Consolidation, Stale-Fact Superseding & Epistemic Hypothesis Ledgers",
+        "focus": "Consolidate noisy episodes into causal edges, supersede stale disk claims, and track competing hypotheses.",
     },
     {
-        "id": "user_twin_skills",
-        "title": "Counterfactual User Twin, 1-Click Skill Crystallizer & Adaptive Workflows",
-        "focus": "Turn learned habits into visible, undoable 1-click skills, automation templates, and Capabilities controls.",
+        "id": "executable_program_synthesis",
+        "title": "Real Input-Transforming Tool Synthesis, Skill Compilers & Anti-Echo Verification",
+        "focus": "Replace static dict-echo habit stubs with real executable Python tools verified by input-varying behavioral tests.",
     },
     {
-        "id": "arena_resilience",
-        "title": "Red/Blue Adversarial Arena, Immune Self-Healing & Security Probes",
-        "focus": "Strengthen live probe coverage, arena replay/autopsy UX, and deterministic self-healing resilience.",
+        "id": "grounded_desktop_perception",
+        "title": "Windows UIA Semantic Control Trees, Set-of-Mark Rescue & Autonomous Verification",
+        "focus": "Combine lightweight secret-redacted Windows UIA dialog/error trees with vision_som for fast desktop grounding.",
     },
     {
-        "id": "speed_and_modularity",
-        "title": "Latency, Context Caching & Surgical Monolith Decomposition",
-        "focus": "Extract cohesive >=120-LOC classes from >=1,800-LOC monoliths and cut startup/recall/token latency.",
+        "id": "adversarial_red_queen_trials",
+        "title": "Pre-Answer Claim Falsification & Behavioral Red-Queen IQ Gauntlet Climbing",
+        "focus": "Falsify cited paths, symbols, and quantitative claims against disk/AST before high-stakes responses.",
     },
 )
 
 ATTENDEE_DOMAIN_PATTERNS: dict[str, tuple[str, ...]] = {
-    "heavenly_principles": ("celestia_parliament", "celestia_autonomy", "ThroneWorkspace", "ParliamentWorkspace", "PantheonChamber"),
-    "reason": ("tree_of_thought", "cognitive", "orchestrator", "project_orchestrator", "core/rsi/", "RunsView"),
-    "space": ("web/src/views/", "web/src/components/", "workspace", "steward", "browser", "vision"),
-    "time": ("memory", "indexer", "temporal_recall", "checkpoint", "rag", "MemoryJournalView", "ConclavesWorkspace"),
-    "life": ("skills", "automations", "user_twin", "prompt_evolver", "EvolutionWorkspace", "CapabilitiesView", "tools/"),
-    "death": ("simulation_arena", "immune_system", "security", "catastrophic", "ArenaWorkspace", "arena"),
-    "economy": ("token_optimizer", "telemetry", "cache", "compute", "OuroborosWorkspace", "CommandCenterView", "core/brain.py"),
+    "heavenly_principles": ("core/router_intel.py", "core/celestia_reasoner.py", "core/council.py", "core/cognition/", "core/belief_graph.py"),
+    "reason": ("core/cognition/", "core/celestia_reasoner.py", "core/council.py", "core/tools/code_graph.py", "core/tools/code_intel_tools.py"),
+    "space": ("plugins/senses/", "core/tools/", "core/steward.py", "core/vision_som.py", "web/src/views/"),
+    "time": ("core/recall.py", "core/episodic.py", "core/learning.py", "core/indexer.py", "core/memory.py"),
+    "life": ("core/tool_forge.py", "core/user_twin.py", "core/prompt_evolver.py", "core/skills.py", "core/tools/lab_bench.py"),
+    "death": ("core/cognition/failure_autopsy.py", "core/cognition/claim_verifier.py", "plugins/rules/debug_spiral.py", "core/celestia_arena.py", "core/immune_system.py"),
+    "economy": ("core/router_intel.py", "core/tools/venv_introspector.py", "core/token_optimizer.py", "core/brain.py", "core/foresight.py"),
 }
 
 
@@ -302,10 +303,12 @@ def build_summit_frontier_packet(
 
     synaptogenesis = scan_organ_synaptogenesis(root, claimed_text=claimed_blob, cursor=cursor)
     iq_gauntlet = evaluate_red_queen_gauntlet(root, synaptogenesis_report=synaptogenesis, claimed_text=claimed_blob)
+    noosphere_frontiers = scan_noosphere_frontiers(root, claimed_text=claimed_blob, cursor=cursor)
 
     return {
         "theme_cursor": cursor,
         "product_horizon_theme": active_theme,
+        "noosphere_frontiers": noosphere_frontiers,
         "synaptogenesis_catalysts": synaptogenesis["unwired_synergy_catalysts"][:6],
         "synapse_density_pct": synaptogenesis["synapse_density_pct"],
         "iq_gauntlet": iq_gauntlet,
@@ -366,7 +369,50 @@ def synthesize_evergreen_blueprints(
         existing_titles_low.add(title.lower())
         return True
 
-    # Source 1: Cross-lobe Synaptogenesis organ-fusion bridges (highest evolutionary leverage!)
+    # Source 1: Noosphere cognitive-intelligence catalysts (45% primary priority!)
+    noosphere = packet.get("noosphere_frontiers") if isinstance(packet.get("noosphere_frontiers"), Mapping) else {}
+    for cog_bp in (noosphere.get("cognitive_catalysts") or ()):
+        if len(results) >= target_n:
+            break
+        if isinstance(cog_bp, Mapping):
+            _try_accept(dict(cog_bp))
+
+    # Source 2: Noosphere new analytical instruments & secret-redacted senses (35% substrate priority!)
+    for inst_bp in (noosphere.get("instrument_blueprints") or ()):
+        if len(results) >= target_n:
+            break
+        if isinstance(inst_bp, Mapping):
+            _try_accept(dict(inst_bp))
+
+    # Source 3: Red-Queen IQ Gauntlet frontier challenges
+    gauntlet = packet.get("iq_gauntlet") if isinstance(packet.get("iq_gauntlet"), Mapping) else {}
+    for ch in (gauntlet.get("frontier_challenges") or ()):
+        if len(results) >= target_n:
+            break
+        files = [str(f).replace("\\", "/").strip() for f in (ch.get("files_in_scope") or ()) if str(f).strip()]
+        if not files:
+            continue
+        _try_accept(
+            {
+                "slug": _slugify(f"iq-{ch.get('probe_id') or 'probe'}"),
+                "track": "iq_gauntlet",
+                "domain": "kiri_core",
+                "priority": 9,
+                "title": str(ch.get("title") or "IQ Gauntlet Frontier Upgrade"),
+                "problem_statement": str(ch.get("detail") or "Red-Queen capability probe not yet passed."),
+                "user_value": f"Advances Red-Queen Gauntlet probe '{ch.get('probe_id')}' from FAIL to PASS.",
+                "proposed_architecture": str(ch.get("proposed_architecture") or ""),
+                "entry_point_wiring": str(ch.get("entry_point_wiring") or ""),
+                "files_in_scope": files,
+                "acceptance_criteria": [
+                    f"Red-Queen probe '{ch.get('probe_id')}' flips to PASS",
+                    "Deterministic unit tests pass with zero regressions",
+                ],
+                "touches_overlay": False,
+            }
+        )
+
+    # Source 4: Cross-lobe Synaptogenesis organ-fusion bridges
     for cat in (packet.get("synaptogenesis_catalysts") or ()):
         if len(results) >= target_n:
             break
@@ -402,35 +448,7 @@ def synthesize_evergreen_blueprints(
             }
         )
 
-    # Source 2: Red-Queen IQ Gauntlet frontier challenges
-    gauntlet = packet.get("iq_gauntlet") if isinstance(packet.get("iq_gauntlet"), Mapping) else {}
-    for ch in (gauntlet.get("frontier_challenges") or ()):
-        if len(results) >= target_n:
-            break
-        files = [str(f).replace("\\", "/").strip() for f in (ch.get("files_in_scope") or ()) if str(f).strip()]
-        if not files:
-            continue
-        _try_accept(
-            {
-                "slug": _slugify(f"iq-{ch.get('probe_id') or 'probe'}"),
-                "track": "iq_gauntlet",
-                "domain": "kiri_core",
-                "priority": 9,
-                "title": str(ch.get("title") or "IQ Gauntlet Frontier Upgrade"),
-                "problem_statement": str(ch.get("detail") or "Red-Queen capability probe not yet passed."),
-                "user_value": f"Advances Red-Queen Gauntlet probe '{ch.get('probe_id')}' from FAIL to PASS.",
-                "proposed_architecture": str(ch.get("proposed_architecture") or ""),
-                "entry_point_wiring": str(ch.get("entry_point_wiring") or ""),
-                "files_in_scope": files,
-                "acceptance_criteria": [
-                    f"Red-Queen probe '{ch.get('probe_id')}' flips to PASS",
-                    "Deterministic unit tests pass with zero regressions",
-                ],
-                "touches_overlay": False,
-            }
-        )
-
-    # Source 3: Unclaimed zero-caller island symbols
+    # Source 5: Unclaimed zero-caller island symbols
     debaited = packet.get("debaited_health") if isinstance(packet.get("debaited_health"), Mapping) else {}
     for isl in (debaited.get("unclaimed_island_candidates") or ()):
         if len(results) >= target_n:

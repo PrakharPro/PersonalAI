@@ -6,7 +6,19 @@ import json
 from pathlib import Path
 from typing import Any
 
+from core.rsi.athena.codebase_map import detect_echo_only_templates_in_source, detect_hollow_stub_module
 from core.rsi.athena.synaptogenesis import scan_organ_synaptogenesis
+
+_INSTRUMENT_AND_SENSE_PATHS: tuple[str, ...] = (
+    "core/tools/code_graph.py",
+    "core/belief_graph.py",
+    "core/tools/lab_bench.py",
+    "core/tools/venv_introspector.py",
+    "plugins/senses/semantic_clipboard.py",
+    "plugins/senses/git_velocity_sense.py",
+    "plugins/senses/dev_log_tailer.py",
+    "plugins/senses/win32_uia_tree.py",
+)
 
 
 def _utc_now_iso() -> str:
@@ -39,13 +51,57 @@ def _file_references_any(root: Path, rel_paths: Sequence[str], targets: Sequence
     return False
 
 
+def _find_echo_templates_in_synapses(root: Path, name_token: str) -> list[str]:
+    syn_dir = root / "core" / "synapses"
+    if not syn_dir.is_dir():
+        return []
+    hits: list[str] = []
+    for p in sorted(syn_dir.glob("*.py")):
+        if p.name == "__init__.py" or name_token not in p.stem.lower():
+            continue
+        try:
+            src = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for label in detect_echo_only_templates_in_source(src):
+            hits.append(f"{p.relative_to(root).as_posix()}:{label}")
+    return hits
+
+
+def _count_substantive_instruments(root: Path) -> list[str]:
+    present: list[str] = []
+    for rel in _INSTRUMENT_AND_SENSE_PATHS:
+        p = root / rel
+        if not p.is_file():
+            continue
+        try:
+            src = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if detect_hollow_stub_module(src) or detect_echo_only_templates_in_source(src):
+            continue
+        present.append(rel)
+    return present
+
+
+def _has_substantive_module(root: Path, rel: str) -> bool:
+    p = root / rel
+    if not p.is_file():
+        return False
+    try:
+        src = p.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False
+    return not detect_hollow_stub_module(src) and not detect_echo_only_templates_in_source(src)
+
+
 def evaluate_red_queen_gauntlet(
     repo_root: Path,
     *,
     synaptogenesis_report: Mapping[str, Any] | None = None,
     claimed_text: str = "",
 ) -> dict[str, Any]:
-    """Evaluate progressive Tier 1->3 Red-Queen capability & organ-integration probes."""
+    """Evaluate progressive Tier 1->3 Red-Queen cognitive, anti-stub, and instrument-substrate probes."""
     root = Path(repo_root).resolve()
     syn = (
         dict(synaptogenesis_report)
@@ -53,47 +109,92 @@ def evaluate_red_queen_gauntlet(
         else scan_organ_synaptogenesis(root, claimed_text=claimed_text)
     )
     density = float(syn.get("synapse_density_pct") or 0.0)
+    total_organs = int(syn.get("total_organs") or 0)
+    new_organs = int(syn.get("new_organs_count") or 0)
     claimed_low = str(claimed_text or "").lower()
+
+    core_dir = root / "core"
+    is_synthetic = core_dir.is_dir() and len(list(core_dir.glob("*.py"))) < 10
 
     # Probe 1: Cross-lobe connectivity density (escalates Tier 1: 15% -> Tier 2: 30% -> Tier 3: 50%)
     p1_tier1 = density >= 15.0
     p1_tier2 = density >= 30.0
     p1_tier3 = density >= 50.0
 
-    # Probe 2: Autonomous tool & mini-app genesis wired to proactive triggers
-    p2_pass = _file_references_any(
+    # Probe 2: Autonomous tool & mini-app genesis (MUST pass anti-echo check on forged tool templates!)
+    p2_wired = _file_references_any(
         root,
         ("core/user_twin.py", "core/steward.py", "core/workflows.py"),
         ("tool_forge", "ToolForge", "miniapps", "MiniAppManager"),
     )
+    p2_echo_hits = _find_echo_templates_in_synapses(root, "tool_forge")
+    p2_pass = p2_wired and not p2_echo_hits
+    if p2_echo_hits:
+        p2_detail = f"forged habit tool echoes static constants without real execution ({', '.join(p2_echo_hits[:2])})"
+        p2_title = "Upgrade Habit-to-Tool-Forge into Real Executable Synthesis"
+        p2_arch = (
+            "Replace static dict-echo templates in core/synapses/user_twin_tool_forge_synapse.py with executable "
+            "Python templates invoking real ctx.registry READ_ONLY tools or AST/file inspection with input-varying tests."
+        )
+        p2_files = [
+            "core/synapses/user_twin_tool_forge_synapse.py",
+            "core/tool_forge.py",
+            "tests/test_iq_autonomous_tool_and_miniapp_genesis.py",
+        ]
+    elif p2_wired:
+        p2_detail = "tool_forge/miniapps wired with real non-echo execution"
+        p2_title = "IQ Gauntlet: Autonomous Habit-to-Forged-Tool Genesis Bridge"
+        p2_arch = "Wire user_twin recurring pattern triggers into executable tool_forge synthesis + pytest."
+        p2_files = ["core/user_twin.py", "core/tool_forge.py", "core/synapses/user_twin_tool_forge_synapse.py"]
+    else:
+        p2_detail = "tool_forge/miniapps still manual-only"
+        p2_title = "IQ Gauntlet: Autonomous Habit-to-Forged-Tool Genesis Bridge"
+        p2_arch = "Wire user_twin recurring pattern triggers into executable tool_forge synthesis via a lean <=280-LOC synapse + pytest."
+        p2_files = ["core/user_twin.py", "core/tool_forge.py", "core/synapses/user_twin_tool_forge_synapse.py"]
 
-    # Probe 3: Sensory-to-prefrontal anticipation loop
-    p3_pass = _file_references_any(
+    # Probe 3: Sensory-to-prefrontal anticipation loop OR >=2 substantive new instruments/senses
+    substantive_instruments = _count_substantive_instruments(root)
+    p3_wired = _file_references_any(
         root,
-        ("plugins/senses/browser_bridge.py", "plugins/senses/win32_window.py", "plugins/rules/debug_spiral.py"),
+        (
+            "plugins/senses/browser_bridge.py",
+            "plugins/senses/win32_window.py",
+            "plugins/rules/debug_spiral.py",
+            "plugins/senses/semantic_clipboard.py",
+            "plugins/senses/git_velocity_sense.py",
+            "plugins/senses/dev_log_tailer.py",
+        ),
         ("foresight", "ForesightEngine", "core.research", "ResearchEngine"),
     )
+    p3_pass = p3_wired or len(substantive_instruments) >= 2
+    p3_detail = (
+        f"sensory anticipation active ({len(substantive_instruments)} new instrument(s)/sense(s))"
+        if p3_pass
+        else f"browser/window/debug sensors not wired to foresight/research ({len(substantive_instruments)}/2 new instruments)"
+    )
 
-    # Probe 4: Set-of-Mark visual grounding wired to Steward / Computer Use rescue actions
+    # Probe 4: Set-of-Mark or UIA visual grounding wired to Steward / Computer Use rescue actions
     p4_pass = _file_references_any(
         root,
         ("core/steward.py", "core/computer_use.py"),
-        ("vision_som", "SetOfMark", "som_overlay"),
+        ("vision_som", "SetOfMark", "som_overlay", "win32_uia_tree"),
     )
 
-    # Probe 5: Episodic / temporal recall wired to Voice or Foresight proactive callbacks
-    p5_pass = _file_references_any(
+    # Probe 5: Episodic / temporal recall wired to Voice/Foresight OR REM memory consolidation
+    has_mem_consol = _has_substantive_module(root, "core/cognition/memory_consolidation.py")
+    p5_wired = _file_references_any(
         root,
         ("core/episodic.py", "core/recall.py"),
-        ("core.voice", "VoiceEngine", "core.foresight", "ForesightEngine"),
+        ("core.voice", "VoiceEngine", "core.foresight", "ForesightEngine", "memory_consolidation"),
     )
+    p5_pass = p5_wired or has_mem_consol
 
     probes: list[dict[str, Any]] = [
         {
             "id": "cross_lobe_connectivity",
             "tier": 1 if not p1_tier1 else (2 if not p1_tier2 else 3),
             "passed": p1_tier1,
-            "detail": f"synapse_density={density:.1f}% (T1>=15%, T2>=30%, T3>=50%)",
+            "detail": f"synapse_density={density:.1f}% (T1>=15%, T2>=30%, T3>=50%, new_organs={new_organs})",
             "files_in_scope": ["core/foresight.py", "core/indexer.py", "core/synapses/foresight_indexer_synapse.py"],
             "challenge_title": "IQ Gauntlet: Cross-Lobe Foresight-to-RAG Pre-Warming Synapse",
             "challenge_arch": "Create a lean synapse module pre-warming predicted RAG chunks via core/indexer.py from core/foresight.py signals.",
@@ -102,16 +203,16 @@ def evaluate_red_queen_gauntlet(
             "id": "autonomous_tool_and_miniapp_genesis",
             "tier": 1,
             "passed": p2_pass,
-            "detail": "tool_forge/miniapps wired into user_twin/steward/workflows" if p2_pass else "tool_forge/miniapps still manual-only",
-            "files_in_scope": ["core/user_twin.py", "core/tool_forge.py", "core/synapses/user_twin_tool_forge_synapse.py"],
-            "challenge_title": "IQ Gauntlet: Autonomous Habit-to-Forged-Tool Genesis Bridge",
-            "challenge_arch": "Wire user_twin recurring pattern triggers into tool_forge draft generation via a lean <=280-LOC synapse module + pytest.",
+            "detail": p2_detail,
+            "files_in_scope": p2_files,
+            "challenge_title": p2_title,
+            "challenge_arch": p2_arch,
         },
         {
             "id": "sensory_to_prefrontal_anticipation",
             "tier": 1,
             "passed": p3_pass,
-            "detail": "sensory modules feed foresight/research" if p3_pass else "browser/window/debug sensors not wired to foresight/research",
+            "detail": p3_detail,
             "files_in_scope": ["plugins/senses/browser_bridge.py", "core/research.py", "core/synapses/browser_bridge_research_synapse.py"],
             "challenge_title": "IQ Gauntlet: Browser Tab-Thrashing to Background Research Brief",
             "challenge_arch": "Detect repeated documentation/error tab switches in browser_bridge and emit a lean research brief request via core/research.py.",
@@ -120,7 +221,7 @@ def evaluate_red_queen_gauntlet(
             "id": "visual_grounded_rescue_loop",
             "tier": 2,
             "passed": p4_pass,
-            "detail": "vision_som connected to steward/computer_use" if p4_pass else "vision_som not yet wired to steward/computer_use rescue actions",
+            "detail": "vision_som/win32_uia_tree connected to steward/computer_use" if p4_pass else "vision_som/UIA not yet wired to steward/computer_use rescue actions",
             "files_in_scope": ["core/vision_som.py", "core/steward.py", "core/synapses/vision_som_steward_synapse.py"],
             "challenge_title": "IQ Gauntlet: Visual Set-of-Mark Grounded Steward Rescue Bridge",
             "challenge_arch": "Connect vision_som element anchors into Steward Ring-1 visual rescue proposals via a lean <=280-LOC bridge module.",
@@ -129,22 +230,46 @@ def evaluate_red_queen_gauntlet(
             "id": "episodic_recall_and_voice_presence",
             "tier": 2,
             "passed": p5_pass,
-            "detail": "episodic/recall connected to voice/foresight" if p5_pass else "episodic open loops not yet wired to voice/foresight callbacks",
+            "detail": "episodic/recall connected to voice/foresight/consolidation" if p5_pass else "episodic open loops not yet wired to voice/foresight or memory_consolidation",
             "files_in_scope": ["core/episodic.py", "core/voice.py", "core/synapses/episodic_voice_synapse.py"],
             "challenge_title": "IQ Gauntlet: Episodic Open-Loop Proactive Voice Callback Bridge",
             "challenge_arch": "Wire episodic open-loop resolution/deadline events into concise voice/bubble callbacks via a lean <=240-LOC bridge module.",
         },
     ]
 
+    # Probe 6: Closed-loop cognition & adaptive test-time compute (real repos or when core/cognition exists)
+    if not is_synthetic or (root / "core" / "cognition").is_dir():
+        has_escalator = _has_substantive_module(root, "core/cognition/compute_escalator.py")
+        has_autopsy = _has_substantive_module(root, "core/cognition/failure_autopsy.py")
+        has_falsifier = _has_substantive_module(root, "core/cognition/claim_verifier.py")
+        cog_count = int(has_escalator) + int(has_autopsy) + int(has_falsifier)
+        p6_pass = cog_count >= 2
+        probes.append(
+            {
+                "id": "closed_loop_cognition_and_compute_escalation",
+                "tier": 3,
+                "passed": p6_pass,
+                "detail": f"active_cognition_engines={cog_count}/3 (escalator={has_escalator}, autopsy={has_autopsy}, falsifier={has_falsifier})",
+                "files_in_scope": [
+                    "core/router_intel.py",
+                    "core/celestia_reasoner.py",
+                    "core/cognition/compute_escalator.py",
+                ],
+                "challenge_title": "Entropy-Gated Test-Time Compute Escalator",
+                "challenge_arch": "Create core/cognition/compute_escalator.py with uncertainty-gated gear shifts and VoI flip tracking wired into core/router_intel.py.",
+            }
+        )
+
     passed_count = sum(1 for p in probes if p["passed"])
     if passed_count < 3:
         unlocked_tier = 1
-    elif passed_count < 5:
+    elif passed_count < len(probes):
         unlocked_tier = 2
     else:
         unlocked_tier = 3
 
-    gauntlet_score = round(min(100.0, (passed_count / len(probes)) * 70.0 + min(30.0, density * 0.6)), 1)
+    organ_bonus = min(10.0, new_organs * 1.5)
+    gauntlet_score = round(min(100.0, (passed_count / len(probes)) * 70.0 + min(20.0, density * 0.5) + organ_bonus), 1)
 
     frontier_challenges: list[dict[str, Any]] = []
     for p in probes:
@@ -162,8 +287,12 @@ def evaluate_red_queen_gauntlet(
                 "title": p["challenge_title"],
                 "detail": p["detail"],
                 "proposed_architecture": p["challenge_arch"],
-                "files_in_scope": [*p["files_in_scope"], f"tests/test_iq_{p['id']}.py"],
-                "entry_point_wiring": f"Invoke the bridge inside {existing_srcs[0]}'s live runtime path.",
+                "files_in_scope": (
+                    p["files_in_scope"]
+                    if any(f.startswith("tests/") for f in p["files_in_scope"])
+                    else [*p["files_in_scope"], f"tests/test_iq_{p['id']}.py"]
+                ),
+                "entry_point_wiring": f"Invoke the live runtime hook inside {existing_srcs[0]} with non-echo real computation.",
             }
         )
 
@@ -174,12 +303,13 @@ def evaluate_red_queen_gauntlet(
         "total_probes": len(probes),
         "synapse_density_pct": density,
         "active_synapses_count": int(syn.get("active_synapses_count") or 0),
-        "total_organs": int(syn.get("total_organs") or 0),
+        "total_organs": total_organs,
+        "new_organs_count": new_organs,
         "probe_results": [
             {"id": p["id"], "tier": p["tier"], "passed": bool(p["passed"]), "detail": p["detail"]}
             for p in probes
         ],
-        "frontier_challenges": frontier_challenges[:5],
+        "frontier_challenges": frontier_challenges[:6],
     }
 
 
@@ -192,6 +322,8 @@ def append_fitness_snapshot(history_path: Path, snapshot: Mapping[str, Any]) -> 
         "gauntlet_score": float(snapshot.get("gauntlet_score") or 0.0),
         "synapse_density_pct": float(snapshot.get("synapse_density_pct") or 0.0),
         "unlocked_tier": int(snapshot.get("unlocked_tier") or 1),
+        "passed_count": int(snapshot.get("passed_count") or 0),
+        "total_probes": int(snapshot.get("total_probes") or 0),
         "active_synapses_count": int(snapshot.get("active_synapses_count") or 0),
         "total_organs": int(snapshot.get("total_organs") or 0),
         "merged_run_id": snapshot.get("merged_run_id"),

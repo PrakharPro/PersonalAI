@@ -43,6 +43,10 @@ _COSMETIC_BADGE_FLUFF_RE = re.compile(
     r"\b(?:telemetry\s+badge|soft[\s-]?cap\s+(?:telemetry\s+)?badge|status\s+(?:badge|pill|indicator)|visibility\s+panel|budget\s+visibility\s+panel)\b",
     re.IGNORECASE,
 )
+_DECORATIVE_UI_PANE_RE = re.compile(
+    r"\b(?:markdown\s+preview\s+pane|telemetry\s+pane|drill[\s-]?down\s+(?:telemetry\s+)?pane|drill[\s-]?down\s+visualizer|preview\s+pane|drama\s+preview)\b",
+    re.IGNORECASE,
+)
 _ACTIVE_CAPABILITY_RE = re.compile(
     r"\b(?:click|execute|trigger|forge|automate|synapse|undo|rescue|spawn|compile|predict|dispatch|probe|repair)\b",
     re.IGNORECASE,
@@ -53,6 +57,21 @@ def _is_cosmetic_badge_fluff(prop: RSIProposal) -> bool:
     if not _COSMETIC_BADGE_FLUFF_RE.search(prop.title or ""):
         return False
     return not bool(_ACTIVE_CAPABILITY_RE.search(prop.proposed_architecture or ""))
+
+
+def _is_pure_frontend_scope(files_in_scope: Sequence[str]) -> bool:
+    non_test = [
+        str(f).replace("\\", "/").strip().lower()
+        for f in (files_in_scope or ())
+        if str(f).strip() and not str(f).replace("\\", "/").strip().lower().startswith("tests/")
+    ]
+    return bool(non_test) and all(f.startswith("web/src/") for f in non_test)
+
+
+def _is_decorative_ui_pane(prop: RSIProposal) -> bool:
+    if not _is_pure_frontend_scope(prop.files_in_scope):
+        return False
+    return bool(_DECORATIVE_UI_PANE_RE.search(prop.title or ""))
 
 
 def _is_self_refactor_rsi_split(prop: RSIProposal, track: str) -> bool:
@@ -85,9 +104,10 @@ _SUMMIT_SYSTEM_PROMPT = (
     "   - NEVER recycle titles or symbols listed in `do_not_repeat_recent_slugs`, `active_or_blocked_titles`, or `avoid_pass1_titles`!\n"
     "2. **Athena's Ruthless Triage & Verdict:** Athena evaluates every pitch against:\n"
     "   - Active `user_executive_directives` (TOP PRIORITY!),\n"
-    "   - The de-baited `codebase_health` report, **`synaptogenesis_catalysts`** (unwired cross-lobe organ fusions), and **`iq_gauntlet`** (Red-Queen capability probes),\n"
-    "   - The **45/35/10/10 Evolution Genome** `track_quotas` (`synaptogenesis` 45% cross-organ bridges, `feature` 35% high-agency capabilities, `iq_gauntlet` 10% Red-Queen frontier probes, `monolith_split` 10% HARD CAP <=1 active split),\n"
-    "   - Strict bans: **NO self-refactoring `core/rsi/*`**, **NO passive read-only telemetry-badge / status-pill fluff**, "
+    "   - The de-baited `codebase_health` report, **`noosphere_frontiers`** (`cognitive_catalysts` & `instrument_blueprints`), **`synaptogenesis_catalysts`**, and **`iq_gauntlet`** (behavioral + anti-stub Red-Queen capability probes),\n"
+    "   - The **Noosphere 45/35/15/5 Evolution Genome** `track_quotas` (`cognitive_intelligence` 45% test-time compute, failure autopsy, REM memory consolidation, claim falsification, real executable synthesis; `new_instruments` 35% AST call-graph, belief ledger, lab bench, venv introspector, secret-redacted local senses; `iq_gauntlet` 15% behavioral IQ probes; `monolith_split` 5% HARD CAP <=1 active split),\n"
+    "   - Strict bans: **NO self-refactoring `core/rsi/*`**, **NO echo-only forged tools returning static dicts**, **NO passive read-only telemetry-badge / status-pill / decorative markdown-preview UI panes**, "
+    "MANDATORY **secret-redaction contract** on any new local sense (strip API keys, Bearer/JWT tokens, `.env` assignments, passwords; skip password managers), "
     "NO bloating >=2,000-line monoliths by >+120 net LOC, NO bloating 800-1,999-line files by >+180 net LOC, "
     "NO single new non-test module >360 LOC (450 for `monolith_split`), explicitly include a clean sibling/synapse module path in `files_in_scope` "
     "alongside a thin hook in the parent, declare explicit `entry_point_wiring`, NO island code, "
@@ -364,6 +384,7 @@ class UpgradeCabinetSummitRunner:
                 "requested_slots": batch_target,
                 "track_quotas": track_quotas,
                 "product_horizon_theme": pkt.get("product_horizon_theme"),
+                "noosphere_frontiers": pkt.get("noosphere_frontiers"),
                 "synaptogenesis_catalysts": pkt.get("synaptogenesis_catalysts"),
                 "synapse_density_pct": pkt.get("synapse_density_pct"),
                 "iq_gauntlet": pkt.get("iq_gauntlet"),
@@ -471,9 +492,14 @@ class UpgradeCabinetSummitRunner:
             )
             == "monolith_split"
         )
+        active_pure_fe_count = sum(
+            1
+            for it in active_items
+            if _is_pure_frontend_scope(it.get("suggested_files") or ())
+        )
 
         async def _evaluate_and_stock_pitches(raw_pitches_in: Sequence[Any]) -> None:
-            nonlocal active_split_count
+            nonlocal active_split_count, active_pure_fe_count
             for raw_p in raw_pitches_in:
                 if not isinstance(raw_p, Mapping):
                     continue
@@ -554,8 +580,12 @@ class UpgradeCabinetSummitRunner:
                             gate_note = "self_refactor_banned:core/rsi/* cannot be scheduled for monolith_split"
                         elif track == "monolith_split" and active_split_count >= 1:
                             gate_note = "split_quota_full:max 1 active monolith_split allowed in queue"
-                        elif track in ("feature", "wiring_polish") and _is_cosmetic_badge_fluff(prop):
+                        elif track in ("feature", "wiring_polish", "new_instruments") and _is_cosmetic_badge_fluff(prop):
                             gate_note = "cosmetic_badge_rejected:passive badge/indicator fluff without active action"
+                        elif not user_pitch.strip() and _is_decorative_ui_pane(prop):
+                            gate_note = "decorative_ui_rejected:passive frontend pane without backend intelligence/instrument"
+                        elif not user_pitch.strip() and _is_pure_frontend_scope(prop.files_in_scope) and active_pure_fe_count >= 1:
+                            gate_note = "frontend_quota_full:max 1 active pure-frontend blueprint unless user-requested"
                         elif bad_tests:
                             gate_note = f"invalid_test_path:{bad_tests[0]}"
                         elif non_test_files and not any((self.repo_root / f).exists() for f in non_test_files):
@@ -627,6 +657,8 @@ class UpgradeCabinetSummitRunner:
                             known_tests.update(cand_tests)
                             if track == "monolith_split":
                                 active_split_count += 1
+                            if _is_pure_frontend_scope(prop.files_in_scope):
+                                active_pure_fe_count += 1
                             stocked_items.append(saved)
 
                     if gate_note:

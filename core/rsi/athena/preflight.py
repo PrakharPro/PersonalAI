@@ -36,7 +36,11 @@ def _slug_to_snake(slug: str) -> str:
     return "_".join(parts[:4])
 
 
-def _synthesize_extraction_target(primary_existing: str, slug: str) -> str:
+def _synthesize_extraction_target(primary_existing: str, slug: str, *, track: str = "") -> str:
+    if track == "cognitive_intelligence":
+        return f"core/cognition/{_slug_to_snake(slug)}.py"
+    if track == "new_instruments":
+        return f"core/tools/{_slug_to_snake(slug)}.py"
     norm = primary_existing.replace("\\", "/").strip()
     low = norm.lower()
     if low.startswith("web/src/components/celestia/") and low.endswith(".tsx"):
@@ -129,7 +133,7 @@ def compile_athena_contract(
             )
 
     recommended_extraction_target = (
-        _synthesize_extraction_target(first_oversized_existing, slug)
+        _synthesize_extraction_target(first_oversized_existing, slug, track=eff_track)
         if (first_oversized_existing is not None and not has_new_sibling)
         else ""
     )
@@ -202,6 +206,9 @@ def format_athena_contract_for_prompt(
     if wiring:
         lines.append(f"- Locked entry_point_wiring: {wiring}")
     lines.append(
+        "- NO ECHO STUBS / REAL COMPUTATION CONTRACT: synthesized tools, synapses, senses, and cognitive loops MUST execute real input-dependent logic or real organ/AST/SQLite/filesystem operations (Gate 5 rejects static dict-echo templates and hollow wrappers)."
+    )
+    lines.append(
         f"- MANDATORY PREFLIGHT CLI (run right after pytest inside Turn 1 and fix every violation before finishing): "
         f"`python -m core.rsi.athena.preflight --base {base_ref} --track {track}`"
     )
@@ -214,7 +221,11 @@ def run_preflight_cli(argv: Sequence[str] | None = None) -> int:
         description="Run Athena's deterministic static engineering gates locally inside an RSI worktree.",
     )
     parser.add_argument("--base", default="HEAD", help="Git base ref/SHA to diff against.")
-    parser.add_argument("--track", default="feature", help="Engineering track (feature, wiring_polish, monolith_split).")
+    parser.add_argument(
+        "--track",
+        default="feature",
+        help="Engineering track (cognitive_intelligence, new_instruments, iq_gauntlet, synaptogenesis, feature, wiring_polish, monolith_split).",
+    )
     parser.add_argument("--worktree", default=".", help="Path to the worktree root.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     args = parser.parse_args(list(argv) if argv is not None else None)

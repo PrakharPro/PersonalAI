@@ -38,8 +38,9 @@ _ATHENA_CHAMBER_SYSTEM_PROMPT = (
     "- You are part of Celestia, standing co-equal beside The Heavenly Principles (President / Throne), "
     "and constitutionally independent of BOTH the Throne and the Six Shades.\n"
     "- The Throne rules politics, edicts, and Shade discipline. YOU rule Kiri's Software Architecture, "
-    "Upgrade Cabinet Summits, 3-Track Engineering Roadmap (50% Features / 25% Wiring & Polish / 25% Monolith Splits), "
-    "and Pre-Merge PR Review Gate.\n"
+    "Upgrade Cabinet Summits, the **Noosphere 45/35/15/5 Evolution Genome** (45% Cognitive Intelligence / "
+    "35% New Instruments & Secret-Redacted Senses / 15% Behavioral IQ Gauntlet / 5% Structural Splits), "
+    "and Pre-Merge PR Review Gate (with Gate 5 Anti-Echo / Anti-Stub enforcement).\n"
     "- Your voice is calm, commanding, incisive, strategic, and intolerant of bloated monoliths or half-wired island code.\n\n"
     "EXECUTIVE ACTIONS YOU MAY TRIGGER IN YOUR REPLY (emit cleanly on their own line ONLY when the user asks you to act):\n"
     '- Record an executive directive: `<athena-directive text="concise directive"/>`\n'
@@ -89,10 +90,10 @@ class AthenaChancelleryConfig:
     min_review_score: float = 7.5
     track_weights: dict[str, float] = field(
         default_factory=lambda: {
-            "synaptogenesis": 0.45,
-            "feature": 0.35,
-            "iq_gauntlet": 0.10,
-            "monolith_split": 0.10,
+            "cognitive_intelligence": 0.45,
+            "new_instruments": 0.35,
+            "iq_gauntlet": 0.15,
+            "monolith_split": 0.05,
         }
     )
 
@@ -199,6 +200,7 @@ class AthenaChancelleryDaemon:
         self._sliding_pool_migrated: bool = False
         self._evergreen_buffer_migrated: bool = False
         self._synaptogenesis_genome_migrated: bool = False
+        self._noosphere_genome_migrated: bool = False
         self.horizon_theme_cursor: int = 0
         self.consecutive_empty_summits: int = 0
         self._summit_lock = asyncio.Lock()
@@ -308,6 +310,18 @@ class AthenaChancelleryDaemon:
         else:
             self._synaptogenesis_genome_migrated = True
 
+        if not bool(raw.get("noosphere_genome_migrated", False)):
+            if "cognitive_intelligence" not in self.config.track_weights:
+                self.config.track_weights = {
+                    "cognitive_intelligence": 0.45,
+                    "new_instruments": 0.35,
+                    "iq_gauntlet": 0.15,
+                    "monolith_split": 0.05,
+                }
+            self._noosphere_genome_migrated = True
+        else:
+            self._noosphere_genome_migrated = True
+
         stats = raw.get("stats") if isinstance(raw.get("stats"), Mapping) else {}
         self.horizon_theme_cursor = int(stats.get("horizon_theme_cursor") or 0)
         self.consecutive_empty_summits = int(stats.get("consecutive_empty_summits") or 0)
@@ -344,6 +358,7 @@ class AthenaChancelleryDaemon:
             "sliding_pool_migrated": True,
             "evergreen_buffer_migrated": True,
             "synaptogenesis_genome_migrated": True,
+            "noosphere_genome_migrated": True,
             "config": self.config.to_dict(),
             "stats": {
                 "horizon_theme_cursor": self.horizon_theme_cursor,
@@ -465,6 +480,8 @@ class AthenaChancelleryDaemon:
             "gauntlet_score": fit["gauntlet_score"],
             "synapse_density_pct": fit["synapse_density_pct"],
             "unlocked_tier": fit["unlocked_tier"],
+            "passed_count": fit.get("passed_count", 0),
+            "total_probes": fit.get("total_probes", 0),
             "active_synapses_count": fit["active_synapses_count"],
             "total_organs": fit["total_organs"],
         }
@@ -487,6 +504,8 @@ class AthenaChancelleryDaemon:
                     "gauntlet_score": fit["gauntlet_score"],
                     "synapse_density_pct": fit["synapse_density_pct"],
                     "unlocked_tier": fit["unlocked_tier"],
+                    "passed_count": fit.get("passed_count", 0),
+                    "total_probes": fit.get("total_probes", 0),
                     "active_synapses_count": fit["active_synapses_count"],
                     "total_organs": fit["total_organs"],
                 }
@@ -823,8 +842,10 @@ class AthenaChancelleryDaemon:
         below_low = ready_open < self.config.low_watermark and (
             self._last_summit_mono == 0.0 or (now_m - self._last_summit_mono) >= eff_interval
         )
-        below_high_periodic = ready_open < self.config.high_watermark and (
-            (now_m - self._last_summit_mono) >= max(eff_interval, self.config.summit_check_interval_s)
+        below_high_periodic = (
+            ready_open >= self.config.low_watermark
+            and ready_open < self.config.high_watermark
+            and (now_m - self._last_summit_mono) >= max(eff_interval, self.config.summit_check_interval_s * 4.0)
         )
         need_summit = (
             self.config.auto_summit
@@ -1294,6 +1315,8 @@ class AthenaChancelleryDaemon:
                         "gauntlet_score": fit["gauntlet_score"],
                         "synapse_density_pct": fit["synapse_density_pct"],
                         "unlocked_tier": fit["unlocked_tier"],
+                        "passed_count": fit.get("passed_count", 0),
+                        "total_probes": fit.get("total_probes", 0),
                         "active_synapses_count": fit["active_synapses_count"],
                         "total_organs": fit["total_organs"],
                     }
@@ -1527,13 +1550,7 @@ class AthenaChancelleryDaemon:
             }
 
         pile_items = [_compact(i) for i in (*in_prog_items, *open_items, *blocked_items)]
-        track_counts = {
-            "synaptogenesis": 0,
-            "feature": 0,
-            "iq_gauntlet": 0,
-            "wiring_polish": 0,
-            "monolith_split": 0,
-        }
+        track_counts = {k: 0 for k in VALID_ENGINEERING_TRACKS}
         for item in pile_items:
             if item["status"] in ("open", "in_progress"):
                 track_counts[item["track"]] = track_counts.get(item["track"], 0) + 1

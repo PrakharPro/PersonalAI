@@ -13,6 +13,8 @@ from core.rsi.athena.codebase_map import (
     VALID_ENGINEERING_TRACKS,
     classify_engineering_track,
     compute_track_quotas,
+    detect_echo_only_templates_in_source,
+    detect_hollow_stub_module,
     scan_codebase_health,
 )
 from core.rsi.athena.failure_diagnosis import diagnose_rsi_failure
@@ -24,6 +26,11 @@ from core.rsi.athena.frontier_scanner import (
 from core.rsi.athena.iq_gauntlet import (
     append_fitness_snapshot,
     evaluate_red_queen_gauntlet,
+)
+from core.rsi.athena.noosphere_substrates import (
+    COGNITIVE_INTELLIGENCE_CATALYSTS,
+    NEW_INSTRUMENT_AND_SENSE_CATALOG,
+    scan_noosphere_frontiers,
 )
 from core.rsi.athena.preflight import (
     compile_athena_contract,
@@ -53,7 +60,9 @@ __all__ = [
     "AthenaChancelleryDaemon",
     "AthenaPRReviewer",
     "CABINET_ATTENDEES",
+    "COGNITIVE_INTELLIGENCE_CATALYSTS",
     "KIRI_ORGAN_CATALOG",
+    "NEW_INSTRUMENT_AND_SENSE_CATALOG",
     "PRReviewConfig",
     "PRReviewVerdict",
     "PRODUCT_HORIZON_THEMES",
@@ -66,6 +75,8 @@ __all__ = [
     "classify_engineering_track",
     "compile_athena_contract",
     "compute_track_quotas",
+    "detect_echo_only_templates_in_source",
+    "detect_hollow_stub_module",
     "diagnose_rsi_failure",
     "evaluate_red_queen_gauntlet",
     "format_athena_contract_for_prompt",
@@ -74,6 +85,7 @@ __all__ = [
     "inspect_diff_engineering_gates",
     "is_athena_entity_id",
     "scan_codebase_health",
+    "scan_noosphere_frontiers",
     "scan_organ_synaptogenesis",
     "synthesize_evergreen_blueprints",
 ]

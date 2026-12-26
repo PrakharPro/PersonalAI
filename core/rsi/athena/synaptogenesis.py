@@ -32,6 +32,7 @@ KIRI_ORGAN_CATALOG: tuple[dict[str, str], ...] = (
     {"path": "core/foresight.py", "lobe": "prefrontal", "label": "Neural Foresight"},
     {"path": "core/research.py", "lobe": "prefrontal", "label": "Deep Research Engine"},
     {"path": "core/council.py", "lobe": "prefrontal", "label": "Cognitive Council"},
+    {"path": "core/celestia_reasoner.py", "lobe": "prefrontal", "label": "Celestia Reasoner (ToT)"},
     {"path": "core/planner.py", "lobe": "prefrontal", "label": "Task Planner"},
     {"path": "core/router_intel.py", "lobe": "prefrontal", "label": "Intelligent Router"},
     {"path": "core/brain.py", "lobe": "prefrontal", "label": "Hybrid Brain Cortex"},
@@ -39,9 +40,17 @@ KIRI_ORGAN_CATALOG: tuple[dict[str, str], ...] = (
     {"path": "core/memory.py", "lobe": "hippocampus_voice", "label": "Bi-Temporal Memory Store"},
     {"path": "core/indexer.py", "lobe": "hippocampus_voice", "label": "Hybrid RAG Indexer"},
     {"path": "core/recall.py", "lobe": "hippocampus_voice", "label": "Temporal Recall"},
+    {"path": "core/learning.py", "lobe": "hippocampus_voice", "label": "Experience & Learning Engine"},
     {"path": "core/episodic.py", "lobe": "hippocampus_voice", "label": "Episodic Open Loops"},
     {"path": "core/user_twin.py", "lobe": "hippocampus_voice", "label": "Counterfactual User Twin"},
     {"path": "core/voice.py", "lobe": "hippocampus_voice", "label": "Voice Presence Engine"},
+)
+
+_DYNAMIC_INSTRUMENT_PATHS: tuple[dict[str, str], ...] = (
+    {"path": "core/belief_graph.py", "lobe": "prefrontal", "label": "Epistemic Belief Graph"},
+    {"path": "core/tools/code_graph.py", "lobe": "genesis", "label": "AST Code-Property Call Graph"},
+    {"path": "core/tools/lab_bench.py", "lobe": "genesis", "label": "Empirical Lab Bench"},
+    {"path": "core/tools/venv_introspector.py", "lobe": "genesis", "label": "Venv Signature Introspector"},
 )
 
 CURATED_HIGH_VOLTAGE_SYNAPSES: tuple[dict[str, str], ...] = (
@@ -182,8 +191,10 @@ def scan_organ_synaptogenesis(
     imports_by_path: dict[str, set[str]] = {}
     symbols_by_path: dict[str, list[str]] = {}
 
+    base_paths: set[str] = set()
     for entry in KIRI_ORGAN_CATALOG:
         rel = entry["path"]
+        base_paths.add(rel)
         full = root / rel
         if not full.is_file():
             continue
@@ -193,6 +204,52 @@ def scan_organ_synaptogenesis(
         imps, syms = _scan_file_imports_and_symbols(full)
         imports_by_path[rel] = imps
         symbols_by_path[rel] = syms
+
+    # Dynamically discover newly forged cognitive organs, senses, and analytical instruments
+    dynamic_entries: list[dict[str, str]] = list(_DYNAMIC_INSTRUMENT_PATHS)
+    cog_dir = root / "core" / "cognition"
+    if cog_dir.is_dir():
+        for p in sorted(cog_dir.glob("*.py")):
+            if p.name.startswith("_"):
+                continue
+            dynamic_entries.append(
+                {
+                    "path": p.relative_to(root).as_posix(),
+                    "lobe": "prefrontal",
+                    "label": f"Cognition: {p.stem}",
+                }
+            )
+    senses_dir = root / "plugins" / "senses"
+    if senses_dir.is_dir():
+        for p in sorted(senses_dir.glob("*.py")):
+            if p.name.startswith("_"):
+                continue
+            rel = p.relative_to(root).as_posix()
+            if rel in base_paths or p.stem == "idle_hook":
+                continue
+            dynamic_entries.append(
+                {
+                    "path": rel,
+                    "lobe": "sensory",
+                    "label": f"Sense: {p.stem}",
+                }
+            )
+
+    new_organs_count = 0
+    for entry in dynamic_entries:
+        rel = entry["path"]
+        if rel in dotted_by_path:
+            continue
+        full = root / rel
+        if not full.is_file():
+            continue
+        present_organs.append(entry)
+        dotted_by_path[rel] = _mod_dotted(rel)
+        lobe_by_path[rel] = entry["lobe"]
+        imps, syms = _scan_file_imports_and_symbols(full)
+        imports_by_path[rel] = imps
+        symbols_by_path[rel] = syms
+        new_organs_count += 1
 
     active_pairs: set[tuple[str, str]] = set()
     organ_paths = [e["path"] for e in present_organs]
@@ -305,6 +362,7 @@ def scan_organ_synaptogenesis(
 
     return {
         "total_organs": len(present_organs),
+        "new_organs_count": new_organs_count,
         "active_synapses_count": len(active_pairs),
         "possible_cross_lobe_pairs": possible_cross_lobe,
         "synapse_density_pct": synapse_density_pct,

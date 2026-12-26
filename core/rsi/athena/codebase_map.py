@@ -9,9 +9,11 @@ import re
 from typing import Any
 
 VALID_ENGINEERING_TRACKS: tuple[str, ...] = (
+    "cognitive_intelligence",
+    "new_instruments",
+    "iq_gauntlet",
     "synaptogenesis",
     "feature",
-    "iq_gauntlet",
     "wiring_polish",
     "monolith_split",
 )
@@ -23,6 +25,19 @@ _SKIP_DIRS: frozenset[str] = frozenset(
     {".git", ".venv", "venv", "node_modules", "dist", "build", "__pycache__", ".pytest_cache", ".rsi_worktrees", "data"}
 )
 
+_COGNITIVE_INTEL_RE = re.compile(
+    r"\b(?:compute[\s-]?escalat|entropy[\s-]?gated|test[\s-]?time\s+compute|failure[\s-]?autopsy|"
+    r"mdl[\s-]?prun|memory[\s-]?consolidat|stale[\s-]?fact|supersed|claim[\s-]?(?:verif|falsif)|"
+    r"executable\s+synthesis|anti[\s-]?echo|belief\s+updat|value[\s-]?of[\s-]?information)\b",
+    re.IGNORECASE,
+)
+_NEW_INSTRUMENTS_RE = re.compile(
+    r"\b(?:code[\s-]?graph|call[\s-]?graph|blast[\s-]?radius|co[\s-]?change|belief[\s-]?graph|"
+    r"hypothesis\s+ledger|lab[\s-]?bench|venv[\s-]?introspect|semantic[\s-]?clipboard|"
+    r"git[\s-]?velocity|edit[\s-]?thrash|dev[\s-]?log[\s-]?tailer|traceback\s+tailer|"
+    r"uia[\s-]?tree|uia\s+semantic)\b",
+    re.IGNORECASE,
+)
 _SYNAPTOGENESIS_RE = re.compile(
     r"\b(?:synapse|synaptogenesis|organ[\s-]?fusion|cross[\s-]?organ|bridge\s+\w+\s+(?:and|with|to))\b",
     re.IGNORECASE,
@@ -401,6 +416,10 @@ def classify_engineering_track(
     clean = str(explicit_track or "").strip().lower().replace("-", "_")
     if clean in VALID_ENGINEERING_TRACKS:
         return clean
+    if clean in ("cognition", "intelligence", "cognitive", "reasoning_loop"):
+        return "cognitive_intelligence"
+    if clean in ("instrument", "instruments", "sense", "senses", "substrate", "new_sense"):
+        return "new_instruments"
     if clean in ("organ_fusion", "synapse", "cross_organ"):
         return "synaptogenesis"
     if clean in ("red_queen", "gauntlet", "iq_probe"):
@@ -410,7 +429,15 @@ def classify_engineering_track(
     if clean in ("wiring", "polish", "integration", "bugfix", "fix"):
         return "wiring_polish"
     blob = f"{title} {problem_statement} {proposed_architecture}"
-    if _SYNAPTOGENESIS_RE.search(title) or any("core/synapses/" in str(f).replace("\\", "/").lower() for f in files_in_scope):
+    norm_files = [str(f).replace("\\", "/").lower() for f in files_in_scope]
+    if _COGNITIVE_INTEL_RE.search(title) or any("core/cognition/" in f for f in norm_files):
+        return "cognitive_intelligence"
+    if _NEW_INSTRUMENTS_RE.search(title) or any(
+        any(tok in f for tok in ("core/tools/code_graph.py", "core/tools/lab_bench.py", "core/tools/venv_introspector.py", "core/belief_graph.py", "plugins/senses/semantic_clipboard.py", "plugins/senses/git_velocity_sense.py", "plugins/senses/dev_log_tailer.py", "plugins/senses/win32_uia_tree.py"))
+        for f in norm_files
+    ):
+        return "new_instruments"
+    if _SYNAPTOGENESIS_RE.search(title) or any("core/synapses/" in f for f in norm_files):
         return "synaptogenesis"
     if _IQ_GAUNTLET_RE.search(title):
         return "iq_gauntlet"
@@ -419,6 +446,193 @@ def classify_engineering_track(
     if _WIRING_POLISH_RE.search(title) or ("wire" in blob.lower() and "orphan" in blob.lower()):
         return "wiring_polish"
     return "feature"
+
+
+_TRIVIAL_ECHO_CALLS: frozenset[str] = frozenset(
+    {
+        "str",
+        "int",
+        "float",
+        "bool",
+        "dict",
+        "list",
+        "tuple",
+        "set",
+        "len",
+        "get",
+        "strip",
+        "lstrip",
+        "rstrip",
+        "lower",
+        "upper",
+        "title",
+        "replace",
+        "copy",
+    }
+)
+_SUBSTANTIVE_CONTROL_NODES: tuple[type[ast.AST], ...] = (
+    ast.If,
+    ast.For,
+    ast.AsyncFor,
+    ast.While,
+    ast.Try,
+    ast.With,
+    ast.AsyncWith,
+    ast.Match,
+    ast.ListComp,
+    ast.DictComp,
+    ast.SetComp,
+    ast.GeneratorExp,
+)
+
+
+def _call_target_name(call: ast.Call) -> str:
+    fn = call.func
+    if isinstance(fn, ast.Name):
+        return fn.id
+    if isinstance(fn, ast.Attribute):
+        return fn.attr
+    return ""
+
+
+def _reconstruct_template_expr(expr: ast.expr) -> str | None:
+    if isinstance(expr, ast.Constant) and isinstance(expr.value, str):
+        return expr.value
+    if isinstance(expr, ast.JoinedStr):
+        parts: list[str] = []
+        for val in expr.values:
+            if isinstance(val, ast.Constant) and isinstance(val.value, str):
+                parts.append(val.value)
+            elif isinstance(val, ast.FormattedValue):
+                parts.append("None")
+        return "".join(parts)
+    if isinstance(expr, ast.BinOp) and isinstance(expr.op, ast.Add):
+        left = _reconstruct_template_expr(expr.left)
+        right = _reconstruct_template_expr(expr.right)
+        if left is not None and right is not None:
+            return left + right
+    return None
+
+
+def _is_body_substantive(body: Sequence[ast.stmt]) -> tuple[bool, str]:
+    stmts = [
+        s for s in body
+        if not (isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str))
+    ]
+    if not stmts:
+        return False, "empty_or_docstring_only"
+    if all(isinstance(s, ast.Pass) for s in stmts):
+        return False, "pass_only"
+    if all(isinstance(s, ast.Expr) and isinstance(s.value, ast.Constant) and s.value.value is Ellipsis for s in stmts):
+        return False, "ellipsis_only"
+    if len(stmts) == 1 and isinstance(stmts[0], ast.Raise):
+        return False, "raise_only"
+
+    has_control_or_comp = False
+    non_trivial_calls = 0
+    for stmt in stmts:
+        for node in ast.walk(stmt):
+            if isinstance(node, _SUBSTANTIVE_CONTROL_NODES):
+                has_control_or_comp = True
+            elif isinstance(node, ast.Call):
+                cname = _call_target_name(node)
+                if cname and cname not in _TRIVIAL_ECHO_CALLS:
+                    non_trivial_calls += 1
+    if has_control_or_comp or non_trivial_calls > 0:
+        return True, "ok"
+    return False, "static_echo_or_literal_return"
+
+
+def analyze_run_function_substantiveness(code_src: str) -> tuple[bool, str]:
+    """Return `(True, 'ok')` if `def run(...)` executes real logic, or `(False, reason)` if it is an echo stub."""
+    try:
+        tree = ast.parse(code_src)
+    except SyntaxError:
+        return True, "unparseable_template"
+    run_fns = [
+        n for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == "run"
+    ]
+    if not run_fns:
+        return True, "no_run_fn"
+    for fn in run_fns:
+        ok, reason = _is_body_substantive(fn.body)
+        if not ok:
+            return False, reason
+    return True, "ok"
+
+
+def detect_echo_only_templates_in_source(src: str) -> list[str]:
+    """Detect embedded Python codegen templates (including f-strings) whose `def run(...)` is a static echo stub."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return []
+    hits: list[str] = []
+
+    def _visit(node: ast.AST, scope: str) -> None:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            cur_scope = node.name
+        else:
+            cur_scope = scope
+        if isinstance(node, (ast.Constant, ast.JoinedStr, ast.BinOp)):
+            txt = _reconstruct_template_expr(node)
+            if txt and "def run(" in txt:
+                ok, reason = analyze_run_function_substantiveness(txt)
+                if not ok:
+                    label = f"{cur_scope}:run({reason})"
+                    if label not in hits:
+                        hits.append(label)
+                return
+        for child in ast.iter_child_nodes(node):
+            _visit(child, cur_scope)
+
+    _visit(tree, "<module>")
+    return hits
+
+
+def _contains_substantive_codegen_template(node: ast.AST) -> bool:
+    for child in ast.walk(node):
+        if isinstance(child, (ast.Constant, ast.JoinedStr, ast.BinOp)):
+            txt = _reconstruct_template_expr(child)
+            if txt and "def run(" in txt:
+                ok, _reason = analyze_run_function_substantiveness(txt)
+                if ok:
+                    return True
+    return False
+
+
+def detect_hollow_stub_module(src: str) -> list[str]:
+    """Return stub public function names when a new module has >=1 public function and zero substantive bodies."""
+    try:
+        tree = ast.parse(src)
+    except SyntaxError:
+        return []
+    pub_fns: list[tuple[str, bool, str]] = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and not node.name.startswith("_"):
+            ok, reason = _is_body_substantive(node.body)
+            if not ok and _contains_substantive_codegen_template(node):
+                ok, reason = True, "ok"
+            pub_fns.append((node.name, ok, reason))
+        elif isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+            for child in node.body:
+                if not isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    continue
+                if child.name.startswith("_"):
+                    continue
+                is_prop = any(isinstance(d, ast.Name) and d.id == "property" for d in child.decorator_list)
+                if is_prop:
+                    continue
+                ok, reason = _is_body_substantive(child.body)
+                if not ok and _contains_substantive_codegen_template(child):
+                    ok, reason = True, "ok"
+                pub_fns.append((f"{node.name}.{child.name}", ok, reason))
+    if not pub_fns:
+        return []
+    if any(ok for _name, ok, _reason in pub_fns):
+        return []
+    return [f"{name}({reason})" for name, _ok, reason in pub_fns]
 
 
 def compute_track_quotas(
