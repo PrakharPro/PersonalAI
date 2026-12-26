@@ -14,6 +14,7 @@ from typing import Any, Iterator
 
 from core.bus import Event, Priority
 from core.cognition import compute_escalator
+from core.router import ast_call_graph_instrument
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.router_intel")
@@ -81,6 +82,12 @@ def classify_task_kind(user_text: str) -> str:
     txt = str(user_text or "").strip()
     if not txt:
         return "chat"
+    has_code = ast_call_graph_instrument.has_code_context(txt, repo_root=PROJECT_ROOT)
+    call_graph = (
+        ast_call_graph_instrument.analyze_call_graph_complexity(txt, repo_root=PROJECT_ROOT)
+        if has_code
+        else None
+    )
     if _DEBUG_RE.search(txt):
         return "debugging"
     if _VISION_RE.search(txt):
@@ -91,6 +98,8 @@ def classify_task_kind(user_text: str) -> str:
         return "coding"
     if _CREATIVE_RE.search(txt):
         return "creative"
+    if call_graph is not None and call_graph["analyzed"]:
+        return "coding"
     return "chat"
 
 
@@ -331,6 +340,11 @@ class RoutingTelemetryEngine:
         complexity: float | None = None,
     ) -> dict[str, Any]:
         task_kind = classify_task_kind(user_text)
+        call_graph = (
+            ast_call_graph_instrument.analyze_call_graph_complexity(user_text, repo_root=PROJECT_ROOT)
+            if ast_call_graph_instrument.has_code_context(user_text, repo_root=PROJECT_ROOT)
+            else None
+        )
         tier_by_kind = {
             "debugging": "deep",
             "research": "deep",
@@ -426,16 +440,42 @@ class RoutingTelemetryEngine:
             )
         hist_streak, hist_fail_rate, hist_samples = self._recent_failure_signals(task_kind, cutoff)
         eff_streak = max(0, int(error_streak)) if error_streak is not None else hist_streak
+        ast_active = call_graph is not None and bool(call_graph["analyzed"])
+        effective_complexity = complexity
+        if complexity is None and ast_active:
+            base_comp = self._escalator.score_complexity(user_text)
+            ast_comp = float(call_graph["complexity_score"])
+            effective_complexity = round(min(1.0, max(base_comp, ast_comp) + 0.15 * min(base_comp, ast_comp)), 4)
         compute_plan = compute_escalator.select_compute_gear(
             user_text,
             task_kind=task_kind,
-            complexity=complexity,
+            complexity=effective_complexity,
             error_streak=eff_streak,
             failure_rate=hist_fail_rate,
             failure_samples=hist_samples,
             escalator=self._escalator,
         )
-        return {
+        if ast_active:
+            compute_plan["components"]["ast_call_graph_depth"] = float(call_graph["max_call_depth"])
+            compute_plan["components"]["ast_complexity"] = float(call_graph["complexity_score"])
+            if complexity is None:
+                gear_rank = {"reflex": 0, "verify": 1, "branch_and_critic": 2}
+                ast_gear = str(call_graph["recommended_gear"])
+                cur_gear = str(compute_plan["gear"])
+                if gear_rank.get(ast_gear, 0) > gear_rank.get(cur_gear, 0):
+                    compute_plan["gear"] = ast_gear
+                    compute_plan["celestia_params"] = compute_escalator.ComputeEscalator._celestia_params_for_gear(ast_gear)
+                    compute_plan["reason"] = (
+                        f"{compute_plan['reason']} Escalated by AST call-graph depth "
+                        f"{call_graph['max_call_depth']} (score={call_graph['complexity_score']:.2f})."
+                    )
+                reason = (
+                    f"{reason} Call-graph depth={call_graph['max_call_depth']} "
+                    f"(files={call_graph['file_count']}, score={call_graph['complexity_score']:.2f})."
+                )
+        if compute_plan["gear"] == "branch_and_critic":
+            recommended_tier = "deep"
+        result: dict[str, Any] = {
             "task_kind": task_kind,
             "recommended_provider": best_prov,
             "recommended_tier": recommended_tier,
@@ -444,6 +484,9 @@ class RoutingTelemetryEngine:
             "reason": reason,
             "stats_used": stats_used,
         }
+        if ast_active:
+            result["call_graph"] = call_graph
+        return result
 
     def get_analytics(self, *, hours: float = 168.0, recent_limit: int = 30) -> dict[str, Any]:
         cutoff = float(self._clock()) - max(0.1, float(hours)) * 3600.0
