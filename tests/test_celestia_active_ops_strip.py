@@ -629,7 +629,9 @@ def test_purity_zero_polling_and_component_wiring() -> None:
 
     assert "openTelemetryForOp" in store_src
     assert "selectedTelemetryOpId" in store_src
-    assert "if (layout.bottomDrawerOpen)" in shortcuts_src
+    assert "bottomDrawerOpen: layout.bottomDrawerOpen" in shortcuts_src
+    assert 'case "close_bottom_drawer":' in shortcuts_src
+    assert "layout.setBottomDrawerOpen(false)" in shortcuts_src
 
     # View places drawer + persistent strip at the bottom inside a relative container
     assert "celestia-deck relative" in view_src
