@@ -70,6 +70,7 @@ class RSIProposal:
     acceptance_criteria: tuple[str, ...]
     touches_overlay: bool = False
     backlog_id: int | None = None
+    entry_point_wiring: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -84,6 +85,8 @@ class RSIProposal:
         }
         if self.backlog_id is not None:
             out["backlog_id"] = int(self.backlog_id)
+        if self.entry_point_wiring:
+            out["entry_point_wiring"] = self.entry_point_wiring
         return out
 
     @classmethod
@@ -108,6 +111,7 @@ class RSIProposal:
             f.replace("\\", "/").strip().lower() == "ui/overlay.py" for f in files
         )
         backlog_id = _parse_optional_pos_int(data.get("backlog_id"))
+        entry_point_wiring = sanitize_rsi_text(data.get("entry_point_wiring", ""), max_len=600, single_line=True)
         if not problem:
             raise ValueError("RSIProposal missing problem_statement and no fallback_problem provided")
         if not arch:
@@ -122,6 +126,7 @@ class RSIProposal:
             acceptance_criteria=criteria or ("Targeted pytest and verification checks pass.",),
             touches_overlay=touches_overlay,
             backlog_id=backlog_id,
+            entry_point_wiring=entry_point_wiring,
         )
 
 

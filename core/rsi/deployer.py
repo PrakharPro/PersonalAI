@@ -10,6 +10,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
+import threading
 from typing import Any
 
 from core.bus import Event, EventBus, Priority
@@ -24,6 +25,8 @@ from core.rsi.config import (
 from core.tools.workspace import WorkspaceSecurityError
 
 logger = logging.getLogger(__name__)
+
+GIT_WORKTREE_MUTEX = threading.RLock()
 
 EXTERNAL_OVERLAY_ENV = "DESKTOP_FRIEND_EXTERNAL_OVERLAY"
 TERMINAL_CHAT_STATUSES: frozenset[str] = frozenset({"idle", "done", "cancelled", "error"})
@@ -308,32 +311,33 @@ def remove_worktree_and_branch(
 ) -> None:
     """Safely remove an isolated RSI worktree and optionally delete its branch."""
     root = assert_git_repo_root(repo_root)
-    if worktree_path:
-        wt = Path(worktree_path).resolve()
-        if wt.exists():
-            # Unlink junction/symlink or prune heavy node_modules first so Windows git remove never stalls 30s+
-            _unlink_worktree_node_modules(wt)
-            try:
-                proc = run_git_sync(root, ["worktree", "remove", "--force", str(wt)], timeout_s=60.0)
-                removed_ok = proc.returncode == 0
-            except subprocess.TimeoutExpired:
-                logger.warning("git worktree remove --force timed out for %s; falling back to rmtree + prune", wt)
-                removed_ok = False
-            if not removed_ok and wt.exists():
+    with GIT_WORKTREE_MUTEX:
+        if worktree_path:
+            wt = Path(worktree_path).resolve()
+            if wt.exists():
+                # Unlink junction/symlink or prune heavy node_modules first so Windows git remove never stalls 30s+
                 _unlink_worktree_node_modules(wt)
-                shutil.rmtree(wt, ignore_errors=True)
-        try:
-            run_git_sync(root, ["worktree", "prune"], timeout_s=30.0)
-        except subprocess.TimeoutExpired:
-            logger.warning("git worktree prune timed out after removing %s", wt)
-
-    if delete_branch and branch_name:
-        clean_branch = str(branch_name).strip()
-        if clean_branch.startswith("rsi/"):
+                try:
+                    proc = run_git_sync(root, ["worktree", "remove", "--force", str(wt)], timeout_s=60.0)
+                    removed_ok = proc.returncode == 0
+                except subprocess.TimeoutExpired:
+                    logger.warning("git worktree remove --force timed out for %s; falling back to rmtree + prune", wt)
+                    removed_ok = False
+                if not removed_ok and wt.exists():
+                    _unlink_worktree_node_modules(wt)
+                    shutil.rmtree(wt, ignore_errors=True)
             try:
-                run_git_sync(root, ["branch", "-D", clean_branch], timeout_s=30.0)
+                run_git_sync(root, ["worktree", "prune"], timeout_s=30.0)
             except subprocess.TimeoutExpired:
-                logger.warning("git branch -D %s timed out during cleanup", clean_branch)
+                logger.warning("git worktree prune timed out after removing %s", wt)
+
+        if delete_branch and branch_name:
+            clean_branch = str(branch_name).strip()
+            if clean_branch.startswith("rsi/"):
+                try:
+                    run_git_sync(root, ["branch", "-D", clean_branch], timeout_s=30.0)
+                except subprocess.TimeoutExpired:
+                    logger.warning("git branch -D %s timed out during cleanup", clean_branch)
 
 
 def _validate_diff_rel_path(rel_path: str) -> str:

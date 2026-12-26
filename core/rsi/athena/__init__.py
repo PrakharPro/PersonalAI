@@ -16,6 +16,10 @@ from core.rsi.athena.codebase_map import (
     scan_codebase_health,
 )
 from core.rsi.athena.failure_diagnosis import diagnose_rsi_failure
+from core.rsi.athena.preflight import (
+    compile_athena_contract,
+    format_athena_contract_for_prompt,
+)
 from core.rsi.athena.pr_reviewer import (
     AthenaPRReviewer,
     PRReviewConfig,
@@ -43,8 +47,10 @@ __all__ = [
     "build_athena_review_repair_prompt",
     "build_athena_routes",
     "classify_engineering_track",
+    "compile_athena_contract",
     "compute_track_quotas",
     "diagnose_rsi_failure",
+    "format_athena_contract_for_prompt",
     "handle_athena_chamber_conversation",
     "handle_athena_chamber_invoke",
     "inspect_diff_engineering_gates",

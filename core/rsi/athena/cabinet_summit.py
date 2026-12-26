@@ -15,6 +15,7 @@ from core.rsi.athena.codebase_map import (
     compute_track_quotas,
     scan_codebase_health,
 )
+from core.rsi.athena.preflight import compile_athena_contract
 from core.rsi.capability_scorecard import evaluate_proposal_impact
 from core.rsi.config import extract_json_dict, run_git_sync, sanitize_rsi_text
 from core.rsi.conveyor import (
@@ -52,7 +53,9 @@ _SUMMIT_SYSTEM_PROMPT = (
     "   - Active `user_executive_directives` (TOP PRIORITY!),\n"
     "   - The `codebase_health` report (monolith files >= 2,000 LOC, zero-caller island symbols, shortcut/route collisions),\n"
     "   - The 50/25/25 `track_quotas` (`feature` 50%, `wiring_polish` 25%, `monolith_split` 25%),\n"
-    "   - Strict engineering craft: NO bloating >2,000-line files by >250 LOC (for ANY target file >= 1,000 LOC, explicitly include a clean new sibling sub-module/sub-component path in `files_in_scope` alongside a thin hook in the parent!), NO island code, "
+    "   - Strict engineering craft: NO bloating >=2,000-line monoliths by >+120 net LOC, NO bloating 800-1,999-line files by >+180 net LOC, "
+    "NO single new non-test module >360 LOC (450 for `monolith_split`), explicitly include a clean sibling sub-module/sub-component path in `files_in_scope` "
+    "alongside a thin hook in any large parent, declare explicit `entry_point_wiring`, NO island code, "
     "NO duplicate global shortcuts like `Ctrl+K`, NO invisible backend bureaucracy, NO `.ts`/`.tsx` test files under `tests/` "
     "(ONLY `tests/test_*.py`!), and NO near-duplicates of `already_resolved_titles` or `existing_pile`.\n"
     "3. **Decision Distribution:** Mark up to `requested_slots` genuinely high-value, file-disjoint pitches as `APPROVED` "
@@ -78,8 +81,9 @@ _SUMMIT_SYSTEM_PROMPT = (
     '        "title": "Wire Hybrid RAG Context Cache into Live Chat Recall",\n'
     '        "problem_statement": "HybridContextCache.retrieve_context in core/brain.py has zero production callers.",\n'
     '        "user_value": "Faster live chat retrieval with visible cache-hit latency savings.",\n'
-    '        "proposed_architecture": "Wire retrieve_context() into live recall path via a lean helper module + deterministic pytest.",\n'
-    '        "files_in_scope": ["core/brain.py", "tests/test_live_rag_cache_wiring.py"],\n'
+    '        "proposed_architecture": "Add a lean hook module in core/rag/live_cache_hook.py and wire a thin <=30 LOC call inside core/brain.py + deterministic pytest.",\n'
+    '        "entry_point_wiring": "Call live_cache_hook.invalidate_on_chat_recall() inside HybridBrain.respond() live recall path.",\n'
+    '        "files_in_scope": ["core/brain.py", "core/rag/live_cache_hook.py", "tests/test_live_rag_cache_wiring.py"],\n'
     '        "acceptance_criteria": ["Live chat retrieval calls retrieve_context()", "Deterministic pytest passes"],\n'
     '        "touches_overlay": false\n'
     "      }\n"
@@ -501,6 +505,14 @@ class UpgradeCabinetSummitRunner:
                         bp_dict["base_head_sha"] = head_sha
                         bp_dict["summit_id"] = summit_id
                         bp_dict["proposer_id"] = speaker_id
+                        explicit_wiring = prop.entry_point_wiring or sanitize_rsi_text(
+                            raw_bp.get("entry_point_wiring") or "",
+                            max_len=600,
+                            single_line=True,
+                        )
+                        if explicit_wiring:
+                            bp_dict["entry_point_wiring"] = explicit_wiring
+                        bp_dict["athena_contract"] = compile_athena_contract(self.repo_root, bp_dict, track=track)
 
                         saved = await asyncio.to_thread(
                             self.memory.upsert_rsi_backlog_item,

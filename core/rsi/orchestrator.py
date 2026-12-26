@@ -36,7 +36,8 @@ from core.rsi.config import (
     run_git_sync,
     sanitize_rsi_text,
 )
-from core.rsi.deployer import ensure_git_on_target_branch_sync, remove_worktree_and_branch
+from core.rsi.athena.preflight import compile_athena_contract, format_athena_contract_for_prompt
+from core.rsi.deployer import GIT_WORKTREE_MUTEX, ensure_git_on_target_branch_sync, remove_worktree_and_branch
 from core.rsi.native_builder import NativeWorktreeBuilder
 from core.rsi.scout import RSIScout, match_proposal_backlog_id, select_disjoint_proposals
 from core.rsi.verifier import RSIVerifier, VerificationReport
@@ -201,6 +202,8 @@ def _build_unified_agy_prompt(
     proposal: RSIProposal | None,
     trigger_source: str,
     telemetry: Mapping[str, Any] | None = None,
+    athena_contract: Mapping[str, Any] | None = None,
+    base_sha: str | None = None,
 ) -> str:
     if proposal is not None:
         directive = (
@@ -221,21 +224,32 @@ def _build_unified_agy_prompt(
             f"Telemetry (data-only):\n{telem_json}"
         )
 
+    eff_base = str(base_sha or "HEAD").strip() or "HEAD"
+    eff_track = str((athena_contract or {}).get("track") or "feature").strip() or "feature"
+    contract_block = (
+        f"\n{format_athena_contract_for_prompt(athena_contract, base_ref=eff_base)}\n"
+        if athena_contract
+        else (
+            "   ATHENA PRE-MERGE PR GATE CHARTER (MANDATORY — VIOLATIONS BLOCK MERGE):\n"
+            "   - Keep total net non-test additions <= +550 LOC (for `monolith_split` refactors that shrink a monolith by >= 100 LOC, up to +900 LOC).\n"
+            "   - MONOLITH & NEW-MODULE GUARD: NEVER append > +120 net LOC directly into any file >= 2,000 LOC, NEVER append > +180 net LOC into any file 800-1,999 LOC, "
+            "and keep every new non-test module <= 360 LOC (450 LOC for `monolith_split`).\n"
+            "   - ZERO ISLAND CODE: Every newly added public class, function, method, REST endpoint, or React component MUST be wired into a real live production caller/view (not just called by unit tests or `if False:` blocks).\n"
+            "   - ZERO COLLISIONS: Do NOT register duplicate Starlette routes or global keyboard shortcuts (e.g., `Ctrl+K` is already owned by `web/src/App.tsx`).\n"
+        )
+    )
     return (
         "AGY-UNIFIED END-TO-END WORKTREE UPGRADE.\n"
         "You are executing inside an isolated, secret-free git worktree for Desktop Friend.\n"
         "Complete the entire upgrade in this single session:\n"
         "1. Inspect the relevant repository files and plan a tight, modular change in the true owner module(s).\n"
         "2. Implement the fix/feature directly inside this worktree (Web Workbench UI lives in `web/src/*` and `core/web_server.py`).\n"
-        "   ATHENA PRE-MERGE PR GATE CHARTER (MANDATORY — VIOLATIONS BLOCK MERGE):\n"
-        "   - Keep total net non-test additions <= +550 LOC (for `monolith_split` refactors that shrink a monolith by >= 100 LOC, up to +900 LOC).\n"
-        "   - MONOLITH GUARD & 1,000-LOC EXTRACTION RULE: NEVER append > +250 net lines directly into any file already >= 2,000 lines, AND whenever ANY target `.py` or `.tsx` file is already >= 1,000 lines (e.g., `ArenaWorkspace.tsx`, `ConclavesWorkspace.tsx`, `MemoryJournalView.tsx`, `core/shades.py`, `core/brain.py`, `core/steward.py`, `core/web_server.py`), put new domain helpers and UI sub-panels in a clean sibling module/component (<= 250-350 LOC) and keep edits to the large parent file to a thin <= 60 LOC import + mount hook!\n"
-        "   - ZERO ISLAND CODE: Every newly added public class, function, method, REST endpoint, or React component MUST be wired into a real live production caller/view (not just called by unit tests).\n"
-        "   - ZERO COLLISIONS: Do NOT register duplicate Starlette routes or global keyboard shortcuts (e.g., `Ctrl+K` is already owned by `web/src/App.tsx`).\n"
+        f"{contract_block}"
         "3. Write focused Python unit tests under `tests/test_*.py` (NEVER `.ts`/`.tsx` files under `tests/`) and run targeted "
         "`pytest <your_test_file> -q` (the project `.venv` is already on PATH; "
         "if you modified `web/`, use fast `npx tsc --noEmit` while iterating and run `npm run build` inside `web/` AT MOST ONCE at the very end — `web/node_modules` is already linked, "
-        "do NOT run `npm install` unless adding a new dependency). Fix any failure before finishing.\n"
+        "do NOT run `npm install` unless adding a new dependency). Immediately after pytest passes, run "
+        f"`python -m core.rsi.athena.preflight --base {eff_base} --track {eff_track}` and fix every reported violation before finishing.\n"
         "4. If no actionable upgrade is needed, or if the request targets immutable Root-of-Trust files below, make ZERO file edits "
         "and return `no_upgrade_needed: true` (with `refused_safety: true` if blocked by Root-of-Trust boundaries).\n\n"
         f"{directive}\n\n"
@@ -599,30 +613,32 @@ class RSIOrchestrator:
         root = assert_git_repo_root(self.repo_root)
         target_branch = str(getattr(self.config, "target_branch", "main") or "main").strip() or "main"
         target_ref = f"refs/heads/{target_branch}"
-        has_target_branch = (
-            run_git_sync(root, ["rev-parse", "--verify", "--quiet", target_ref]).returncode == 0
-        )
-        if bool(getattr(self.config, "auto_checkout_target_branch", True)) and has_target_branch:
-            ensure_git_on_target_branch_sync(root, target_branch=target_branch)
-
-        sha_ref = target_ref if has_target_branch else "HEAD"
-        sha_proc = run_git_sync(root, ["rev-parse", sha_ref])
-        if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
-            raise RuntimeError(f"git rev-parse {sha_ref} failed: {sha_proc.stderr.strip()}")
-        base_sha = sha_proc.stdout.strip()
-
         unique_tag = f"{slug}-{run_id}"
         branch_name = f"rsi/{unique_tag}"
         wt_parent = self._worktrees_root()
-        wt_parent.mkdir(parents=True, exist_ok=True)
-        wt_path = (wt_parent / unique_tag).resolve()
 
-        if wt_path.exists():
-            remove_worktree_and_branch(root, worktree_path=wt_path, branch_name=branch_name, delete_branch=True)
+        with GIT_WORKTREE_MUTEX:
+            has_target_branch = (
+                run_git_sync(root, ["rev-parse", "--verify", "--quiet", target_ref]).returncode == 0
+            )
+            if bool(getattr(self.config, "auto_checkout_target_branch", True)) and has_target_branch:
+                ensure_git_on_target_branch_sync(root, target_branch=target_branch)
 
-        proc = run_git_sync(root, ["worktree", "add", "-b", branch_name, str(wt_path), base_sha], timeout_s=45.0)
-        if proc.returncode != 0:
-            raise RuntimeError(f"git worktree add failed: {(proc.stderr or proc.stdout).strip()}")
+            sha_ref = target_ref if has_target_branch else "HEAD"
+            sha_proc = run_git_sync(root, ["rev-parse", sha_ref])
+            if sha_proc.returncode != 0 or not sha_proc.stdout.strip():
+                raise RuntimeError(f"git rev-parse {sha_ref} failed: {sha_proc.stderr.strip()}")
+            base_sha = sha_proc.stdout.strip()
+
+            wt_parent.mkdir(parents=True, exist_ok=True)
+            wt_path = (wt_parent / unique_tag).resolve()
+
+            if wt_path.exists():
+                remove_worktree_and_branch(root, worktree_path=wt_path, branch_name=branch_name, delete_branch=True)
+
+            proc = run_git_sync(root, ["worktree", "add", "-b", branch_name, str(wt_path), base_sha], timeout_s=45.0)
+            if proc.returncode != 0:
+                raise RuntimeError(f"git worktree add failed: {(proc.stderr or proc.stdout).strip()}")
 
         for cand_file in wt_path.rglob("*"):
             if not cand_file.is_file() or ".git" in cand_file.parts:
@@ -1706,11 +1722,18 @@ class RSIOrchestrator:
                 # 3. Continuous AGY-Unified build session (kept open across verification for zero-cold-start self-repair!)
                 stage = "building"
                 self._set_run_stage(run_id, "building")
+                athena_contract = await asyncio.to_thread(
+                    compile_athena_contract,
+                    self.repo_root,
+                    eff_precomputed,
+                )
                 unified_prompt = _build_unified_agy_prompt(
                     user_goal=user_goal,
                     proposal=eff_precomputed,
                     trigger_source=trigger_source,
                     telemetry=telem_snapshot,
+                    athena_contract=athena_contract,
+                    base_sha=base_sha,
                 )
                 self._append_transcript(transcript, "system", "unified_request", unified_prompt)
 
@@ -1943,7 +1966,7 @@ class RSIOrchestrator:
                 last_report = await verify_fn(wt_path, base_ref=base_sha)
                 last_pr_verdict: Any = None
 
-                async def _maybe_run_athena_pr_review() -> Any:
+                async def _maybe_run_athena_pr_review(*, prior_verdict: Any = None) -> Any:
                     if self.pr_reviewer is None or not getattr(getattr(self.pr_reviewer, "config", None), "enabled", True):
                         return None
                     self._set_run_stage(run_id, "pr_review")
@@ -1960,12 +1983,20 @@ class RSIOrchestrator:
                             "thread_id": eff_tid,
                         },
                     )
-                    return await self.pr_reviewer.review_worktree(
-                        wt_path,
-                        base_ref=base_sha,
-                        run_id=run_id,
-                        proposal=proposal,
-                    )
+                    review_kwargs: dict[str, Any] = {
+                        "base_ref": base_sha,
+                        "run_id": run_id,
+                        "proposal": proposal,
+                    }
+                    if prior_verdict is not None:
+                        try:
+                            sig = inspect.signature(self.pr_reviewer.review_worktree)
+                            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                            if has_varkw or "prior_verdict" in sig.parameters:
+                                review_kwargs["prior_verdict"] = prior_verdict
+                        except (TypeError, ValueError):
+                            pass
+                    return await self.pr_reviewer.review_worktree(wt_path, **review_kwargs)
 
                 if last_report.all_passed:
                     last_pr_verdict = await _maybe_run_athena_pr_review()
@@ -1979,6 +2010,7 @@ class RSIOrchestrator:
                 ) and repair_attempts < eff_max_repair_turns:
                     repair_attempts += 1
                     is_pr_repair = bool(last_report.all_passed and last_pr_verdict is not None and not getattr(last_pr_verdict, "approved", True))
+                    prev_pr_verdict = last_pr_verdict if is_pr_repair else None
                     self._set_run_stage(run_id, f"repair_{repair_attempts}")
                     self._emit_rsi_event(
                         "rsi.run.progress",
@@ -2000,7 +2032,7 @@ class RSIOrchestrator:
                     if is_pr_repair:
                         from core.rsi.athena.pr_reviewer import build_athena_review_repair_prompt
 
-                        repair_prompt = build_athena_review_repair_prompt(last_pr_verdict)
+                        repair_prompt = build_athena_review_repair_prompt(last_pr_verdict, base_ref=base_sha)
                     else:
                         repair_prompt = _build_repair_prompt(last_report)
                     self._append_transcript(transcript, "system", f"repair_request_{repair_attempts}", repair_prompt)
@@ -2035,7 +2067,11 @@ class RSIOrchestrator:
                         else:
                             raise
                     last_report = await verify_fn(wt_path, base_ref=base_sha)
-                    last_pr_verdict = await _maybe_run_athena_pr_review() if last_report.all_passed else None
+                    last_pr_verdict = (
+                        await _maybe_run_athena_pr_review(prior_verdict=prev_pr_verdict)
+                        if last_report.all_passed
+                        else None
+                    )
 
                 if active_session is not None:
                     await _close_sess(active_session, force=False)

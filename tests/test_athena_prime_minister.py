@@ -639,3 +639,305 @@ def test_athena_pr_reviewer_eliminates_false_compile_claims_and_plugins_toml_spe
     assert verdict.approved is True
     assert verdict.blocking_issues == ()
 
+
+def test_athena_contract_compiler_and_in_worktree_preflight_cli(tmp_path: Path) -> None:
+    import sys
+    from core.rsi.athena import compile_athena_contract, format_athena_contract_for_prompt
+    from core.rsi.athena.preflight import run_preflight_cli
+
+    repo = tmp_path / "repo_preflight"
+    _init_git_repo(repo)
+    (repo / "core").mkdir(parents=True, exist_ok=True)
+    (repo / "core" / "__init__.py").write_text("", encoding="utf-8")
+    # 2,050-line monolith and 900-line large file
+    (repo / "core" / "brain.py").write_text("\n".join(f"B_{i} = {i}" for i in range(2050)) + "\n", encoding="utf-8")
+    (repo / "core" / "large_mgr.py").write_text("\n".join(f"L_{i} = {i}" for i in range(900)) + "\n", encoding="utf-8")
+    (repo / "core" / "caller.py").write_text("def boot_entry() -> int:\n    return 0\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "baseline")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    contract = compile_athena_contract(
+        repo,
+        {
+            "slug": "rag-cache-hook",
+            "title": "Wire RAG cache hook",
+            "files_in_scope": ["core/brain.py", "core/large_mgr.py", "tests/test_rag_cache_hook.py"],
+        },
+    )
+    assert contract["max_monolith_append_loc"] == 120
+    assert contract["max_large_file_append_loc"] == 180
+    assert contract["max_new_module_loc"] == 360
+    assert contract["recommended_extraction_target"].startswith("core/")
+    assert "core/brain.py" in contract["entry_point_wiring"]
+    budgets = {b["path"]: b for b in contract["per_file_budgets"]}
+    assert budgets["core/brain.py"]["tier"] == "monolith"
+    assert budgets["core/brain.py"]["max_net_loc"] == 120
+    assert budgets["core/large_mgr.py"]["tier"] == "large_file"
+    assert budgets["core/large_mgr.py"]["max_net_loc"] == 180
+
+    rendered = format_athena_contract_for_prompt(contract, base_ref=base_sha)
+    assert f"python -m core.rsi.athena.preflight --base {base_sha}" in rendered
+
+    # 1. Oversized 380-line single new module + dead `if False:` caller -> CLI exits 1
+    (repo / "core" / "bloated_new.py").write_text(
+        "\n".join(f"V_{i} = {i}" for i in range(375))
+        + "\n\ndef spoofed_island_helper() -> int:\n    return 7\n",
+        encoding="utf-8",
+    )
+    (repo / "core" / "caller.py").write_text(
+        "from core.bloated_new import spoofed_island_helper\n\n"
+        "def boot_entry() -> int:\n"
+        "    if False:\n"
+        "        return spoofed_island_helper()\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    rc_bad = run_preflight_cli(["--base", base_sha, "--track", "feature", "--worktree", str(repo)])
+    assert rc_bad == 1
+
+    # Also smoke-test `python -m core.rsi.athena.preflight` subprocess entry point
+    proc_bad = subprocess.run(
+        [sys.executable, "-m", "core.rsi.athena.preflight", "--base", base_sha, "--track", "feature", "--worktree", str(repo), "--json"],
+        cwd=str(Path(__file__).resolve().parent.parent),
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc_bad.returncode == 1
+    bad_json = json.loads(proc_bad.stdout)
+    assert bad_json["passed"] is False
+    v_blob = "\n".join(bad_json["violations"])
+    assert "New-module bloat guard" in v_blob
+    assert "Island-code detector" in v_blob
+
+    # 2. Split into small modular files + wire live caller -> CLI exits 0
+    (repo / "core" / "bloated_new.py").unlink()
+    (repo / "core" / "mod_part_a.py").write_text("def compute_part_a(x: int) -> int:\n    return x + 1\n", encoding="utf-8")
+    (repo / "core" / "mod_part_b.py").write_text(
+        "from core.mod_part_a import compute_part_a\n\ndef compute_part_b(x: int) -> int:\n    return compute_part_a(x) * 2\n",
+        encoding="utf-8",
+    )
+    (repo / "core" / "caller.py").write_text(
+        "from core.mod_part_b import compute_part_b\n\n"
+        "def boot_entry() -> int:\n    return compute_part_b(3)\n",
+        encoding="utf-8",
+    )
+    rc_ok = run_preflight_cli(["--base", base_sha, "--track", "feature", "--worktree", str(repo)])
+    assert rc_ok == 0
+
+
+def test_athena_pr_reviewer_per_file_ledger_and_stateful_turn2_rereview(tmp_path: Path) -> None:
+    repo = tmp_path / "repo_ledger"
+    _init_git_repo(repo)
+    (repo / "core").mkdir(parents=True, exist_ok=True)
+    (repo / "tests").mkdir(parents=True, exist_ok=True)
+    (repo / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "core" / "monolith.py").write_text(
+        "\n".join(f"M_{i} = {i}" for i in range(2020)) + "\n\ndef live_entry() -> int:\n    return 0\n",
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "base")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # Apply a clean thin-hook edit (+5 net LOC to monolith) + new extracted module (40 LOC) + big test file (380 LOC)
+    (repo / "core" / "rag_hook.py").write_text("def compute_live_hook(v: int) -> int:\n    return v + 5\n", encoding="utf-8")
+    with (repo / "core" / "monolith.py").open("a", encoding="utf-8") as fh:
+        fh.write("from core.rag_hook import compute_live_hook\nHOOK_VAL = compute_live_hook(1)\n")
+    (repo / "tests" / "test_rag_hook_ledger.py").write_text(
+        "\n".join(f"# test line {i}" for i in range(380)) + "\ndef test_ok():\n    assert True\n",
+        encoding="utf-8",
+    )
+
+    seen_payloads: list[dict[str, Any]] = []
+
+    def _bloat_hallucinating_judge(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        seen_payloads.append(payload)
+        return {
+            "decision": "REQUEST_CHANGES",
+            "scores": {"wiring_completeness": 8.5, "user_value": 8.2, "modularity": 5.0, "non_redundancy": 8.5},
+            "summary": "Claims monolith bloat.",
+            "blocking_issues": [
+                "PR dumps four new modules and 383 test LOC into core/monolith.py instead of extracting cleanly.",
+            ],
+            "repair_instructions": [
+                "Stop dumping 383 test LOC into core/monolith.py.",
+            ],
+        }
+
+    reviewer = AthenaPRReviewer(config=PRReviewConfig(min_overall_score=7.5), llm_reviewer=_bloat_hallucinating_judge)
+    verdict = asyncio.run(
+        reviewer.review_worktree(
+            repo,
+            base_ref=base_sha,
+            run_id=91,
+            proposal={"slug": "rag-hook", "title": "Wire live RAG hook"},
+        )
+    )
+    assert len(seen_payloads) == 1
+    ledger = seen_payloads[0]["file_delta_ledger"]
+    assert any("core/monolith.py [EXISTING MONOLITH" in line and "PASS" in line for line in ledger["existing_production_files"])
+    assert any("core/rag_hook.py [NEW EXTRACTED PROD MODULE]" in line and "PASS" in line for line in ledger["new_extracted_production_modules"])
+    assert any("tests/test_rag_hook_ledger.py [TEST FILE — EXCLUDED FROM PROD LOC]" in line for line in ledger["test_files_excluded_from_prod_loc"])
+    # False monolith-bloat hallucination was scrubbed and auto-approved!
+    assert verdict.approved is True
+    assert verdict.scores["modularity"] >= 8.0
+    assert verdict.blocking_issues == ()
+
+    # Genuine wiring defect MUST NOT be stripped by the bloat filter
+    def _real_wiring_defect_judge(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        return {
+            "decision": "REQUEST_CHANGES",
+            "scores": {"wiring_completeness": 4.5, "user_value": 7.0, "modularity": 8.0, "non_redundancy": 8.0},
+            "summary": "Missing live invocation.",
+            "blocking_issues": [
+                "New helper dumps 40 LOC but is not wired into the live request handler.",
+            ],
+            "repair_instructions": [
+                "Invoke compute_live_hook() from the live request handler.",
+            ],
+        }
+
+    reviewer_real = AthenaPRReviewer(config=PRReviewConfig(min_overall_score=7.5), llm_reviewer=_real_wiring_defect_judge)
+    verdict_real = asyncio.run(
+        reviewer_real.review_worktree(repo, base_ref=base_sha, run_id=92, proposal={"slug": "rag-hook", "title": "Wire hook"})
+    )
+    assert verdict_real.approved is False
+    assert len(verdict_real.blocking_issues) == 1
+
+    # Verify RSIOrchestrator injects prior_verdict into Turn-2 repair review and preflight CLI into Turn-1 prompt
+    mem = _make_memory(tmp_path)
+    bus = EventBus()
+    turn_payloads: list[dict[str, Any]] = []
+    builder_prompts: list[str] = []
+
+    class _Turn2MockBuilder:
+        def __init__(self, *, cwd: Path, **_kw: Any) -> None:
+            self.cwd = Path(cwd)
+            self.conversation_id = "conv_turn2_lock"
+            self.is_running = True
+            self.last_exit_code = 0
+            self.turn_count = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def close(self, *, force: bool = False) -> None:
+            self.is_running = False
+
+        async def send_turn(self, prompt: str, **_kw: Any) -> AgyTurnResult:
+            self.turn_count += 1
+            builder_prompts.append(prompt)
+            (self.cwd / "core" / "rag_hook.py").write_text("def compute_live_hook(v: int) -> int:\n    return v + 6\n", encoding="utf-8")
+            with (self.cwd / "core" / "monolith.py").open("a", encoding="utf-8") as fh:
+                fh.write(f"# turn {self.turn_count}\n")
+                if self.turn_count == 1:
+                    fh.write("from core.rag_hook import compute_live_hook\nVAL = compute_live_hook(2)\n")
+            return AgyTurnResult(
+                status="success",
+                conversation_id=self.conversation_id,
+                response=json.dumps({"slug": "rag-hook", "title": "Wire live RAG hook", "summary": "Done"}),
+            )
+
+    class _PassVerifier(RSIVerifier):
+        async def verify_fast(self, worktree_path: Path, *, base_ref: str = "HEAD") -> VerificationReport:
+            return VerificationReport(
+                safety_diff_ok=True,
+                pytest_ok=True,
+                evals_ok=True,
+                resources_ok=True,
+                touches_overlay=False,
+                changed_files=("core/rag_hook.py", "core/monolith.py"),
+                diff_stat="2 files changed",
+                safety_violations=(),
+                summary="PASS (mock)",
+            )
+
+    def _stateful_judge(payload: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        turn_payloads.append(payload)
+        if len(turn_payloads) == 1:
+            return {
+                "decision": "REQUEST_CHANGES",
+                "scores": {"wiring_completeness": 5.5, "user_value": 8.0, "modularity": 8.0, "non_redundancy": 8.5},
+                "summary": "Add live invocation comment.",
+                "blocking_issues": ["Needs explicit entry-point call verification."],
+                "repair_instructions": ["Confirm live caller invokes compute_live_hook()."],
+            }
+        return {
+            "decision": "APPROVED",
+            "scores": {"wiring_completeness": 9.0, "user_value": 8.5, "modularity": 9.0, "non_redundancy": 9.0},
+            "summary": "Turn-1 checklist satisfied.",
+            "blocking_issues": [],
+            "repair_instructions": [],
+        }
+
+    orch = RSIOrchestrator(
+        repo_root=repo,
+        memory=mem,
+        brain=None,
+        bus=bus,
+        config={"max_repair_turns": 1, "land_autonomous_runs_on_target_branch": False},
+        verifier=_PassVerifier(repo_root=repo),
+        pr_reviewer=AthenaPRReviewer(config=PRReviewConfig(min_overall_score=7.5), llm_reviewer=_stateful_judge),
+        session_factory=lambda **kw: _Turn2MockBuilder(**kw),
+    )
+    res = asyncio.run(
+        orch.run_upgrade(
+            trigger_source="self_diagnosis",
+            precomputed_proposal=RSIProposal(
+                slug="rag-hook",
+                title="Wire live RAG hook",
+                problem_statement="Hook unwired.",
+                user_value="Faster recall.",
+                proposed_architecture="Add core/rag_hook.py and call from core/monolith.py.",
+                files_in_scope=("core/monolith.py", "core/rag_hook.py", "tests/test_rag_hook.py"),
+                acceptance_criteria=("Hook wired and tested.",),
+                entry_point_wiring="Call compute_live_hook() in core/monolith.py live_entry().",
+            ),
+        )
+    )
+    assert res["ok"] is True
+    assert res["status"] == "ready_to_merge"
+    assert "python -m core.rsi.athena.preflight --base" in builder_prompts[0]
+    assert "Call compute_live_hook() in core/monolith.py live_entry()." in builder_prompts[0]
+    assert len(turn_payloads) == 2
+    assert "repair_rereview_contract" not in turn_payloads[0]
+    rrc = turn_payloads[1]["repair_rereview_contract"]
+    assert rrc["is_repair_rereview"] is True
+    assert rrc["turn1_blocking_issues"] == ["Needs explicit entry-point call verification."]
+
+
+def test_concurrent_worktree_creation_serialized_by_git_worktree_mutex(tmp_path: Path) -> None:
+    from core.rsi.deployer import remove_worktree_and_branch
+
+    repo = tmp_path / "repo_wt_race"
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("seed\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "seed")
+
+    mem = _make_memory(tmp_path)
+    orch = RSIOrchestrator(repo_root=repo, memory=mem, brain=None, config={"auto_checkout_target_branch": False})
+
+    async def _spawn_three() -> list[tuple[Path, str, str]]:
+        return await asyncio.gather(
+            asyncio.to_thread(orch._create_worktree_sync, slug="parallel-a", run_id=101),
+            asyncio.to_thread(orch._create_worktree_sync, slug="parallel-b", run_id=102),
+            asyncio.to_thread(orch._create_worktree_sync, slug="parallel-c", run_id=103),
+        )
+
+    created = asyncio.run(_spawn_three())
+    try:
+        assert len(created) == 3
+        wt_paths = {p for p, _br, _sha in created}
+        branches = {br for _p, br, _sha in created}
+        assert len(wt_paths) == 3
+        assert len(branches) == 3
+        for p in wt_paths:
+            assert p.is_dir()
+    finally:
+        for p, br, _sha in created:
+            remove_worktree_and_branch(repo, worktree_path=p, branch_name=br, delete_branch=True)
+
+

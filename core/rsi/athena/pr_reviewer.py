@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -35,7 +36,13 @@ _ATHENA_PR_REVIEW_SYSTEM_PROMPT = (
     "ANTI-HALLUCINATION COMPILER FACT (CRITICAL):\n"
     "- Before reaching you, `RSIVerifier` ALREADY ran `py_compile`, `pytest`, and (whenever `web/` changed) `tsc --noEmit` + `vite build`, and ALL of them PASSED with 0 errors.\n"
     "- The diff excerpt only shows 6 lines of surrounding context per hunk. NEVER claim that variables, props, components, helper functions, or `api.*` methods defined outside a diff hunk are 'undefined', 'missing imports', 'unverified APIs', or 'will not compile'!\n"
-    "- Focus strictly on REAL architectural quality: end-to-end runtime wiring, modular file extraction (flagging 300+ line dumps into already-large files), genuine user value, and non-redundancy.\n\n"
+    "- Focus strictly on REAL architectural quality: end-to-end runtime wiring, modular file extraction, genuine user value, and non-redundancy.\n\n"
+    "ANTI-HALLUCINATION DIFF-MATH FACT (CRITICAL):\n"
+    "- Treat `file_delta_ledger` as exact ground truth computed directly from git.\n"
+    "- NEVER add newly extracted submodule LOC or `tests/` file LOC onto an existing monolith file's line count! Each file is judged strictly on its own line in `file_delta_ledger`.\n\n"
+    "STATEFUL REPAIR RE-REVIEW RULE (CRITICAL):\n"
+    "- When `repair_rereview_contract.is_repair_rereview` is `true`, check ONLY whether `turn1_blocking_issues` and `turn1_repair_instructions` were resolved without introducing a real wiring break or regression.\n"
+    "- NEVER penalize extracted submodules created in compliance with Turn-1 `repair_instructions`, and NEVER invent brand-new stylistic or UX-preference objections that were omitted on Turn 1!\n\n"
     "Evaluate the diff honestly on four strict axes (0.0 to 10.0):\n"
     "1. `wiring_completeness`: Are ALL new backend helpers, routes, and UI components actually wired end-to-end into live runtime callers / views (not dead island code tested only by isolated unit tests)?\n"
     "2. `user_value`: Does this deliver a tangible, real improvement the user will immediately see, click, or feel — OR measurable tech-debt reduction for a refactor?\n"
@@ -61,7 +68,11 @@ class PRReviewConfig:
     max_net_non_test_loc: int = 550
     max_monolith_split_net_loc: int = 900
     monolith_file_threshold_loc: int = MONOLITH_WARN_LOC
-    max_monolith_append_loc: int = 250
+    max_monolith_append_loc: int = 120
+    large_file_threshold_loc: int = 800
+    max_large_file_append_loc: int = 180
+    max_new_module_loc: int = 360
+    max_monolith_split_new_module_loc: int = 450
     min_overall_score: float = 7.5
     min_axis_score: float = 6.0
     enable_llm_review: bool = True
@@ -258,9 +269,11 @@ def inspect_diff_engineering_gates(
             "keeping implementation tight, and reusing existing helpers."
         )
 
-    # Gate 2: Monolith Bloat Guard (forbid appending >250 net LOC into any file already >=2,000 LOC)
+    # Gate 2: Monolith, large-file & new-module bloat guards
+    eff_new_cap = cfg.max_monolith_split_new_module_loc if track == "monolith_split" else cfg.max_new_module_loc
     for rel, d in sorted(non_test_deltas.items()):
         pre_loc = int(d["pre_loc"])
+        post_loc = int(d["post_loc"])
         net = int(d["net"])
         if pre_loc >= cfg.monolith_file_threshold_loc and net > cfg.max_monolith_append_loc:
             violations.append(
@@ -271,9 +284,69 @@ def inspect_diff_engineering_gates(
                 f"Extract the new logic/UI out of '{rel}' into a dedicated new modular sub-file and leave only a thin "
                 f"import + integration hook (<= +{cfg.max_monolith_append_loc} LOC) inside '{rel}'."
             )
+        elif cfg.large_file_threshold_loc <= pre_loc < cfg.monolith_file_threshold_loc and net > cfg.max_large_file_append_loc:
+            violations.append(
+                f"Large-file bloat guard: '{rel}' is already {pre_loc} lines and grew by +{net} lines "
+                f"(max allowed direct append is +{cfg.max_large_file_append_loc})."
+            )
+            repair_hints.append(
+                f"Extract new domain logic/UI out of '{rel}' into a dedicated sibling sub-module and leave only a thin "
+                f"import + integration hook (<= +{cfg.max_large_file_append_loc} LOC) inside '{rel}'."
+            )
+        elif pre_loc == 0 and post_loc > eff_new_cap:
+            violations.append(
+                f"New-module bloat guard: new file '{rel}' is {post_loc} lines "
+                f"(max {eff_new_cap} LOC per new module for track={track!r})."
+            )
+            repair_hints.append(
+                f"Split '{rel}' ({post_loc} LOC) into cohesive sibling sub-modules each <= {eff_new_cap} LOC."
+            )
 
     # Gate 3 & 4: Island-code & shortcut/route collision checks on newly introduced non-test code
     prod_corpus = _collect_prod_corpus(wt)
+    other_py_live_refs: dict[str, Counter[str] | None] = {}
+    _ts_dead_if_re = re.compile(r"\bif\s*\(\s*false\s*\)\s*\{[^{}]*\}", re.IGNORECASE | re.DOTALL)
+    _ts_hidden_display_re = re.compile(r"display\s*:\s*['\"]none['\"]", re.IGNORECASE)
+    sanitized_ts_corpus: dict[str, str] = {}
+
+    def _has_live_other_ref(other_rel: str, other_txt: str, name: str, *, is_tsx_export: bool = False) -> bool:
+        if other_rel.endswith(".py"):
+            if other_rel not in other_py_live_refs:
+                try:
+                    import ast as _ast
+
+                    _ast.parse(other_txt)
+                    _, refs = extract_python_public_definitions_and_refs(other_txt)
+                    other_py_live_refs[other_rel] = refs
+                except SyntaxError:
+                    other_py_live_refs[other_rel] = None
+            cached = other_py_live_refs[other_rel]
+            if cached is not None:
+                return cached.get(name, 0) > 0
+            return re.search(rf"\b{re.escape(name)}\b", other_txt) is not None
+        if other_rel not in sanitized_ts_corpus:
+            sanitized_ts_corpus[other_rel] = _ts_dead_if_re.sub("", other_txt)
+        cleaned = sanitized_ts_corpus[other_rel]
+        pat = re.compile(rf"\b{re.escape(name)}\b")
+        matches = list(pat.finditer(cleaned))
+        if not matches:
+            return False
+        if is_tsx_export and other_rel.endswith(".tsx"):
+            # Do not count a single JSX mount sitting on a static display: 'none' wrapper line as wired.
+            non_hidden = 0
+            for m in matches:
+                line_start = cleaned.rfind("\n", 0, m.start()) + 1
+                line_end = cleaned.find("\n", m.end())
+                line_txt = cleaned[line_start : (len(cleaned) if line_end == -1 else line_end)]
+                if f"<{name}" in line_txt and _ts_hidden_display_re.search(line_txt):
+                    continue
+                # Also skip pure import statements when checking JSX render wiring
+                if line_txt.lstrip().startswith("import "):
+                    continue
+                non_hidden += 1
+            return non_hidden > 0
+        return True
+
     # Build existing shortcut & route registries from non-modified files
     existing_shortcuts: dict[str, set[str]] = {}
     existing_routes: dict[tuple[str, str], set[str]] = {}
@@ -302,7 +375,7 @@ def inspect_diff_engineering_gates(
                 if name in pre_names or len(name) < 6:
                     continue
                 other_ref = any(
-                    re.search(rf"\b{re.escape(name)}\b", other_txt) is not None
+                    _has_live_other_ref(other_rel, other_txt, name)
                     for other_rel, other_txt in prod_corpus.items()
                     if other_rel != rel
                 )
@@ -326,18 +399,20 @@ def inspect_diff_engineering_gates(
 
         elif rel.startswith("web/src/") and rel.endswith((".ts", ".tsx")):
             pre_names = {d["name"] for d in extract_ts_exported_symbols(pre_txt)}
+            is_tsx_file = rel.endswith(".tsx")
             for d in extract_ts_exported_symbols(post_txt):
                 name = d["name"]
                 if name in pre_names or len(name) < 6:
                     continue
                 other_ref = any(
-                    re.search(rf"\b{re.escape(name)}\b", other_txt) is not None
+                    _has_live_other_ref(other_rel, other_txt, name, is_tsx_export=is_tsx_file)
                     for other_rel, other_txt in prod_corpus.items()
                     if other_rel != rel
                 )
                 if other_ref:
                     continue
-                occ = len(re.findall(rf"\b{re.escape(name)}\b", post_txt))
+                cleaned_post = _ts_dead_if_re.sub("", post_txt)
+                occ = len(re.findall(rf"\b{re.escape(name)}\b", cleaned_post))
                 if occ <= 1:
                     island_symbols.append(f"{rel}:{name}")
 
@@ -376,7 +451,53 @@ def inspect_diff_engineering_gates(
     }
 
 
-def build_athena_review_repair_prompt(verdict: PRReviewVerdict) -> str:
+def build_file_delta_ledger(
+    per_file_deltas: Mapping[str, Mapping[str, int]],
+    *,
+    config: PRReviewConfig,
+    track: str,
+) -> dict[str, list[str]]:
+    """Build an unmistakable human/LLM-readable ledger separating existing hooks, new modules, and tests."""
+    eff_new_cap = config.max_monolith_split_new_module_loc if track == "monolith_split" else config.max_new_module_loc
+    existing_prod: list[str] = []
+    new_prod: list[str] = []
+    test_files: list[str] = []
+
+    for rel in sorted(per_file_deltas.keys()):
+        d = per_file_deltas[rel]
+        add = int(d.get("added", 0))
+        dele = int(d.get("deleted", 0))
+        net = int(d.get("net", add - dele))
+        pre = int(d.get("pre_loc", 0))
+        post = int(d.get("post_loc", pre + net))
+        if _is_test_path(rel):
+            test_files.append(f"{rel} [TEST FILE — EXCLUDED FROM PROD LOC]: +{add} / -{dele} LOC")
+        elif pre == 0:
+            status = "PASS" if post <= eff_new_cap else "FAIL"
+            new_prod.append(f"{rel} [NEW EXTRACTED PROD MODULE]: +{post} LOC (CAP {eff_new_cap} LOC: {status})")
+        elif pre >= config.monolith_file_threshold_loc:
+            status = "PASS" if net <= config.max_monolith_append_loc else "FAIL"
+            existing_prod.append(
+                f"{rel} [EXISTING MONOLITH {pre} LOC]: +{add} / -{dele} => NET {net:+d} LOC "
+                f"(THIN-HOOK CAP +{config.max_monolith_append_loc}: {status})"
+            )
+        elif pre >= config.large_file_threshold_loc:
+            status = "PASS" if net <= config.max_large_file_append_loc else "FAIL"
+            existing_prod.append(
+                f"{rel} [EXISTING LARGE FILE {pre} LOC]: +{add} / -{dele} => NET {net:+d} LOC "
+                f"(CAP +{config.max_large_file_append_loc}: {status})"
+            )
+        else:
+            existing_prod.append(f"{rel} [EXISTING FILE {pre} LOC]: +{add} / -{dele} => NET {net:+d} LOC")
+
+    return {
+        "existing_production_files": existing_prod,
+        "new_extracted_production_modules": new_prod,
+        "test_files_excluded_from_prod_loc": test_files,
+    }
+
+
+def build_athena_review_repair_prompt(verdict: PRReviewVerdict, *, base_ref: str = "HEAD") -> str:
     """Format Athena's `REQUEST_CHANGES` review into a crisp builder repair prompt."""
     lines = [
         "ATHENA (PRIME MINISTER OF CELESTIA) — PR REVIEW: REQUEST_CHANGES.",
@@ -401,6 +522,7 @@ def build_athena_review_repair_prompt(verdict: PRReviewVerdict) -> str:
         lines.append("")
     lines.append(
         "Apply these exact architectural repairs inside this worktree without deleting existing tests, "
+        f"run `python -m core.rsi.athena.preflight --base {base_ref} --track {verdict.track}` and fix any violation, "
         "verify with targeted pytest (and `npm run build` inside `web/` if web files changed), and finish cleanly."
     )
     return "\n".join(lines)
@@ -420,6 +542,14 @@ _FALSE_COMPILE_CLAIM_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FALSE_LOC_BLOAT_CLAIM_RE = re.compile(
+    r"(?:"
+    r"(?:dumps?|dumped|stuffed|stuffing|bloats?|inflated)\s+[^.\n]{0,120}(?:loc|lines|modules?|files?|test)|"
+    r"~?\d{3,4}\s+(?:net\s+)?(?:test\s+)?loc\b"
+    r")",
+    re.IGNORECASE,
+)
+
 
 def _filter_false_compile_issues(items: Sequence[str]) -> tuple[tuple[str, ...], int]:
     """Strip hallucinated compile/undefined-symbol claims because RSIVerifier already proved compilation passed."""
@@ -430,6 +560,49 @@ def _filter_false_compile_issues(items: Sequence[str]) -> tuple[tuple[str, ...],
         if not s:
             continue
         if _FALSE_COMPILE_CLAIM_RE.search(s):
+            dropped += 1
+            continue
+        kept.append(s)
+    return tuple(kept[:8]), dropped
+
+
+def _filter_false_loc_bloat_issues(
+    items: Sequence[str],
+    per_file_deltas: Mapping[str, Mapping[str, int]],
+    config: PRReviewConfig,
+    track: str,
+) -> tuple[tuple[str, ...], int]:
+    """Strip hallucinated monolith-bloat/diff-math claims when Stage-A already proved every file passed its LOC cap."""
+    eff_new_cap = config.max_monolith_split_new_module_loc if track == "monolith_split" else config.max_new_module_loc
+    all_existing_within_cap = True
+    all_new_within_cap = True
+    for rel, d in per_file_deltas.items():
+        if _is_test_path(rel):
+            continue
+        pre = int(d.get("pre_loc", 0))
+        net = int(d.get("net", 0))
+        post = int(d.get("post_loc", pre + net))
+        if pre >= config.monolith_file_threshold_loc and net > config.max_monolith_append_loc:
+            all_existing_within_cap = False
+        elif config.large_file_threshold_loc <= pre < config.monolith_file_threshold_loc and net > config.max_large_file_append_loc:
+            all_existing_within_cap = False
+        elif pre == 0 and post > eff_new_cap:
+            all_new_within_cap = False
+
+    if not (all_existing_within_cap and all_new_within_cap):
+        return tuple(items[:8]), 0
+
+    kept: list[str] = []
+    dropped = 0
+    for item in items:
+        s = sanitize_rsi_text(item, max_len=280, single_line=True)
+        if not s:
+            continue
+        # Only drop pure bloat/LOC-miscount complaints; NEVER drop genuine wiring/island/collision/redundancy issues.
+        has_real_non_loc_defect = bool(
+            re.search(r"\b(?:unwired|not\s+wired|never\s+invok|never\s+call|dead\s+island|island\s+code|collision|duplicate\s+route)\b", s, re.IGNORECASE)
+        )
+        if _FALSE_LOC_BLOAT_CLAIM_RE.search(s) and not has_real_non_loc_defect:
             dropped += 1
             continue
         kept.append(s)
@@ -482,6 +655,7 @@ class AthenaPRReviewer:
         run_id: int | None = None,
         proposal: RSIProposal | Mapping[str, Any] | None = None,
         track: str | None = None,
+        prior_verdict: PRReviewVerdict | Mapping[str, Any] | None = None,
     ) -> PRReviewVerdict:
         """Run Stage A static engineering gates + Stage B Athena Staff-Engineer LLM diff review."""
         wt = Path(worktree_path).resolve()
@@ -556,7 +730,12 @@ class AthenaPRReviewer:
 
         diff_excerpt = await asyncio.to_thread(self._capture_diff_excerpt, wt, base_ref)
         touches_web = any(k.lower().startswith("web/") for k in static_res["per_file_deltas"])
-        review_payload = {
+        file_delta_ledger = build_file_delta_ledger(
+            static_res["per_file_deltas"],
+            config=self.config,
+            track=eff_track,
+        )
+        review_payload: dict[str, Any] = {
             "run_id": run_id,
             "track": eff_track,
             "title": title,
@@ -570,12 +749,26 @@ class AthenaPRReviewer:
                 "typescript_and_vite_build_passed": touches_web,
                 "note": "Diff hunks show 6 lines of context; symbols/imports defined outside changed hunks ALREADY compiled and passed tests.",
             },
+            "file_delta_ledger": file_delta_ledger,
             "file_deltas": {
                 k: {"added": v["added"], "deleted": v["deleted"], "pre_loc": v["pre_loc"]}
                 for k, v in list(static_res["per_file_deltas"].items())[:20]
             },
             "diff_excerpt": diff_excerpt,
         }
+        if prior_verdict is not None:
+            p_dict = prior_verdict.to_dict() if hasattr(prior_verdict, "to_dict") else dict(prior_verdict)
+            review_payload["repair_rereview_contract"] = {
+                "is_repair_rereview": True,
+                "turn1_overall_score": p_dict.get("overall_score"),
+                "turn1_summary": p_dict.get("summary") or "",
+                "turn1_blocking_issues": list(p_dict.get("blocking_issues") or [])[:8],
+                "turn1_repair_instructions": list(p_dict.get("repair_instructions") or [])[:8],
+                "rule": (
+                    "Verify Turn-1 items are resolved with no regressions; do not invent new stylistic "
+                    "objections or penalize Turn-1-requested module extractions."
+                ),
+            }
 
         raw_judge: dict[str, Any] | None = None
         if callable(self._llm_reviewer):
@@ -640,8 +833,29 @@ class AthenaPRReviewer:
         )
         raw_blocking = [str(x) for x in (raw_judge.get("blocking_issues") or []) if str(x).strip()]
         blocking, dropped_fp_blocking = _filter_false_compile_issues(raw_blocking)
+        blocking, dropped_fp_bloat = _filter_false_loc_bloat_issues(
+            blocking,
+            static_res["per_file_deltas"],
+            self.config,
+            eff_track,
+        )
         raw_repairs = [str(x) for x in (raw_judge.get("repair_instructions") or []) if str(x).strip()]
         repairs, _ = _filter_false_compile_issues(raw_repairs)
+        repairs, _ = _filter_false_loc_bloat_issues(
+            repairs,
+            static_res["per_file_deltas"],
+            self.config,
+            eff_track,
+        )
+
+        if dropped_fp_bloat > 0 and len(blocking) == 0:
+            scores["modularity"] = max(scores["modularity"], 8.0)
+            overall = (
+                scores["wiring_completeness"] * 0.35
+                + scores["user_value"] * 0.25
+                + scores["modularity"] * 0.25
+                + scores["non_redundancy"] * 0.15
+            )
 
         raw_dec = str(raw_judge.get("decision") or "").strip().upper()
         passes_thresholds = (
@@ -649,9 +863,14 @@ class AthenaPRReviewer:
             and all(v >= self.config.min_axis_score for v in scores.values())
             and len(blocking) == 0
         )
-        # If the LLM only rejected due to stripped false compile claims while meeting all score thresholds, approve cleanly
-        only_false_compile_reject = bool(raw_dec != "APPROVED" and dropped_fp_blocking > 0 and len(blocking) == 0 and passes_thresholds)
-        final_decision = "APPROVED" if ((raw_dec == "APPROVED" or only_false_compile_reject) and passes_thresholds) else "REQUEST_CHANGES"
+        # If the LLM only rejected due to stripped false compile/diff-math claims while meeting thresholds, approve cleanly
+        only_false_positive_reject = bool(
+            raw_dec != "APPROVED"
+            and (dropped_fp_blocking + dropped_fp_bloat) > 0
+            and len(blocking) == 0
+            and passes_thresholds
+        )
+        final_decision = "APPROVED" if ((raw_dec == "APPROVED" or only_false_positive_reject) and passes_thresholds) else "REQUEST_CHANGES"
         if final_decision == "REQUEST_CHANGES" and not repairs:
             repairs = blocking or ("Address Athena's review concerns to raise every axis >= 6.0 and overall >= 7.5/10.",)
 

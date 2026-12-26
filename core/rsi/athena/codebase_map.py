@@ -95,6 +95,37 @@ def _iter_prod_source_files(repo_root: Path) -> list[tuple[str, Path]]:
     return out
 
 
+def _is_const_false(expr: ast.expr) -> bool:
+    return isinstance(expr, ast.Constant) and not bool(expr.value)
+
+
+def _is_const_true(expr: ast.expr) -> bool:
+    return isinstance(expr, ast.Constant) and bool(expr.value)
+
+
+def _collect_live_python_refs(node: ast.AST, refs: Counter[str]) -> None:
+    if isinstance(node, ast.If):
+        _collect_live_python_refs(node.test, refs)
+        if _is_const_false(node.test):
+            for child in node.orelse:
+                _collect_live_python_refs(child, refs)
+        elif _is_const_true(node.test):
+            for child in node.body:
+                _collect_live_python_refs(child, refs)
+        else:
+            for child in node.body:
+                _collect_live_python_refs(child, refs)
+            for child in node.orelse:
+                _collect_live_python_refs(child, refs)
+        return
+    if isinstance(node, ast.Name):
+        refs[node.id] += 1
+    elif isinstance(node, ast.Attribute):
+        refs[node.attr] += 1
+    for child in ast.iter_child_nodes(node):
+        _collect_live_python_refs(child, refs)
+
+
 def extract_python_public_definitions_and_refs(src: str) -> tuple[list[dict[str, Any]], Counter[str]]:
     """Parse `src` ONCE via AST and return `(public_defs, reference_counts)` (100x faster than re-parsing per symbol)."""
     try:
@@ -125,11 +156,7 @@ def extract_python_public_definitions_and_refs(src: str) -> tuple[list[dict[str,
                                 }
                             )
     refs: Counter[str] = Counter()
-    for node in ast.walk(tree):
-        if isinstance(node, ast.Name):
-            refs[node.id] += 1
-        elif isinstance(node, ast.Attribute):
-            refs[node.attr] += 1
+    _collect_live_python_refs(tree, refs)
     return defs, refs
 
 
