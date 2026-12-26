@@ -26,6 +26,7 @@ import urllib.parse
 import httpx
 
 from core.memory_eviction_hook import invalidate_on_recall
+from core.rag import live_cache_hook
 from core.personalities import (
     PersonaSettings,
     compose_dynamic_system_prompt,
@@ -3186,15 +3187,17 @@ class HybridBrain:
 
     def invalidate_context_cache(
         self,
-        *,
         scope: str | None = None,
         workspace_path: str | Path | None = None,
         index_version: int | None = None,
     ) -> int:
-        return self._context_cache.invalidate(
-            scope=scope,
-            workspace_path=workspace_path,
-            index_version=index_version,
+        """Clear matching entries from the RAG/context cache and return removed count."""
+        return int(
+            self._context_cache.invalidate(
+                scope=scope,
+                workspace_path=workspace_path,
+                index_version=index_version,
+            )
         )
 
     @staticmethod
@@ -5612,6 +5615,13 @@ class HybridBrain:
         eff_tid = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
         if include_history:
             self._ensure_thread_history(eff_tid)
+        live_cache_hook.invalidate_on_chat_recall(
+            self,
+            context=ctx,
+            user_text=user_text,
+            is_user_reply=is_user_reply,
+            invalidate_fn=self.invalidate_context_cache,
+        )
         messages = self.build_messages(user_text, context=ctx, mode=eff_mode, image_b64=image_b64, include_history=include_history)
         self.stats["requests"] += 1
         eff_surface = "chat_window" if str(ctx.surface).strip().lower() == "chat_window" else "bubble"
