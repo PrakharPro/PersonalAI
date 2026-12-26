@@ -8112,6 +8112,59 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         )
         return JSONResponse(_to_jsonable({**res, "sovereign_threat": parl.evaluate_sovereign_threat()}))
 
+    async def api_celestia_parliament_bills(request: Request) -> JSONResponse:
+        _get_celestia_parliament(wctx)
+        auto = _get_celestia_autonomy(wctx)
+        if auto is None:
+            return JSONResponse({"ok": False, "error": "CelestiaAutonomyEngine unavailable"}, status_code=503)
+        stage_param = str(request.query_params.get("stage") or "").strip().lower() or None
+        active_only = str(request.query_params.get("active_only") or "").strip().lower() in ("1", "true", "yes")
+        raw_limit = request.query_params.get("limit")
+        try:
+            limit_val = _parse_strict_int(raw_limit, field="limit") if raw_limit is not None and raw_limit != "" else 40
+            if limit_val < 1 or limit_val > 80:
+                raise ValueError("Invalid limit: must be between 1 and 80")
+            res = auto.get_parliament_bills(stage=stage_param, active_only=active_only, limit=limit_val)
+            return JSONResponse(_to_jsonable(res))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except RuntimeError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+
+    async def api_celestia_parliament_amendments(request: Request) -> JSONResponse:
+        _get_celestia_parliament(wctx)
+        auto = _get_celestia_autonomy(wctx)
+        if auto is None:
+            return JSONResponse({"ok": False, "error": "CelestiaAutonomyEngine unavailable"}, status_code=503)
+        body = await _json_body(request)
+        bill_id = str(body.get("bill_id") or "").strip()
+        faction = str(body.get("faction") or "").strip().lower()
+        clause = str(body.get("clause") or body.get("text") or body.get("proposal") or "").strip()
+        title = str(body.get("title") or "").strip()
+        proposer_id = str(body.get("proposer_id") or body.get("sponsor_id") or body.get("shade_id") or "user").strip()
+        stance = str(body.get("stance") or "compromise").strip().lower()
+        if not bill_id or not faction or not clause:
+            return JSONResponse({"ok": False, "error": "bill_id, faction, and clause are required"}, status_code=400)
+        try:
+            res = auto.propose_amendment(
+                bill_id,
+                faction=faction,
+                clause=clause,
+                title=title,
+                proposer_id=proposer_id,
+                stance=stance,
+            )
+            return JSONResponse(_to_jsonable(res))
+        except LookupError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            msg = str(exc)
+            low = msg.lower()
+            code = 409 if ("enacted" in low or "exiled" in low) else 400
+            return JSONResponse({"ok": False, "error": msg}, status_code=code)
+        except RuntimeError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=503)
+
     async def api_shades_economy(request: Request) -> JSONResponse:
         hp = _get_heavenly_principles(wctx)
         if hp is None:
@@ -9382,6 +9435,10 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/celestia/throne/summon-ritual", api_celestia_throne_summon_ritual, methods=["POST"]),
         Route("/api/celestia/throne/summonable-shades", api_celestia_throne_summonable_shades, methods=["GET"]),
         Route("/api/celestia/throne/summon-ritual", api_celestia_throne_summon_ritual, methods=["POST"]),
+        Route("/celestia/parliament/bills", api_celestia_parliament_bills, methods=["GET"]),
+        Route("/celestia/parliament/amendments", api_celestia_parliament_amendments, methods=["POST"]),
+        Route("/api/celestia/parliament/bills", api_celestia_parliament_bills, methods=["GET"]),
+        Route("/api/celestia/parliament/amendments", api_celestia_parliament_amendments, methods=["POST"]),
         Route("/api/celestia/autonomy/status", api_celestia_autonomy_status, methods=["GET"]),
         Route("/api/celestia/autonomy/config", api_celestia_autonomy_config, methods=["PATCH"]),
         Route("/api/celestia/autonomy/oversight", api_celestia_autonomy_oversight, methods=["POST"]),
