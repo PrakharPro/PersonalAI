@@ -4,10 +4,13 @@ import {
   ArrowLeftRight,
   ArrowRight,
   Award,
+  CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Columns2,
   Crown,
+  Flame,
   GitBranch,
   Layers,
   Loader2,
@@ -52,6 +55,20 @@ import {
   type AffinityEdgeFilter,
   type AffinityTone,
 } from "./shadeAffinityGraph";
+import {
+  advanceRitualProgress,
+  applySummonableRoster,
+  beginSummonRitual,
+  completeSummonRitual,
+  createInitialSummonRitualState,
+  failSummonRitual,
+  formatCooldownLabel,
+  hasActiveCooldowns,
+  invokeSummonRitual,
+  loadSummonableShades,
+  tickCooldowns,
+  type SummonRitualUiState,
+} from "./summoningRituals";
 
 const AFFINITY_FILTERS: ReadonlyArray<{ id: AffinityEdgeFilter; label: string }> = [
   { id: "all", label: "All" },
@@ -493,6 +510,7 @@ export function ThroneWorkspace({
   const liveConclaves = useWorkbenchStore((s) => s.liveConclaves);
   const meetingsCache = useWorkbenchStore((s) => s.meetingsCache);
   const shadeFilter = useWorkbenchStore((s) => s.celestiaShadeFilter);
+  const celestiaVersion = useWorkbenchStore((s) => s.celestiaVersion);
   const activeDecree = useWorkbenchStore((s) => s.activeDecree);
   const openCelestiaTab = useWorkbenchStore((s) => s.openCelestiaTab);
   const injectComposerPrompt = useWorkbenchStore((s) => s.injectComposerPrompt);
@@ -523,6 +541,11 @@ export function ThroneWorkspace({
   const [showBondLabels, setShowBondLabels] = useState(true);
   const [focusShadeId, setFocusShadeId] = useState<string | null>(null);
   const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [ritualsOpen, setRitualsOpen] = useState(true);
+  const [ritualState, setRitualState] = useState<SummonRitualUiState>(() =>
+    createInitialSummonRitualState(shadesStatus, liveConclaves)
+  );
+  const ritualTimersRef = useRef<number[]>([]);
   const tokPopoverRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const [stageWidth, setStageWidth] = useState<number>(0);
@@ -600,6 +623,97 @@ export function ThroneWorkspace({
     window.addEventListener("mousedown", onDocClick);
     return () => window.removeEventListener("mousedown", onDocClick);
   }, [tokPopoverOpen]);
+
+  // Event-driven summoning roster hydration (zero polling)
+  useEffect(() => {
+    const ctrl = new AbortController();
+    loadSummonableShades(ritualState.selectedConclaveId, ctrl.signal)
+      .then((data) => {
+        if (!ctrl.signal.aborted && data?.ok) {
+          setRitualState((prev) => applySummonableRoster(prev, data, Date.now()));
+        }
+      })
+      .catch(() => {
+        // Pre-fetch fallback stays active cleanly
+      });
+    return () => ctrl.abort();
+  }, [celestiaVersion, ritualState.selectedConclaveId]);
+
+  // Sync fallback roster names/statuses before initial remote hydration
+  useEffect(() => {
+    if (ritualState.hydrated) return;
+    setRitualState((prev) =>
+      prev.hydrated ? prev : createInitialSummonRitualState(shadesStatus, liveConclaves)
+    );
+  }, [shadesStatus, liveConclaves, ritualState.hydrated]);
+
+  // Active-only single-shot cooldown tick (0.00% idle CPU when no cooldowns active)
+  const anyRitualCooldown = hasActiveCooldowns(ritualState);
+  useEffect(() => {
+    if (!anyRitualCooldown) return;
+    const id = window.setTimeout(() => {
+      setRitualState((prev) => tickCooldowns(prev, Date.now()));
+    }, 1000);
+    return () => window.clearTimeout(id);
+  }, [anyRitualCooldown, ritualState.shades]);
+
+  // Auto-dismiss ritual completion toast after 5s
+  useEffect(() => {
+    if (!ritualState.toast) return;
+    const toastId = ritualState.toast.id;
+    const id = window.setTimeout(() => {
+      setRitualState((prev) => (prev.toast?.id === toastId ? { ...prev, toast: null } : prev));
+    }, 5000);
+    return () => window.clearTimeout(id);
+  }, [ritualState.toast]);
+
+  // Clear pending single-shot ritual progress timers on unmount
+  useEffect(() => {
+    return () => {
+      for (const id of ritualTimersRef.current) window.clearTimeout(id);
+      ritualTimersRef.current = [];
+    };
+  }, []);
+
+  const clearRitualTimers = () => {
+    for (const id of ritualTimersRef.current) window.clearTimeout(id);
+    ritualTimersRef.current = [];
+  };
+
+  const handleSummonRitual = async (shadeId: string) => {
+    if (ritualState.activeRitual) return;
+    clearRitualTimers();
+    setRitualState((prev) => beginSummonRitual(prev, shadeId));
+    ritualTimersRef.current.push(
+      window.setTimeout(
+        () => setRitualState((prev) => advanceRitualProgress(prev, 52, "binding")),
+        140
+      ),
+      window.setTimeout(
+        () => setRitualState((prev) => advanceRitualProgress(prev, 80, "manifesting")),
+        320
+      )
+    );
+    try {
+      const res = await invokeSummonRitual({
+        shade_id: shadeId,
+        conclave_id: ritualState.selectedConclaveId,
+      });
+      clearRitualTimers();
+      setRitualState((prev) => completeSummonRitual(prev, res, Date.now()));
+      ritualTimersRef.current.push(
+        window.setTimeout(
+          () => setRitualState((prev) => ({ ...prev, activeRitual: null })),
+          450
+        )
+      );
+      void refreshShadesStatus(true);
+    } catch (err) {
+      clearRitualTimers();
+      const msg = err instanceof Error ? err.message : "Summoning ritual failed.";
+      setRitualState((prev) => failSummonRitual(prev, msg));
+    }
+  };
 
   if (onlyDecreeTheatre) {
     return (
@@ -1391,6 +1505,329 @@ export function ThroneWorkspace({
           <StatusChip label={latestEdict.action} tone="neutral" size="sm" />
         </div>
       )}
+
+      {/* 3a. Conclave Summoning Rituals Console */}
+      <section aria-label="Conclave Summoning Rituals Console" className="cel-panel overflow-hidden">
+        <button
+          type="button"
+          onClick={() => setRitualsOpen((v) => !v)}
+          aria-expanded={ritualsOpen}
+          className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-[var(--cel-hover)] transition"
+        >
+          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+            <Flame className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--cel-gold)" }} />
+            <span className="text-[12.5px] font-semibold text-[var(--cel-text-1)]">
+              Conclave Summoning Rituals
+            </span>
+            <StatusChip
+              label={`Essence ${ritualState.ritualEssence}/${ritualState.maxRitualEssence}`}
+              tone={ritualState.ritualEssence < 20 ? "err" : ritualState.ritualEssence < 45 ? "warn" : "gold"}
+              size="sm"
+            />
+            <StatusChip
+              label={`${ritualState.shades.filter((s) => s.available).length} Ready`}
+              tone="ok"
+              size="sm"
+            />
+            {ritualState.shades.some((s) => s.cooldown_remaining_s > 0) && (
+              <StatusChip
+                label={`${ritualState.shades.filter((s) => s.cooldown_remaining_s > 0).length} Cooling`}
+                tone="warn"
+                size="sm"
+              />
+            )}
+          </div>
+          {ritualsOpen ? (
+            <ChevronUp className="w-4 h-4 shrink-0 text-[var(--cel-text-3)]" />
+          ) : (
+            <ChevronDown className="w-4 h-4 shrink-0 text-[var(--cel-text-3)]" />
+          )}
+        </button>
+
+        {ritualsOpen && (
+          <div
+            className="px-3.5 pb-3.5 pt-2.5 border-t space-y-2.5"
+            style={{ borderColor: "var(--cel-hairline)" }}
+          >
+            {/* Target Conclave Selector + Essence Pool Bar */}
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <span className="cel-telemetry">Target Conclave:</span>
+                {ritualState.activeConclaves.length > 0 ? (
+                  <>
+                    <select
+                      aria-label="Target active conclave"
+                      value={ritualState.selectedConclaveId || ""}
+                      onChange={(e) =>
+                        setRitualState((prev) => ({
+                          ...prev,
+                          selectedConclaveId: e.target.value || null,
+                        }))
+                      }
+                      className="cel-input h-7 px-2 text-[11px] max-w-[260px]"
+                    >
+                      {ritualState.activeConclaves.map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.topic} ({c.attendees.length} present)
+                        </option>
+                      ))}
+                    </select>
+                    {ritualState.selectedConclaveId && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openCelestiaTab("conclaves", "", ritualState.selectedConclaveId!)
+                        }
+                        className="cel-btn h-7 px-2 text-[10.5px]"
+                      >
+                        Open Conclave
+                        <ArrowRight className="w-3 h-3" />
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <span className="text-[11px] text-[var(--cel-text-3)]">
+                    No active conclave — summoning opens a supervised Throne Conclave.
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2 min-w-[160px]">
+                <span className="text-[10px] font-mono tabular-nums text-[var(--cel-text-3)] shrink-0">
+                  {ritualState.ritualEssence}/{ritualState.maxRitualEssence}
+                </span>
+                <div
+                  aria-label="Ritual essence pool"
+                  className="flex-1 h-1.5 rounded-full overflow-hidden min-w-[96px]"
+                  style={{ backgroundColor: "var(--cel-elevated)" }}
+                >
+                  <div
+                    className="h-full rounded-full transition-all duration-300"
+                    style={{
+                      width: `${Math.max(
+                        0,
+                        Math.min(
+                          100,
+                          (ritualState.ritualEssence / Math.max(1, ritualState.maxRitualEssence)) * 100
+                        )
+                      )}%`,
+                      backgroundColor:
+                        ritualState.ritualEssence < 20 ? "var(--cel-state-err)" : "var(--cel-gold)",
+                    }}
+                  />
+                </div>
+              </div>
+            </div>
+
+            {/* Live Ritual Progress Bar */}
+            {ritualState.activeRitual && (
+              <div
+                className="rounded-[var(--cel-r-control)] border px-3 py-2 space-y-1.5"
+                style={{
+                  backgroundColor: "var(--cel-gold-soft)",
+                  borderColor: "var(--cel-gold-line)",
+                }}
+              >
+                <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--cel-text-1)]">
+                    <Loader2
+                      className="w-3.5 h-3.5 animate-spin"
+                      style={{ color: "var(--cel-gold)" }}
+                    />
+                    {ritualState.activeRitual.ritualName} — {ritualState.activeRitual.shadeName}
+                  </span>
+                  <span
+                    className="font-mono text-[10px] uppercase tabular-nums"
+                    style={{ color: "var(--cel-gold)" }}
+                  >
+                    {ritualState.activeRitual.phase} · {ritualState.activeRitual.progressPct}%
+                  </span>
+                </div>
+                <div
+                  role="progressbar"
+                  aria-label="Summoning ritual progress"
+                  aria-valuenow={ritualState.activeRitual.progressPct}
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  className="h-2 rounded-full overflow-hidden"
+                  style={{ backgroundColor: "var(--cel-void)" }}
+                >
+                  <div
+                    className="h-full rounded-full transition-all duration-200"
+                    style={{
+                      width: `${ritualState.activeRitual.progressPct}%`,
+                      backgroundColor: "var(--cel-gold)",
+                    }}
+                  />
+                </div>
+              </div>
+            )}
+
+            {/* Completion Toast */}
+            {ritualState.toast && (
+              <div
+                role="status"
+                aria-live="polite"
+                aria-label="Summoning ritual completion toast"
+                className="rounded-[var(--cel-r-control)] border px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11.5px]"
+                style={{
+                  backgroundColor: "var(--cel-state-ok-soft)",
+                  borderColor: "var(--cel-state-ok-line)",
+                  color: "var(--cel-text-1)",
+                }}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <CheckCircle2
+                    className="w-4 h-4 shrink-0"
+                    style={{ color: "var(--cel-state-ok)" }}
+                  />
+                  <span className="truncate">
+                    <strong>{ritualState.toast.shadeName}</strong> summoned via{" "}
+                    {ritualState.toast.ritualName} (−{ritualState.toast.costDeducted} Essence · CD{" "}
+                    {formatCooldownLabel(ritualState.toast.cooldownS)})
+                  </span>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => openCelestiaTab("conclaves", "", ritualState.toast!.conclaveId)}
+                    className="cel-btn h-6 px-2 text-[10px]"
+                  >
+                    Open Conclave
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Dismiss summoning toast"
+                    onClick={() => setRitualState((prev) => ({ ...prev, toast: null }))}
+                    className="text-[var(--cel-text-3)] hover:text-[var(--cel-text-1)]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Error Banner */}
+            {ritualState.error && (
+              <div
+                role="alert"
+                className="rounded-[var(--cel-r-control)] border px-3 py-2 flex items-center justify-between gap-2 text-[11px]"
+                style={{
+                  backgroundColor: "var(--cel-state-err-soft)",
+                  borderColor: "var(--cel-state-err-line)",
+                  color: "var(--cel-state-err)",
+                }}
+              >
+                <span className="truncate">{ritualState.error}</span>
+                <button
+                  type="button"
+                  aria-label="Dismiss ritual error"
+                  onClick={() => setRitualState((prev) => ({ ...prev, error: null }))}
+                  className="shrink-0 opacity-80 hover:opacity-100"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {/* Summonable Shade Roster Cards */}
+            <div className={`grid ${gridCols} gap-2.5`}>
+              {ritualState.shades.map((s) => {
+                const vis = resolveEntityVisual(s.id);
+                const isChanneling = ritualState.activeRitual?.shadeId === s.id;
+                const cdActive = s.cooldown_remaining_s > 0;
+                const badgeLabel =
+                  s.unavailable_reason === "exiled"
+                    ? "Exiled"
+                    : cdActive
+                    ? `CD ${formatCooldownLabel(s.cooldown_remaining_s)}`
+                    : s.unavailable_reason === "already_in_conclave"
+                    ? "In Conclave"
+                    : s.unavailable_reason === "insufficient_essence"
+                    ? "Low Essence"
+                    : "Ready";
+                const badgeTone: CelestiaTone =
+                  s.unavailable_reason === "exiled" || s.unavailable_reason === "insufficient_essence"
+                    ? "err"
+                    : cdActive
+                    ? "warn"
+                    : s.unavailable_reason === "already_in_conclave"
+                    ? "cyan"
+                    : "ok";
+
+                return (
+                  <div
+                    key={s.id}
+                    className="rounded-[var(--cel-r-control)] border p-2.5 flex flex-col gap-2"
+                    style={{
+                      backgroundColor: "var(--cel-void)",
+                      borderColor: isChanneling
+                        ? "var(--cel-gold-line)"
+                        : s.available
+                        ? "var(--cel-hairline-strong)"
+                        : "var(--cel-hairline)",
+                    }}
+                  >
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <EntityMedallion
+                        entityId={s.id}
+                        size="sm"
+                        variant="orbital"
+                        status={s.status}
+                        working={isChanneling}
+                      />
+                      <div className="min-w-0 flex-1">
+                        <div
+                          className="text-[12px] font-semibold truncate"
+                          style={{ color: vis.accentVar }}
+                        >
+                          {s.name}
+                        </div>
+                        <div className="text-[10px] font-mono text-[var(--cel-text-3)] truncate">
+                          {s.ritual_name}
+                        </div>
+                      </div>
+                      <StatusChip label={badgeLabel} tone={badgeTone} size="sm" />
+                    </div>
+
+                    <div className="flex items-center justify-between gap-2 text-[10px] font-mono tabular-nums text-[var(--cel-text-2)]">
+                      <span className="inline-flex items-center gap-1">
+                        <Flame className="w-3 h-3" style={{ color: "var(--cel-gold)" }} />
+                        {s.ritual_cost} Essence
+                      </span>
+                      <span className="inline-flex items-center gap-1 text-[var(--cel-text-3)]">
+                        <Clock className="w-3 h-3" />
+                        {cdActive
+                          ? `${formatCooldownLabel(s.cooldown_remaining_s)} / ${formatCooldownLabel(s.cooldown_s)}`
+                          : `${formatCooldownLabel(s.cooldown_s)} CD`}
+                      </span>
+                    </div>
+
+                    <button
+                      type="button"
+                      disabled={!s.available || Boolean(ritualState.activeRitual)}
+                      onClick={() => void handleSummonRitual(s.id)}
+                      className="cel-btn cel-btn-gold h-7 px-2.5 text-[11px] font-semibold justify-center disabled:opacity-45"
+                    >
+                      {isChanneling ? (
+                        <>
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          Channeling...
+                        </>
+                      ) : (
+                        <>
+                          <Flame className="w-3 h-3" />
+                          Summon Ritual
+                        </>
+                      )}
+                    </button>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </section>
 
       {/* 3b. Collapsible Shade Affinity Network Graph & Faction Cluster Explorer */}
       <section aria-label="Shade Affinity Network Graph" className="cel-panel overflow-hidden">
