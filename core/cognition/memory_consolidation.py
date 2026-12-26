@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
+import hashlib
 from pathlib import Path
 import re
 from typing import Any
@@ -42,6 +43,120 @@ _FIX_LABEL_RE = re.compile(r"\b(?:fix|resolution|remedy)\s*[:=]\s*([^\n;|.]{3,14
 _SYMPTOM_CUE_RE = re.compile(r"\b(?:error|timeout|timed out|failed|failure|503|502|500|429|crash|exception|bug)\b", re.I)
 _CAUSE_CUE_RE = re.compile(r"\b(?:because|due to|caused by|exhausted|leak|mismatch|missing|stale|overflow|deadlock)\b", re.I)
 _FIX_CUE_RE = re.compile(r"\b(?:fixed|resolved|switched to|patched|updated|added|increased|migrated|replaced|configured)\b", re.I)
+
+DEFAULT_REM_HALF_LIFE_HOURS: float = 48.0
+
+
+def _compute_freshness(ts: datetime, now: datetime, half_life_hours: float) -> float:
+    age_hours = max(0.0, (now - ts).total_seconds() / 3600.0)
+    return round(0.5 ** (age_hours / max(1.0, float(half_life_hours))), 5)
+
+
+def build_rem_marker(
+    record: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+    half_life_hours: float = DEFAULT_REM_HALF_LIFE_HOURS,
+) -> dict[str, Any]:
+    """Build a normalized REM consolidation marker for a recall or episode record."""
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    if ref_now.tzinfo is None:
+        ref_now = ref_now.replace(tzinfo=timezone.utc)
+    else:
+        ref_now = ref_now.astimezone(timezone.utc)
+
+    superseded = bool(record.get("superseded"))
+    raw_existing = record.get("rem_marker")
+    existing = raw_existing if isinstance(raw_existing, Mapping) else {}
+
+    cluster_size = max(1, int(record.get("cluster_size") or existing.get("cluster_size") or 1))
+    supersedes = record.get("supersedes") or ()
+    supersedes_count = (
+        len(supersedes)
+        if isinstance(supersedes, Sequence) and not isinstance(supersedes, (str, bytes))
+        else int(existing.get("supersedes_count") or 0)
+    )
+    unique_signals = record.get("unique_signals") or ()
+    signals_count = (
+        len(unique_signals)
+        if isinstance(unique_signals, Sequence) and not isinstance(unique_signals, (str, bytes))
+        else int(existing.get("signals_count") or 0)
+    )
+    causal = record.get("causal") if isinstance(record.get("causal"), Mapping) else {}
+    causal_slots = sum(1 for k in ("symptom", "root_cause", "fix") if str(causal.get(k) or "").strip())
+
+    consolidated_at_raw = str(
+        record.get("rem_consolidated_at")
+        or existing.get("consolidated_at")
+        or record.get("created_at")
+        or ""
+    ).strip()
+    ts = _parse_ts(consolidated_at_raw)
+    if ts.timestamp() == 0.0:
+        age_hours = float(half_life_hours)
+        freshness = 0.5
+    else:
+        age_hours = max(0.0, (ref_now - ts).total_seconds() / 3600.0)
+        freshness = _compute_freshness(ts, ref_now, half_life_hours)
+
+    explicit_consolidated = bool(record.get("rem_consolidated") or existing.get("consolidated"))
+    consolidated = (not superseded) and (
+        explicit_consolidated
+        or cluster_size > 1
+        or causal_slots >= 2
+        or supersedes_count > 0
+        or bool(str(record.get("causal_summary") or "").strip())
+    )
+
+    if superseded:
+        salience = 0.0
+    else:
+        cluster_term = min(0.30, 0.10 * (cluster_size - 1))
+        causal_term = min(0.36, 0.12 * causal_slots) + (0.08 if causal_slots == 3 else 0.0)
+        supersede_term = min(0.18, 0.09 * supersedes_count)
+        signal_term = min(0.12, 0.04 * signals_count)
+        computed = min(1.0, cluster_term + causal_term + supersede_term + signal_term)
+        if explicit_consolidated and computed < 0.35:
+            computed = 0.35
+        explicit_sal = record.get("rem_salience")
+        if explicit_sal is None:
+            explicit_sal = existing.get("salience")
+        try:
+            sal_val = float(explicit_sal) if explicit_sal is not None and not isinstance(explicit_sal, bool) else 0.0
+        except (TypeError, ValueError):
+            sal_val = 0.0
+        sal_val = min(1.0, max(0.0, sal_val))
+        salience = round(min(1.0, max(0.0, max(computed, sal_val))), 5)
+
+    stale = bool(superseded or (not consolidated and age_hours >= float(half_life_hours) * 2.0))
+    episode_key = hashlib.sha256(
+        f"{record.get('id', '')}|{record.get('source_ids', '')}|{record.get('causal_summary', '')}|{str(record.get('content', ''))[:160]}".encode(
+            "utf-8", errors="replace"
+        )
+    ).hexdigest()[:12]
+
+    return {
+        "consolidated": consolidated,
+        "salience": salience,
+        "freshness": 0.0 if superseded else freshness,
+        "stale": stale,
+        "consolidated_at": consolidated_at_raw,
+        "episode_key": episode_key,
+        "cluster_size": cluster_size,
+        "causal_slots": causal_slots,
+        "supersedes_count": supersedes_count,
+        "signals_count": signals_count,
+    }
+
+
+def extract_rem_marker(
+    record: Mapping[str, Any],
+    *,
+    now: datetime | None = None,
+    half_life_hours: float = DEFAULT_REM_HALF_LIFE_HOURS,
+) -> dict[str, Any]:
+    """Extract and normalize a REM consolidation marker from a record."""
+    return build_rem_marker(record, now=now, half_life_hours=half_life_hours)
 
 
 def _parse_ts(raw: Any) -> datetime:
@@ -200,6 +315,7 @@ def _cluster_and_compress(
     active_items: list[dict[str, Any]],
     *,
     similarity_threshold: float,
+    now: datetime | None = None,
 ) -> tuple[list[dict[str, Any]], int, int]:
     ordered = sorted(active_items, key=_sort_key, reverse=True)
     clusters: list[list[dict[str, Any]]] = []
@@ -246,6 +362,11 @@ def _cluster_and_compress(
         )
         if len(cluster) > 1 and "score" in out:
             out["score"] = round(min(1.0, float(out["score"] or 0.0) + min(0.08, 0.02 * (len(cluster) - 1))), 5)
+        marker = build_rem_marker(out, now=now)
+        out["rem_marker"] = marker
+        out["rem_consolidated"] = marker["consolidated"]
+        out["rem_salience"] = marker["salience"]
+        out["rem_freshness"] = marker["freshness"]
         results.append(out)
     results.sort(key=_sort_key, reverse=True)
     return results, merged, compressed
@@ -257,6 +378,7 @@ def consolidate_and_supersede(
     workspace_root: Path | str | None = None,
     similarity_threshold: float = 0.55,
     include_superseded: bool = False,
+    now: datetime | None = None,
 ) -> dict[str, Any]:
     """Cluster duplicate episodes into causal tuples and supersede stale/conflicting facts."""
     root = Path(workspace_root) if workspace_root is not None else None
@@ -292,8 +414,19 @@ def consolidate_and_supersede(
         working.append(item)
     contradictions = _apply_contradiction_superseding(working)
     active_raw = [i for i in working if not i["superseded"]]
-    superseded_out = [{k: v for k, v in i.items() if not k.startswith("_")} for i in working if i["superseded"]]
-    active_out, merged, compressed = _cluster_and_compress(active_raw, similarity_threshold=similarity_threshold)
+    superseded_out: list[dict[str, Any]] = []
+    for i in working:
+        if i["superseded"]:
+            rec_out = {k: v for k, v in i.items() if not k.startswith("_")}
+            marker = build_rem_marker(rec_out, now=now)
+            rec_out["rem_marker"] = marker
+            rec_out["rem_consolidated"] = False
+            rec_out["rem_salience"] = 0.0
+            rec_out["rem_freshness"] = 0.0
+            superseded_out.append(rec_out)
+    active_out, merged, compressed = _cluster_and_compress(
+        active_raw, similarity_threshold=similarity_threshold, now=now
+    )
     return {
         "active": active_out,
         "superseded": superseded_out,
