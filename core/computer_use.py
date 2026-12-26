@@ -322,13 +322,14 @@ def _render_replay_html(goal: str, status: str, summary: str, steps: list[dict[s
 class ComputerUseAgent:
     """Closed-loop Observe -> Plan -> Act -> Verify autonomous desktop/browser agent with Action Replay."""
 
-    def __init__(self, *, post_act_delay_s: float = 0.25) -> None:
+    def __init__(self, *, post_act_delay_s: float = 0.25, fullscreen_synapse: Any = None) -> None:
         if isinstance(post_act_delay_s, bool) or not isinstance(post_act_delay_s, (int, float)):
             raise ValueError("post_act_delay_s must be a non-negative finite number")
         delay = float(post_act_delay_s)
         if not math.isfinite(delay) or delay < 0.0:
             raise ValueError("post_act_delay_s must be a non-negative finite number")
         self._post_act_delay_s = delay
+        self._fullscreen_synapse = fullscreen_synapse
 
     async def capture_diagnostic_preview(
         self,
@@ -450,10 +451,18 @@ class ComputerUseAgent:
             "elements": compact_elements,
             "ocr_excerpt": str(obs.get("ocr_text") or "")[:900],
             "recent_steps": [
-                {"step": s["step"], "action": s["action"], "target": s.get("target"), "verified_delta": s["verified_delta"]}
+                {
+                    "step": s["step"],
+                    "action": s["action"],
+                    "target": s.get("target"),
+                    "verified_delta": s["verified_delta"],
+                    "blocked": bool(s.get("blocked", False)),
+                }
                 for s in history[-5:]
             ],
             "recovery_hint": recovery_hint or None,
+            "rescue_hint": obs.get("rescue_hint") or None,
+            "fullscreen_guard": obs.get("fullscreen_guard") if isinstance(obs.get("fullscreen_guard"), Mapping) else None,
         }
 
         if callable(getattr(brain, "plan_step", None)):
@@ -493,6 +502,61 @@ class ComputerUseAgent:
             if isinstance(data, Mapping):
                 return dict(data)
         return {"thought": "Planner returned invalid structure.", "action": "done", "done": True, "summary": "Planner output invalid."}
+
+    async def execute(
+        self,
+        plan: Mapping[str, Any],
+        obs: Mapping[str, Any],
+        *,
+        ctx: ToolContext | None = None,
+        act_fn: ActFn | None = None,
+        bus: Any = None,
+        target_hwnd: int | None = None,
+        fullscreen_synapse: Any = None,
+        snapshot: Any = None,
+    ) -> dict[str, Any]:
+        """Evaluate win32_window fullscreen state via synapse before dispatching any desktop action."""
+        synapse = fullscreen_synapse or self._fullscreen_synapse
+        if synapse is None:
+            from core.synapses.win32_window_computer_use_synapse import get_win32_window_computer_use_synapse
+
+            synapse = get_win32_window_computer_use_synapse()
+            if hasattr(synapse, "attach_to_agent"):
+                synapse.attach_to_agent(self)
+
+        eff_bus = bus or (ctx.bus if ctx is not None else None)
+        guard = synapse.evaluate_fullscreen_before_action(
+            plan,
+            obs,
+            target_hwnd=target_hwnd,
+            snapshot=snapshot,
+            bus=eff_bus,
+        )
+        guard_dict = (
+            guard.to_dict()
+            if hasattr(guard, "to_dict")
+            else (dict(guard) if isinstance(guard, Mapping) else {})
+        )
+        allowed = bool(getattr(guard, "allowed", guard_dict.get("allowed", True)))
+        if not allowed:
+            action = str(plan.get("action") or "").strip().lower() if isinstance(plan, Mapping) else ""
+            return {
+                "ok": False,
+                "blocked": True,
+                "action": action,
+                "method": "fullscreen_guard",
+                "error": f"Blocked desktop action while fullscreen is active ({guard_dict.get('decision_reason', 'fullscreen')}).",
+                "rescue_hint": str(guard_dict.get("rescue_hint") or ""),
+                "fullscreen_guard": guard_dict,
+            }
+
+        if act_fn is not None:
+            act_res = await act_fn(dict(plan), dict(obs))
+        else:
+            act_res = await _default_act(dict(plan), dict(obs), ctx or ToolContext(bus=eff_bus))
+        if isinstance(act_res, dict):
+            act_res["fullscreen_guard"] = guard_dict
+        return act_res
 
     async def run_task(
         self,
@@ -661,10 +725,14 @@ class ComputerUseAgent:
 
             # 3) ACT
             try:
-                if act_fn is not None:
-                    act_res = await act_fn(dict(plan), obs_before)
-                else:
-                    act_res = await _default_act(dict(plan), obs_before, ctx)
+                act_res = await self.execute(
+                    dict(plan),
+                    obs_before,
+                    ctx=ctx,
+                    act_fn=act_fn,
+                    bus=bus,
+                    target_hwnd=target_hwnd,
+                )
             except Exception as exc:
                 act_res = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -709,11 +777,26 @@ class ComputerUseAgent:
                 self._emit_step_event(bus, clean_goal, err_entry)
                 break
             obs_after = dict(raw_obs_after)
+            guard_info = act_res.get("fullscreen_guard") if isinstance(act_res, Mapping) else None
+            is_blocked = bool(isinstance(act_res, Mapping) and act_res.get("blocked"))
+            if isinstance(guard_info, Mapping):
+                obs_after["fullscreen_guard"] = dict(guard_info)
+            blocked_hint = ""
+            if is_blocked:
+                blocked_hint = str(
+                    act_res.get("rescue_hint")
+                    or (guard_info.get("rescue_hint") if isinstance(guard_info, Mapping) else "")
+                    or ""
+                ).strip()
+                if blocked_hint:
+                    obs_after["rescue_hint"] = blocked_hint
             after_hash = _compute_state_hash(obs_after)
             verified_delta = after_hash != before_hash
             current_obs = obs_after
 
-            if verified_delta:
+            if is_blocked and blocked_hint:
+                recovery_hint = blocked_hint
+            elif verified_delta:
                 consecutive_unchanged = 0
                 recovery_hint = ""
             else:
@@ -736,6 +819,10 @@ class ComputerUseAgent:
                 "elapsed_ms": int((time.monotonic() - step_t0) * 1000),
                 "thumb_b64": _make_thumbnail_b64(obs_after.get("image_b64")),
             }
+            if is_blocked:
+                step_entry["blocked"] = True
+            if isinstance(guard_info, Mapping):
+                step_entry["fullscreen_guard"] = dict(guard_info)
             steps_log.append(step_entry)
             self._emit_step_event(bus, clean_goal, step_entry)
 
