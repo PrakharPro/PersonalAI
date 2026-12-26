@@ -7441,6 +7441,78 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         code = 200 if res.get("ok") else 400
         return JSONResponse(_to_jsonable(res), status_code=code)
 
+    async def api_celestia_steward_undo(request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        activity_id = str(request.path_params.get("activity_id") or "").strip()
+        if not activity_id:
+            return JSONResponse({"ok": False, "error": "activity_id is required"}, status_code=400)
+        res = await st_eng.undo_action(activity_id)
+        payload = dict(res) if isinstance(res, Mapping) else {"ok": False, "error": "Invalid undo response"}
+        payload.setdefault("activity_id", activity_id)
+        if payload.get("ok"):
+            payload.setdefault("undo_dialog", f"Reversed steward action {activity_id}")
+            ob = _resolve_ouroboros_engine(wctx)
+            if ob is not None and hasattr(ob, "get_status"):
+                ob_st = ob.get_status()
+                payload["ouroboros_total_cycles"] = int(ob_st.get("total_cycles", 0)) if isinstance(ob_st, Mapping) else 0
+            payload["recent_actions"] = st_eng.list_recent_undoable_actions(limit=12)
+        code = 200 if payload.get("ok") else 400
+        return JSONResponse(_to_jsonable(payload), status_code=code)
+
+    async def api_celestia_steward_activities(_request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        st = st_eng.get_status()
+        pending = st.get("pending_proposals") if isinstance(st, Mapping) else []
+        recent_ledger = st.get("recent_ledger") if isinstance(st, Mapping) else []
+        recent_actions = st_eng.list_recent_undoable_actions(limit=12)
+        return JSONResponse(
+            {
+                "ok": True,
+                "pending_proposals": _to_jsonable(pending or []),
+                "recent_ledger": _to_jsonable(recent_ledger or []),
+                "recent_actions": _to_jsonable(recent_actions),
+            }
+        )
+
+    async def api_celestia_steward_retrigger(request: Request) -> JSONResponse:
+        st_eng = _get_steward_engine(wctx)
+        if st_eng is None:
+            return JSONResponse({"ok": False, "error": "StewardEngine unavailable"}, status_code=503)
+        activity_id = str(request.path_params.get("activity_id") or "").strip()
+        if not activity_id:
+            return JSONResponse({"ok": False, "error": "activity_id is required"}, status_code=400)
+        body = await _json_body(request)
+        pending_ids = {
+            str(p.get("action_id") or p.get("id") or "")
+            for p in (st_eng.list_pending_actions() or [])
+            if isinstance(p, Mapping)
+        }
+        if activity_id in pending_ids:
+            res = await st_eng.execute_action(activity_id)
+            default_msg = f"Executed pending steward action {activity_id}"
+        else:
+            sweep_kind = str(body.get("kind") or "").strip().lower()
+            if not sweep_kind:
+                st = st_eng.get_status()
+                ledger = st.get("recent_ledger") if isinstance(st, Mapping) else []
+                match = next(
+                    (e for e in (ledger or []) if isinstance(e, Mapping) and str(e.get("id") or e.get("action_id") or "") == activity_id),
+                    None,
+                )
+                sweep_kind = str((match or {}).get("kind") or "all").strip().lower() or "all"
+            res = await st_eng.run_sweep(kind=sweep_kind, force=True)
+            default_msg = f"Re-triggered steward sweep ({sweep_kind})"
+        payload = dict(res) if isinstance(res, Mapping) else {"ok": False, "error": "Invalid retrigger response"}
+        payload.setdefault("activity_id", activity_id)
+        if payload.get("ok"):
+            payload.setdefault("message", default_msg)
+        code = 200 if payload.get("ok") else 400
+        return JSONResponse(_to_jsonable(payload), status_code=code)
+
     async def api_steward_pending_actions(_request: Request) -> JSONResponse:
         st_eng = _get_steward_engine(wctx)
         if st_eng is None:
@@ -9317,6 +9389,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/steward/proposals/{proposal_id}/approve", api_steward_proposal_approve, methods=["POST"]),
         Route("/api/steward/proposals/{proposal_id}/dismiss", api_steward_proposal_dismiss, methods=["POST"]),
         Route("/api/steward/actions/{action_id}/undo", api_steward_action_undo, methods=["POST"]),
+        Route("/api/celestia/steward/activities", api_celestia_steward_activities, methods=["GET"]),
+        Route("/api/celestia/steward/undo/{activity_id}", api_celestia_steward_undo, methods=["POST"]),
+        Route("/api/celestia/steward/retrigger/{activity_id}", api_celestia_steward_retrigger, methods=["POST"]),
         Route("/api/steward/pending_actions", api_steward_pending_actions, methods=["GET"]),
         Route("/api/steward/execute_action", api_steward_execute_action, methods=["POST"]),
         Route("/api/steward/undo_action", api_steward_undo_action, methods=["POST"]),

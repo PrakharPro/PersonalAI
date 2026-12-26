@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
 import {
   Activity,
   AlertTriangle,
@@ -10,11 +10,13 @@ import {
   Gauge,
   GitBranch,
   HeartPulse,
+  History,
   Infinity as InfinityIcon,
   MessageSquare,
   Pause,
   Play,
   RefreshCw,
+  RotateCcw,
   Search,
   ShieldAlert,
   ShieldCheck,
@@ -46,6 +48,18 @@ import {
 } from "./ouroborosCycleExplorer";
 import { OuroborosStewardActionsStrip } from "./OuroborosStewardActionsStrip";
 import { AthenaChancelleryPanel } from "../chancellery/AthenaChancelleryPanel";
+import {
+  fetchStewardActivities,
+  filterStewardActivities,
+  initialStewardActivityDrawerState,
+  retriggerStewardActivity,
+  stewardActivityCounts,
+  stewardActivityDrawerReducer,
+  stewardActivityStatusMeta,
+  undoStewardActivity,
+  type StewardActivityFilter,
+  type StewardActivityItem,
+} from "./stewardActivityDrawer";
 
 const GOV_MODES = [
   { id: "apex", label: "Apex", desc: "Max cloud intelligence" },
@@ -154,6 +168,36 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
   const [selectedCycleId, setSelectedCycleId] = useState<string | null>(null);
   const [inspectorExpanded, setInspectorExpanded] = useState(true);
   const [highlightedLinkId, setHighlightedLinkId] = useState<string | null>(null);
+  const [activityDrawer, dispatchActivity] = useReducer(stewardActivityDrawerReducer, initialStewardActivityDrawerState);
+  const loadStewardActivities = useCallback(async () => {
+    dispatchActivity({ type: "LOAD_START" });
+    try {
+      dispatchActivity({ type: "LOAD_SUCCESS", items: await fetchStewardActivities() });
+    } catch (err) {
+      dispatchActivity({ type: "LOAD_ERROR", message: err instanceof Error ? err.message : "Failed to load steward activity" });
+    }
+  }, []);
+  const handleToggleActivityDrawer = () => {
+    const nextOpen = !activityDrawer.open;
+    dispatchActivity({ type: "TOGGLE_OPEN" });
+    if (nextOpen) void loadStewardActivities();
+  };
+  const handleDrawerUndo = async (item: StewardActivityItem) => {
+    dispatchActivity({ type: "ACTION_START", actionId: item.action_id });
+    const res = await undoStewardActivity(item.action_id);
+    if (!res.ok) return dispatchActivity({ type: "ACTION_ERROR", message: res.message });
+    dispatchActivity({ type: "UNDO_SUCCESS", actionId: item.action_id, message: res.message });
+    setNotice(res.message); void loadStewardActivities(); void refreshOuroboros(true);
+  };
+  const handleDrawerRetrigger = async (item: StewardActivityItem) => {
+    dispatchActivity({ type: "ACTION_START", actionId: item.action_id });
+    const res = await retriggerStewardActivity(item);
+    if (!res.ok) return dispatchActivity({ type: "ACTION_ERROR", message: res.message });
+    dispatchActivity({ type: "RETRIGGER_SUCCESS", actionId: item.action_id, message: res.message });
+    setNotice(res.message); void loadStewardActivities(); void refreshOuroboros(true);
+  };
+  const activityCounts = useMemo(() => stewardActivityCounts(activityDrawer.items), [activityDrawer.items]);
+  const filteredActivities = useMemo(() => filterStewardActivities(activityDrawer.items, activityDrawer.filter), [activityDrawer.items, activityDrawer.filter]);
 
   useEffect(() => {
     void refreshOuroboros(Boolean(data));
@@ -442,6 +486,11 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
                 <ShieldCheck className="w-3.5 h-3.5" />
               )}
               Run Sentinel Benchmark
+            </button>
+
+            <button type="button" data-testid="steward-activity-drawer-toggle" aria-expanded={activityDrawer.open} onClick={handleToggleActivityDrawer} className="cel-btn px-3 py-2 text-[12px]">
+              <History className="w-3.5 h-3.5" /> Steward Activity
+              {activityCounts.all > 0 && <span className="ml-1 px-1.5 py-0.5 rounded-[var(--cel-r-chip)] bg-[var(--cel-cyan-soft)] text-[var(--cel-cyan)] font-mono text-[10px]">{activityCounts.all}</span>}
             </button>
 
             <button
@@ -1170,6 +1219,84 @@ export function OuroborosWorkspace({ density, isCompactStage }: CelestiaModuleSl
           </div>
         </section>
       </div>
+
+      {activityDrawer.open && (
+        <div className="fixed inset-0 z-50 flex justify-end bg-black/45" onClick={() => dispatchActivity({ type: "SET_OPEN", open: false })}>
+          <aside aria-label="Steward Activity & Undo Drawer" data-testid="steward-activity-drawer" onClick={(e) => e.stopPropagation()} className="w-full max-w-md h-full bg-[var(--cel-surface)] border-l border-[var(--cel-hairline-strong)] shadow-2xl flex flex-col">
+            <div className="px-4 py-3 border-b border-[var(--cel-hairline)] flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <History className="w-4 h-4 text-[var(--cel-cyan)] shrink-0" />
+                <h2 className="cel-pane-title truncate">Steward Activity &amp; Undo</h2>
+              </div>
+              <div className="flex items-center gap-1.5 shrink-0">
+                <button type="button" onClick={() => void loadStewardActivities()} disabled={activityDrawer.loading} aria-label="Refresh steward activity" className="cel-btn p-1.5">
+                  <RefreshCw className={`w-3.5 h-3.5 ${activityDrawer.loading ? "cel-orbit-spin" : ""}`} />
+                </button>
+                <button type="button" onClick={() => dispatchActivity({ type: "SET_OPEN", open: false })} aria-label="Close steward activity drawer" className="cel-btn p-1.5">
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+            <div className="px-4 py-2 border-b border-[var(--cel-hairline)] flex flex-wrap gap-1">
+              {(["all", "undoable", "executed", "undone", "pending"] as StewardActivityFilter[]).map((f) => {
+                const active = activityDrawer.filter === f;
+                return (
+                  <button key={f} type="button" aria-pressed={active} onClick={() => dispatchActivity({ type: "SET_FILTER", filter: f })} className={`px-2 py-0.5 rounded-[var(--cel-r-chip)] border text-[10px] font-mono uppercase transition ${active ? "border-[var(--cel-cyan-line)] bg-[var(--cel-cyan-soft)] text-[var(--cel-cyan)]" : "border-[var(--cel-hairline)] bg-[var(--cel-void)] text-[var(--cel-text-3)] hover:text-[var(--cel-text-1)]"}`}>
+                    {f} {activityCounts[f]}
+                  </button>
+                );
+              })}
+            </div>
+            {activityDrawer.toast && (() => {
+              const tv = toneCssVars(activityDrawer.toast.tone === "ok" ? "ok" : "err");
+              return (
+                <div role="status" aria-live="polite" data-testid="steward-drawer-toast" className="mx-4 mt-3 px-3 py-2 rounded-[var(--cel-r-control)] border flex items-center justify-between gap-2 text-[11.5px] font-medium" style={{ backgroundColor: tv.soft, borderColor: tv.line, color: tv.fg }}>
+                  <span className="truncate">{activityDrawer.toast.message}</span>
+                  <button type="button" aria-label="Dismiss drawer toast" onClick={() => dispatchActivity({ type: "DISMISS_TOAST" })} className="p-0.5 rounded hover:opacity-80 shrink-0"><X className="w-3 h-3" /></button>
+                </div>
+              );
+            })()}
+            <div className="flex-1 overflow-y-auto p-4 space-y-2">
+              {activityDrawer.loading && activityDrawer.items.length === 0 ? (
+                <div className="text-[12px] text-[var(--cel-text-3)] py-6 text-center">Loading steward activities…</div>
+              ) : filteredActivities.length === 0 ? (
+                <div className="text-[12px] text-[var(--cel-text-3)] py-6 text-center border border-dashed border-[var(--cel-hairline)] rounded-[var(--cel-r-control)]">No steward activities match this filter.</div>
+              ) : (
+                filteredActivities.map((item) => {
+                  const meta = stewardActivityStatusMeta(item.status);
+                  const isBusy = activityDrawer.busyId === item.action_id;
+                  return (
+                    <div key={item.action_id} className="p-3 rounded-[var(--cel-r-control)] border border-[var(--cel-hairline)] bg-[var(--cel-void)] space-y-2">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="text-[12px] font-semibold text-[var(--cel-text-1)] truncate" title={item.title}>{item.title}</div>
+                          {item.summary && item.summary !== item.title && <div className="text-[11px] text-[var(--cel-text-3)] line-clamp-2 mt-0.5">{item.summary}</div>}
+                        </div>
+                        <StatusChip label={meta.label} tone={meta.tone} size="sm" />
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-[10px] font-mono text-[var(--cel-text-3)] truncate">{item.kind}{item.ts ? ` · ${item.ts}` : ""}</span>
+                        <div className="flex items-center gap-1.5 shrink-0">
+                          {item.undoable && !item.undone && (
+                            <button type="button" data-testid="steward-drawer-undo-btn" disabled={isBusy} onClick={() => void handleDrawerUndo(item)} className="cel-btn px-2 py-0.5 text-[10.5px] font-semibold" style={{ borderColor: "var(--cel-state-warn-line)", backgroundColor: "var(--cel-state-warn-soft)", color: "var(--cel-state-warn)" }}>
+                              <RotateCcw className="w-2.5 h-2.5" />{isBusy ? "Undoing..." : "Undo"}
+                            </button>
+                          )}
+                          {item.retriggerable && (
+                            <button type="button" data-testid="steward-drawer-retrigger-btn" disabled={isBusy} onClick={() => void handleDrawerRetrigger(item)} className="cel-btn cel-btn-cyan px-2 py-0.5 text-[10.5px] font-semibold">
+                              <Play className="w-2.5 h-2.5" />{item.status === "pending" ? "Execute" : "Re-trigger"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </aside>
+        </div>
+      )}
     </div>
   );
 }
