@@ -34,6 +34,7 @@ export function useCelestiaShortcuts(): void {
         quickPaletteOpen: layout.quickPaletteOpen,
         hasActiveModal: layout.activeModal.kind !== "none",
         hasMobileDrawer: layout.mobileLeftDrawerOpen || layout.mobileRightDrawerOpen,
+        bottomDrawerOpen: layout.bottomDrawerOpen,
         inCelestiaDeck,
       });
 
@@ -51,6 +52,10 @@ export function useCelestiaShortcuts(): void {
         case "close_mobile_drawers":
           e.preventDefault();
           layout.closeMobileDrawers();
+          return;
+        case "close_bottom_drawer":
+          e.preventDefault();
+          layout.setBottomDrawerOpen(false);
           return;
         case "blur_editable":
           if (e.target instanceof HTMLElement) e.target.blur();

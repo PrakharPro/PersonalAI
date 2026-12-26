@@ -119,6 +119,7 @@ export interface CelestiaShortcutContext {
   quickPaletteOpen: boolean;
   hasActiveModal: boolean;
   hasMobileDrawer: boolean;
+  bottomDrawerOpen?: boolean;
   inCelestiaDeck?: boolean;
 }
 
@@ -126,6 +127,7 @@ export type CelestiaShortcutAction =
   | { type: "close_quick_palette" }
   | { type: "close_modal" }
   | { type: "close_mobile_drawers" }
+  | { type: "close_bottom_drawer" }
   | { type: "blur_editable" }
   | { type: "toggle_quick_palette" }
   | { type: "switch_tab"; tab: CelestiaTab }
@@ -817,6 +819,7 @@ export function resolveCelestiaShortcutAction(
     if (ctx.quickPaletteOpen) return { type: "close_quick_palette" };
     if (ctx.hasActiveModal) return { type: "close_modal" };
     if (ctx.hasMobileDrawer) return { type: "close_mobile_drawers" };
+    if (ctx.bottomDrawerOpen) return { type: "close_bottom_drawer" };
     if (ctx.editable && ctx.inCelestiaDeck) return { type: "blur_editable" };
     return null;
   }
