@@ -220,10 +220,19 @@ def detect_hallucinated_or_oversized_ui_spec(prop: RSIProposal, repo_root: Path)
                 re.IGNORECASE,
             )
             multi_pat = re.compile(
-                rf"\bcreate\s+(?:two|three|four|\d+)\s+(?:new\s+)?(?:files?|modules?|components?)\b[^.\n;]{{0,140}}\b{re.escape(base)}\b",
+                rf"\bcreate\s+(?:two|three|four|\d+)\s+(?:new\s+)?(?:files?|modules?|components?)\b([^.\n;]{{0,140}})\b{re.escape(base)}\b",
                 re.IGNORECASE,
             )
-            if direct_pat.search(arch_blob) or multi_pat.search(arch_blob):
+            multi_m = multi_pat.search(arch_blob)
+            is_extraction_ref = bool(
+                multi_m
+                and re.search(
+                    r"\b(?:from|out\s+of|extracted\s+from|split\s+from|wired\s+into|hooked\s+into|called\s+(?:from|by)|inside|for)\b",
+                    multi_m.group(1),
+                    re.IGNORECASE,
+                )
+            )
+            if direct_pat.search(arch_blob) or (multi_m and not is_extraction_ref):
                 return f"hallucinated_create_existing:{rel} ({lines} LOC already exists on disk)"
 
     if len(existing_large_tsx) >= 3:

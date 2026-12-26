@@ -1,0 +1,496 @@
+from __future__ import annotations
+
+import ast
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+import re
+from typing import Any
+
+from core.rsi.athena.codebase_map import extract_ts_exported_symbols
+from core.rsi.config import run_git_sync
+from core.rsi.conveyor import _blueprint_fingerprint, _slugify, title_similarity_jaccard
+
+_SKIP_SCAN_DIRS: frozenset[str] = frozenset(
+    {".git", ".venv", "venv", "node_modules", "dist", "build", "__pycache__", ".pytest_cache", ".rsi_worktrees", "data", "tests"}
+)
+_IMMUTABLE_FILES: frozenset[str] = frozenset(
+    {"launcher.py", "core/tools/catastrophic_fuse.py"}
+)
+_NON_ALPHA_RE = re.compile(r"[^a-zA-Z0-9]+")
+_CAMEL_TO_SNAKE_RE = re.compile(r"(?<!^)(?=[A-Z])")
+_DIFF_STAT_PATH_RE = re.compile(r"([A-Za-z0-9_./\\-]+\.(?:py|ts|tsx))")
+
+PRODUCT_HORIZON_THEMES: tuple[dict[str, str], ...] = (
+    {
+        "id": "desktop_superpowers",
+        "title": "Proactive Desktop, Clipboard & Error-Anticipation Superpowers",
+        "focus": "Upgrade live workspace/OS assistance, error diagnostics, quick-action triggers, and Command Center ergonomics.",
+    },
+    {
+        "id": "celestia_cockpit",
+        "title": "Interactive Celestia Cockpit, Drill-Down Timelines & Visual Telemetry",
+        "focus": "Add crisp visual drill-downs, filters, comparison views, and responsive status indicators in Celestia workspaces.",
+    },
+    {
+        "id": "deep_memory_rag",
+        "title": "Deep Memory, Knowledge Graph Pinboards & Instant RAG Citations",
+        "focus": "Enhance memory search precision, temporal recall UX, citation previews, and hybrid RAG responsiveness.",
+    },
+    {
+        "id": "pantheon_drama",
+        "title": "Living Pantheon Drama, Cross-Conclave Memory & Executive Statecraft",
+        "focus": "Deepen Shade personality diversity, Throne counterplay, conclave interactivity, and Parliament visibility.",
+    },
+    {
+        "id": "coding_observability",
+        "title": "Autonomous Coding Cockpit, Live Diff Explorer & Run Diagnostics",
+        "focus": "Improve RunsView inspection, failure root-cause UX, project build telemetry, and workspace diff workflows.",
+    },
+    {
+        "id": "user_twin_skills",
+        "title": "Counterfactual User Twin, 1-Click Skill Crystallizer & Adaptive Workflows",
+        "focus": "Turn learned habits into visible, undoable 1-click skills, automation templates, and Capabilities controls.",
+    },
+    {
+        "id": "arena_resilience",
+        "title": "Red/Blue Adversarial Arena, Immune Self-Healing & Security Probes",
+        "focus": "Strengthen live probe coverage, arena replay/autopsy UX, and deterministic self-healing resilience.",
+    },
+    {
+        "id": "speed_and_modularity",
+        "title": "Latency, Context Caching & Surgical Monolith Decomposition",
+        "focus": "Extract cohesive >=120-LOC classes from >=1,800-LOC monoliths and cut startup/recall/token latency.",
+    },
+)
+
+ATTENDEE_DOMAIN_PATTERNS: dict[str, tuple[str, ...]] = {
+    "heavenly_principles": ("celestia_parliament", "celestia_autonomy", "ThroneWorkspace", "ParliamentWorkspace", "PantheonChamber"),
+    "reason": ("tree_of_thought", "cognitive", "orchestrator", "project_orchestrator", "core/rsi/", "RunsView"),
+    "space": ("web/src/views/", "web/src/components/", "workspace", "steward", "browser", "vision"),
+    "time": ("memory", "indexer", "temporal_recall", "checkpoint", "rag", "MemoryJournalView", "ConclavesWorkspace"),
+    "life": ("skills", "automations", "user_twin", "prompt_evolver", "EvolutionWorkspace", "CapabilitiesView", "tools/"),
+    "death": ("simulation_arena", "immune_system", "security", "catastrophic", "ArenaWorkspace", "arena"),
+    "economy": ("token_optimizer", "telemetry", "cache", "compute", "OuroborosWorkspace", "CommandCenterView", "core/brain.py"),
+}
+
+
+def _to_snake(name: str) -> str:
+    s = _CAMEL_TO_SNAKE_RE.sub("_", str(name or "").strip())
+    s = _NON_ALPHA_RE.sub("_", s).strip("_").lower()
+    return s[:40] or "component"
+
+
+def _to_pascal(name: str) -> str:
+    parts = [p for p in _NON_ALPHA_RE.split(str(name or "").strip()) if p]
+    if not parts:
+        return "Enhancement"
+    return "".join(p[:1].upper() + p[1:] for p in parts[:3])
+
+
+def _extract_file_surface(path: Path, rel: str) -> tuple[int, list[str], list[dict[str, Any]]]:
+    try:
+        src = path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return 0, [], []
+    loc = src.count("\n") + (1 if src and not src.endswith("\n") else 0)
+    symbols: list[str] = []
+    clusters: list[dict[str, Any]] = []
+
+    if rel.endswith(".py"):
+        try:
+            tree = ast.parse(src)
+            for node in tree.body:
+                if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if not node.name.startswith("_"):
+                        symbols.append(node.name)
+                if loc >= 1800 and isinstance(node, ast.ClassDef) and not node.name.startswith("_"):
+                    start = int(getattr(node, "lineno", 0) or 0)
+                    end = int(getattr(node, "end_lineno", start) or start)
+                    span = end - start + 1
+                    if span >= 120:
+                        clusters.append(
+                            {
+                                "name": node.name,
+                                "file": rel,
+                                "start_line": start,
+                                "end_line": end,
+                                "loc": span,
+                            }
+                        )
+        except SyntaxError:
+            pass
+    elif rel.endswith((".ts", ".tsx")):
+        for d in extract_ts_exported_symbols(src):
+            symbols.append(str(d["name"]))
+
+    clusters.sort(key=lambda c: -int(c["loc"]))
+    return loc, symbols[:6], clusters[:4]
+
+
+def _collect_prod_files(repo_root: Path) -> list[tuple[str, Path]]:
+    out: list[tuple[str, Path]] = []
+    for sub, exts in (("core", (".py",)), ("plugins", (".py",)), ("web/src", (".ts", ".tsx"))):
+        base = repo_root / sub
+        if not base.is_dir():
+            continue
+        for p in sorted(base.rglob("*")):
+            if not p.is_file():
+                continue
+            rel_path = p.relative_to(repo_root)
+            if any(part in _SKIP_SCAN_DIRS for part in rel_path.parts):
+                continue
+            if p.suffix.lower() not in exts:
+                continue
+            rel = rel_path.as_posix()
+            if rel in _IMMUTABLE_FILES or rel.endswith((".d.ts", "__init__.py")):
+                continue
+            if "/test" in rel.lower() or rel.lower().endswith((".test.ts", ".test.tsx")):
+                continue
+            out.append((rel, p))
+    return out
+
+
+def _collect_recent_git_touched(repo_root: Path, limit_commits: int = 15) -> list[str]:
+    try:
+        proc = run_git_sync(repo_root, ["log", f"-n{max(1, limit_commits)}", "--name-only", "--pretty=format:"], timeout_s=8.0)
+        if proc.returncode != 0 or not proc.stdout:
+            return []
+        return [ln.strip().replace("\\", "/") for ln in proc.stdout.splitlines() if ln.strip()]
+    except Exception:
+        return []
+
+
+def build_summit_frontier_packet(
+    repo_root: Path,
+    *,
+    health_map: Mapping[str, Any],
+    active_items: Sequence[Mapping[str, Any]] = (),
+    blocked_items: Sequence[Mapping[str, Any]] = (),
+    resolved_items: Sequence[Mapping[str, Any]] = (),
+    recent_merged: Sequence[Mapping[str, Any]] = (),
+    theme_cursor: int = 0,
+) -> dict[str, Any]:
+    """Build a de-baited, freshness-ranked frontier packet so Cabinet Summits never enter an echo chamber."""
+    root = Path(repo_root).resolve()
+    cursor = max(0, int(theme_cursor))
+    active_theme = PRODUCT_HORIZON_THEMES[cursor % len(PRODUCT_HORIZON_THEMES)]
+
+    # Build claimed text & file sets for de-baiting health_map candidates
+    claimed_text_blobs: list[str] = []
+    active_or_blocked_files: set[str] = set()
+    recent_touched_order: dict[str, int] = {}
+
+    for item in (*active_items, *blocked_items):
+        claimed_text_blobs.append(f"{item.get('title') or ''} {item.get('problem_statement') or ''}".lower())
+        for f in (item.get("suggested_files") or ()):
+            norm = str(f).replace("\\", "/").strip().lower()
+            if norm:
+                active_or_blocked_files.add(norm)
+                recent_touched_order.setdefault(norm, 0)
+
+    for idx, item in enumerate(resolved_items):
+        claimed_text_blobs.append(f"{item.get('title') or ''} {item.get('problem_statement') or ''}".lower())
+        for f in (item.get("suggested_files") or ()):
+            norm = str(f).replace("\\", "/").strip().lower()
+            if norm:
+                recent_touched_order.setdefault(norm, 10 + idx)
+
+    for idx, run in enumerate(recent_merged):
+        claimed_text_blobs.append(f"{run.get('title') or ''} {run.get('slug') or ''}".lower())
+        for m in _DIFF_STAT_PATH_RE.findall(str(run.get("diff_stat") or "")):
+            norm = m.replace("\\", "/").strip().lower()
+            recent_touched_order.setdefault(norm, 5 + idx)
+
+    for idx, rel in enumerate(_collect_recent_git_touched(root, limit_commits=15)):
+        recent_touched_order.setdefault(rel.lower(), 1 + (idx // 4))
+
+    claimed_blob = "\n".join(claimed_text_blobs)
+
+    def _is_symbol_claimed(sym: str) -> bool:
+        s_low = str(sym or "").strip().lower()
+        return len(s_low) >= 4 and s_low in claimed_blob
+
+    clean_islands = [
+        c for c in (health_map.get("island_candidates") or ())
+        if isinstance(c, Mapping) and not _is_symbol_claimed(str(c.get("symbol") or ""))
+    ]
+    clean_routes = [
+        r for r in (health_map.get("route_collisions") or ())
+        if isinstance(r, Mapping)
+        and str(r.get("path") or "").lower() not in claimed_blob
+    ]
+    clean_shortcuts = [
+        s for s in (health_map.get("shortcut_collisions") or ())
+        if isinstance(s, Mapping)
+        and str(s.get("combo") or "").lower() not in claimed_blob
+    ]
+
+    # Collect & freshness-rank all real production files
+    prod_files = _collect_prod_files(root)
+    existing_basenames_low = {p.name.lower() for _rel, p in prod_files}
+
+    meta_by_rel: dict[str, dict[str, Any]] = {}
+    unsplit_clusters: list[dict[str, Any]] = []
+    for rel, path in prod_files:
+        loc, syms, clusters = _extract_file_surface(path, rel)
+        if loc < 25:
+            continue
+        rel_low = rel.lower()
+        fresh_score = recent_touched_order.get(rel_low, 999)
+        is_blocked_or_active = rel_low in active_or_blocked_files
+        meta_by_rel[rel] = {
+            "path": rel,
+            "loc": loc,
+            "key_symbols": syms[:5],
+            "must_extract_sibling": loc >= 800,
+            "fresh_rank": (1 if is_blocked_or_active else 0, -fresh_score, loc),
+        }
+        for cl in clusters:
+            c_name = str(cl["name"])
+            c_snake = _to_snake(c_name)
+            if _is_symbol_claimed(c_name) or _is_symbol_claimed(c_snake):
+                continue
+            if f"{c_snake}.py" in existing_basenames_low:
+                continue
+            unsplit_clusters.append(cl)
+
+    unsplit_clusters.sort(key=lambda c: (-int(c["loc"]), str(c["file"])))
+    fresh_ordered = sorted(meta_by_rel.values(), key=lambda m: m["fresh_rank"])
+
+    # Assign 3-4 fresh domain files per Cabinet attendee, rotated by theme_cursor
+    dossiers: dict[str, list[dict[str, Any]]] = {}
+    global_picked: set[str] = set()
+    for speaker_id, patterns in ATTENDEE_DOMAIN_PATTERNS.items():
+        candidates = [
+            m for m in fresh_ordered
+            if any(pat.lower() in m["path"].lower() for pat in patterns)
+        ]
+        if not candidates:
+            candidates = list(fresh_ordered)
+        offset = (cursor * 2) % max(1, len(candidates))
+        rotated = candidates[offset:] + candidates[:offset]
+        picked: list[dict[str, Any]] = []
+        for cand in rotated:
+            if cand["path"] in global_picked and len(candidates) > 6:
+                continue
+            picked.append(
+                {
+                    "path": cand["path"],
+                    "loc": cand["loc"],
+                    "key_symbols": cand["key_symbols"],
+                    "must_extract_sibling": cand["must_extract_sibling"],
+                }
+            )
+            global_picked.add(cand["path"])
+            if len(picked) >= 4:
+                break
+        if not picked and rotated:
+            for cand in rotated[:3]:
+                picked.append(
+                    {
+                        "path": cand["path"],
+                        "loc": cand["loc"],
+                        "key_symbols": cand["key_symbols"],
+                        "must_extract_sibling": cand["must_extract_sibling"],
+                    }
+                )
+        dossiers[speaker_id] = picked
+
+    return {
+        "theme_cursor": cursor,
+        "product_horizon_theme": active_theme,
+        "debaited_health": {
+            "health_score": health_map.get("health_score"),
+            "top_monoliths": list(health_map.get("monoliths") or [])[:6],
+            "unclaimed_island_candidates": clean_islands[:8],
+            "unclaimed_shortcut_collisions": clean_shortcuts[:4],
+            "unclaimed_route_collisions": clean_routes[:4],
+        },
+        "attendee_frontier_dossiers": dossiers,
+        "unsplit_monolith_clusters": unsplit_clusters[:8],
+        "fresh_unexplored_files": [m["path"] for m in fresh_ordered[:20]],
+    }
+
+
+def synthesize_evergreen_blueprints(
+    repo_root: Path,
+    *,
+    packet: Mapping[str, Any],
+    existing_fps: set[str],
+    existing_titles_low: set[str],
+    known_titles: Sequence[str],
+    needed: int = 4,
+) -> list[dict[str, Any]]:
+    """Deterministically synthesize file-disjoint, charter-valid blueprints when LLM passes yield 0 open items."""
+    root = Path(repo_root).resolve()
+    target_n = max(1, min(6, int(needed)))
+    results: list[dict[str, Any]] = []
+    claimed_files: set[str] = set()
+    fe_count = 0
+
+    def _try_accept(bp: dict[str, Any]) -> bool:
+        nonlocal fe_count
+        files = [str(f).replace("\\", "/").strip() for f in (bp.get("files_in_scope") or ()) if str(f).strip()]
+        if not files:
+            return False
+        norm_set = {f.lower() for f in files if not f.lower().startswith("tests/")}
+        if norm_set & claimed_files:
+            return False
+        touches_fe = any(f.startswith("web/src/") for f in norm_set)
+        if touches_fe and fe_count >= 1:
+            return False
+        title = str(bp.get("title") or "").strip()
+        slug = str(bp.get("slug") or _slugify(title))
+        fp = _blueprint_fingerprint(slug, files, title)
+        if fp in existing_fps or title.lower() in existing_titles_low:
+            return False
+        if any(title_similarity_jaccard(title, kt) >= 0.38 for kt in known_titles):
+            return False
+        if any(title_similarity_jaccard(title, str(r.get("title") or "")) >= 0.38 for r in results):
+            return False
+        results.append(bp)
+        claimed_files.update(norm_set)
+        if touches_fe:
+            fe_count += 1
+        existing_fps.add(fp)
+        existing_titles_low.add(title.lower())
+        return True
+
+    # Source 1: Real >=120-LOC unextracted classes inside >=1,800-LOC monoliths
+    for cl in (packet.get("unsplit_monolith_clusters") or ()):
+        if len(results) >= target_n:
+            break
+        src_file = str(cl.get("file") or "").replace("\\", "/").strip()
+        cls_name = str(cl.get("name") or "").strip()
+        span = int(cl.get("loc") or 0)
+        if not src_file or not cls_name or not (root / src_file).is_file():
+            continue
+        cls_snake = _to_snake(cls_name)
+        parent_stem = Path(src_file).stem
+        pkg_dir = Path(src_file).parent.as_posix()
+        sibling_path = f"{pkg_dir}/{parent_stem}_{cls_snake}.py" if pkg_dir != "." else f"core/{cls_snake}.py"
+        if (root / sibling_path).exists():
+            continue
+        slug = _slugify(f"extract-{cls_snake}-from-{parent_stem}")
+        _try_accept(
+            {
+                "slug": slug,
+                "track": "monolith_split",
+                "domain": "celestia" if any(k in src_file.lower() for k in ("shade", "celestia", "ouroboros", "arena")) else "kiri_core",
+                "priority": 8,
+                "title": f"Extract {cls_name} from {parent_stem} Monolith",
+                "problem_statement": f"{src_file} embeds {cls_name} (~{span} LOC) inline, increasing monolith maintenance bloat and diff risk.",
+                "user_value": f"Reduces {src_file} monolith size by ~{span} LOC via a clean, reusable {sibling_path} module with full backward compatibility.",
+                "proposed_architecture": (
+                    f"Move class {cls_name} (lines {cl.get('start_line')}-{cl.get('end_line')}) from {src_file} into "
+                    f"{sibling_path} and re-export {cls_name} from {src_file} so all existing callers continue working unchanged."
+                ),
+                "entry_point_wiring": f"Import and re-export {cls_name} inside {src_file} so every existing caller resolves seamlessly.",
+                "files_in_scope": [src_file, sibling_path, f"tests/test_extract_{cls_snake}.py"],
+                "acceptance_criteria": [
+                    f"{cls_name} lives in {sibling_path} and is re-exported cleanly by {src_file}",
+                    "Deterministic unit tests verify import compatibility and core behavior",
+                ],
+                "touches_overlay": False,
+            }
+        )
+
+    # Source 2: Unclaimed zero-caller island symbols
+    debaited = packet.get("debaited_health") if isinstance(packet.get("debaited_health"), Mapping) else {}
+    for isl in (debaited.get("unclaimed_island_candidates") or ()):
+        if len(results) >= target_n:
+            break
+        sym = str(isl.get("symbol") or "").strip()
+        src_file = str(isl.get("file") or "").replace("\\", "/").strip()
+        if not sym or not src_file or not (root / src_file).is_file():
+            continue
+        sym_snake = _to_snake(sym)
+        slug = _slugify(f"wire-{sym_snake}-live-caller")
+        _try_accept(
+            {
+                "slug": slug,
+                "track": "wiring_polish",
+                "domain": "celestia" if any(k in src_file.lower() for k in ("shade", "celestia", "ouroboros", "arena")) else "kiri_core",
+                "priority": 8,
+                "title": f"Wire {sym} into Live Execution Path",
+                "problem_statement": f"Public symbol {sym} in {src_file} (line {isl.get('line')}) has zero live production callers.",
+                "user_value": f"Activates dormant capability {sym} inside real runtime execution or removes dead surface cleanly.",
+                "proposed_architecture": f"Wire {sym} into its natural live caller inside {src_file} via a lean helper call and verify with pytest.",
+                "entry_point_wiring": f"Invoke {sym} from the active runtime path inside {src_file}.",
+                "files_in_scope": [src_file, f"tests/test_wire_{sym_snake}.py"],
+                "acceptance_criteria": [
+                    f"{sym} has at least one live non-dead-branch production caller",
+                    "Deterministic pytest passes with zero regressions",
+                ],
+                "touches_overlay": False,
+            }
+        )
+
+    # Source 3: Fresh untouched UI / backend dossiers (fallback feature track)
+    dossiers = packet.get("attendee_frontier_dossiers") if isinstance(packet.get("attendee_frontier_dossiers"), Mapping) else {}
+    for _speaker, items in dossiers.items():
+        if len(results) >= target_n:
+            break
+        for d in (items or ()):
+            if len(results) >= target_n:
+                break
+            rel = str(d.get("path") or "").replace("\\", "/").strip()
+            if not rel or not (root / rel).is_file():
+                continue
+            loc = int(d.get("loc") or 0)
+            stem = Path(rel).stem
+            if rel.startswith("web/src/") and rel.endswith(".tsx"):
+                sibling = f"{Path(rel).parent.as_posix()}/{_to_pascal(stem)}QuickFilterBar.tsx"
+                if (root / sibling).exists():
+                    continue
+                slug = _slugify(f"{stem}-quick-filter-polish")
+                _try_accept(
+                    {
+                        "slug": slug,
+                        "track": "feature",
+                        "domain": "celestia" if "celestia" in rel.lower() else "kiri_core",
+                        "priority": 7,
+                        "title": f"{_to_pascal(stem)} Interactive Quick Filter & Status Summary",
+                        "problem_statement": f"Users viewing {rel} ({loc} LOC) lack a compact quick-filter/summary control for rapid scanning.",
+                        "user_value": f"Adds an instant clickable filter & count summary bar mounted cleanly inside {stem}.",
+                        "proposed_architecture": (
+                            f"Create a compact sibling component {sibling} (<=220 LOC) with accessible search/status summary pills "
+                            f"and mount it via a thin <=40 LOC hook inside {rel}."
+                        ),
+                        "entry_point_wiring": f"Render <{_to_pascal(stem)}QuickFilterBar /> inside the main toolbar/header of {rel}.",
+                        "files_in_scope": [rel, sibling, f"tests/test_{_to_snake(stem)}_quick_filter.py"],
+                        "acceptance_criteria": [
+                            f"Filter & summary bar renders inside {rel}",
+                            "TypeScript check, Vite build, and Python smoke test pass",
+                        ],
+                        "touches_overlay": False,
+                    }
+                )
+            elif rel.startswith("core/") and rel.endswith(".py"):
+                sibling = f"{Path(rel).parent.as_posix()}/{_to_snake(stem)}_diagnostics.py"
+                if (root / sibling).exists():
+                    continue
+                slug = _slugify(f"{stem}-live-diagnostics-helper")
+                _try_accept(
+                    {
+                        "slug": slug,
+                        "track": "wiring_polish",
+                        "domain": "celestia" if any(k in rel.lower() for k in ("shade", "celestia", "ouroboros", "arena")) else "kiri_core",
+                        "priority": 7,
+                        "title": f"Add Live Snapshot Diagnostics Helper for {stem}",
+                        "problem_statement": f"{rel} ({loc} LOC) lacks a concise structured diagnostic summary helper for live status inspection.",
+                        "user_value": f"Exposes accurate runtime health/state counts from {stem} without bloating the parent module.",
+                        "proposed_architecture": (
+                            f"Add a lean diagnostic formatter in {sibling} (<=180 LOC) and invoke it via a thin <=25 LOC hook in {rel}."
+                        ),
+                        "entry_point_wiring": f"Call the diagnostic helper from {rel}'s status/snapshot method.",
+                        "files_in_scope": [rel, sibling, f"tests/test_{_to_snake(stem)}_diagnostics.py"],
+                        "acceptance_criteria": [
+                            f"{sibling} is invoked from live code inside {rel}",
+                            "Focused deterministic pytest suite passes",
+                        ],
+                        "touches_overlay": False,
+                    }
+                )
+
+    return results[:target_n]

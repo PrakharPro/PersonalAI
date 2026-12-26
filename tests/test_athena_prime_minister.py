@@ -1098,4 +1098,248 @@ def test_athena_4slot_continuous_sliding_pool_backfills_on_run_finish(tmp_path: 
     asyncio.run(_scenario())
 
 
+def test_frontier_scanner_debaits_blocked_islands_and_assigns_fresh_dossiers(tmp_path: Path) -> None:
+    from core.rsi.athena import build_summit_frontier_packet
+    from core.rsi.conveyor import detect_hallucinated_or_oversized_ui_spec
+
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "web" / "src" / "views").mkdir(parents=True, exist_ok=True)
+
+    # Create a large core/brain.py (2,020 LOC) + fresh untouched core/steward.py + fresh view
+    (tmp_path / "core" / "brain.py").write_text(
+        "\n".join(f"B_{i} = {i}" for i in range(2020)) + "\ndef raw_buffer(): pass\ndef fresh_unused_sym(): pass\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "core" / "steward.py").write_text(
+        "\n".join(f"S_{i} = {i}" for i in range(60)) + "\ndef steward_entry(): return 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "web" / "src" / "views" / "RunsView.tsx").write_text(
+        "\n".join(f"// line {i}" for i in range(50)) + "\nexport function RunsView() { return null; }\n",
+        encoding="utf-8",
+    )
+
+    health_map = {
+        "health_score": 45,
+        "monoliths": [{"path": "core/brain.py", "loc": 2022, "severity": "critical"}],
+        "island_candidates": [
+            {"symbol": "raw_buffer", "kind": "function", "file": "core/brain.py", "line": 2021},
+            {"symbol": "invalidate_context_cache", "kind": "function", "file": "core/brain.py", "line": 500},
+            {"symbol": "fresh_unused_sym", "kind": "function", "file": "core/brain.py", "line": 2022},
+        ],
+        "shortcut_collisions": [],
+        "route_collisions": [],
+    }
+    blocked_items = [
+        {"id": 57, "title": "Wire Island Symbol raw_buffer into Live Caller", "suggested_files": ["core/brain.py"]},
+        {"id": 58, "title": "Wire invalidate_context_cache into Live Chat Recall", "suggested_files": ["core/brain.py"]},
+    ]
+    recent_merged = [{"id": 85, "slug": "old-steward", "title": "Steward tweak", "diff_stat": "core/steward.py | 12 ++"}]
+
+    pkt = build_summit_frontier_packet(
+        tmp_path,
+        health_map=health_map,
+        blocked_items=blocked_items,
+        recent_merged=recent_merged,
+        theme_cursor=0,
+    )
+    island_syms = {c["symbol"] for c in pkt["debaited_health"]["unclaimed_island_candidates"]}
+    assert "raw_buffer" not in island_syms
+    assert "invalidate_context_cache" not in island_syms
+    assert "fresh_unused_sym" in island_syms
+
+    # Fresh untouched RunsView.tsx ranks before recently touched/blocked files
+    space_paths = [d["path"] for d in pkt["attendee_frontier_dossiers"]["space"]]
+    assert "web/src/views/RunsView.tsx" in space_paths
+    assert space_paths.index("web/src/views/RunsView.tsx") < space_paths.index("core/steward.py")
+
+    # Extraction phrasing "Create two new sub-modules ... extracted from core/brain.py" MUST NOT be rejected
+    extraction_prop = RSIProposal(
+        slug="split-brain",
+        title="Split Brain Helpers",
+        problem_statement="brain.py is too big",
+        user_value="Cleaner modules",
+        proposed_architecture="Create two new sub-modules core/b1.py and core/b2.py extracted from core/brain.py.",
+        files_in_scope=("core/brain.py", "core/b1.py", "core/b2.py", "tests/test_split_brain.py"),
+        acceptance_criteria=("Passes",),
+    )
+    assert detect_hallucinated_or_oversized_ui_spec(extraction_prop, tmp_path) is None
+
+    # Direct hallucination "Create core/brain.py with new logic" MUST still be rejected
+    direct_bad = RSIProposal(
+        slug="bad-create",
+        title="Bad Create",
+        problem_statement="Recreate brain",
+        user_value="None",
+        proposed_architecture="Create core/brain.py with new logic.",
+        files_in_scope=("core/brain.py", "tests/test_bad_create.py"),
+        acceptance_criteria=("Passes",),
+    )
+    bad_reason = detect_hallucinated_or_oversized_ui_spec(direct_bad, tmp_path)
+    assert bad_reason is not None and "hallucinated_create_existing" in bad_reason
+
+
+def test_cabinet_summit_dual_pass_retry_and_evergreen_fallback_never_starves_pool(tmp_path: Path) -> None:
+    mem = _make_memory(tmp_path)
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "web" / "src" / "views").mkdir(parents=True, exist_ok=True)
+
+    # Real 2,020-line monolith containing a 160-line extractable class for Evergreen fallback
+    class_methods = "\n".join(f"    def step_{i}(self, x: int) -> int:\n        return x + {i}" for i in range(85))
+    filler = "\n".join(f"PAD_{i} = {i}" for i in range(1860))
+    (tmp_path / "core" / "mega_engine.py").write_text(
+        f"{filler}\n\nclass GiantSubEngine:\n{class_methods}\n\n\ndef orphaned_alpha_hook(v: int) -> int:\n    return v + 1\n",
+        encoding="utf-8",
+    )
+    (tmp_path / "web" / "src" / "views" / "ExplorerView.tsx").write_text(
+        "\n".join(f"// line {i}" for i in range(45)) + "\nexport function ExplorerView() { return null; }\n",
+        encoding="utf-8",
+    )
+
+    # Part A: Pass 1 returns an already-resolved duplicate -> Pass 2 fires on next horizon theme and succeeds!
+    mem.upsert_rsi_backlog_item(
+        fingerprint="fp_old_dup",
+        title="Existing Resolved Widget",
+        problem_statement="Done",
+        source="athena_chancellery",
+        priority=8,
+        suggested_files=["web/src/views/ExplorerView.tsx"],
+    )
+    mem.update_rsi_backlog_item(1, status="resolved")
+
+    calls: list[str] = []
+
+    def _pass1_dup_pass2_fresh(context: dict[str, Any], **_kw: Any) -> dict[str, Any]:
+        calls.append(str(context["product_horizon_theme"]["id"]))
+        if len(calls) == 1:
+            return {
+                "pitches": [
+                    {
+                        "speaker_id": "space",
+                        "speaker_name": "Asmoday",
+                        "pitch_dialogue": "Duplicate widget",
+                        "verdict": "APPROVED",
+                        "score": 8.0,
+                        "blueprint": {
+                            "slug": "existing-resolved-widget",
+                            "title": "Existing Resolved Widget",
+                            "problem_statement": "Dup",
+                            "user_value": "Dup",
+                            "proposed_architecture": "Edit ExplorerView.tsx",
+                            "files_in_scope": ["web/src/views/ExplorerView.tsx", "tests/test_dup_w.py"],
+                        },
+                    }
+                ]
+            }
+        return {
+            "pitches": [
+                {
+                    "speaker_id": "reason",
+                    "speaker_name": "Logos",
+                    "pitch_dialogue": "Split GiantSubEngine out cleanly.",
+                    "track": "monolith_split",
+                    "verdict": "APPROVED",
+                    "score": 8.9,
+                    "blueprint": {
+                        "slug": "extract-giant-sub-engine",
+                        "track": "monolith_split",
+                        "title": "Extract GiantSubEngine from mega_engine Monolith",
+                        "problem_statement": "mega_engine.py embeds GiantSubEngine inline.",
+                        "user_value": "Shrinks mega_engine.py by ~170 LOC.",
+                        "proposed_architecture": "Move GiantSubEngine into core/giant_sub_engine.py and re-export in core/mega_engine.py.",
+                        "entry_point_wiring": "Re-export GiantSubEngine from core/mega_engine.py.",
+                        "files_in_scope": ["core/mega_engine.py", "core/giant_sub_engine.py", "tests/test_extract_giant_sub.py"],
+                    },
+                }
+            ]
+        }
+
+    runner_a = UpgradeCabinetSummitRunner(
+        repo_root=tmp_path,
+        memory=mem,
+        summits_path=tmp_path / "summits_a.jsonl",
+        summit_runner=_pass1_dup_pass2_fresh,
+    )
+    res_a = asyncio.run(runner_a.convene_summit(high_watermark=8, max_new_per_summit=4, theme_cursor=0))
+    assert len(calls) == 2
+    assert calls[0] != calls[1]
+    assert res_a["stocked"] == 1
+    assert res_a["next_theme_cursor"] == 2
+
+    # Part B: Fresh empty DB where LLM returns 0 pitches on BOTH passes -> Evergreen Synthesizer guarantees stocked >= 2!
+    mem_b = _make_memory(tmp_path / "b")
+    runner_b = UpgradeCabinetSummitRunner(
+        repo_root=tmp_path,
+        memory=mem_b,
+        summits_path=tmp_path / "summits_b.jsonl",
+        summit_runner=lambda **_kw: {"pitches": []},
+    )
+    res_b = asyncio.run(runner_b.convene_summit(high_watermark=8, max_new_per_summit=4, theme_cursor=1))
+    assert res_b["ok"] is True
+    assert res_b["evergreen_synthesized_count"] >= 2
+    assert res_b["stocked"] >= 2
+    assert len(mem_b.list_rsi_backlog(status="open")) >= 2
+
+
+def test_chancellery_lookahead_open_buffer_prefetches_while_slots_running(tmp_path: Path) -> None:
+    mem = _make_memory(tmp_path)
+    bus = EventBus()
+    for i in range(5):
+        it = mem.upsert_rsi_backlog_item(
+            fingerprint=f"fp_ip_{i}",
+            title=f"In Progress Item {i}",
+            problem_statement="Running",
+            source="athena_chancellery",
+            priority=8,
+            suggested_files=[f"core/mod_{i}.py"],
+        )
+        mem.update_rsi_backlog_item(it["id"], status="in_progress")
+    # Only 1 open item ready on deck (< low_watermark 6) even though 5 are in_progress!
+    p_open = tmp_path / "core" / "ready_one.py"
+    p_open.parent.mkdir(parents=True, exist_ok=True)
+    p_open.write_text("X = 1\n", encoding="utf-8")
+    mem.upsert_rsi_backlog_item(
+        fingerprint="fp_open_1",
+        title="Ready On Deck Item",
+        problem_statement="Ready",
+        source="athena_chancellery",
+        priority=8,
+        suggested_files=["core/ready_one.py"],
+    )
+
+    summit_called = [0]
+
+    def _mock_summit(**_kw: Any) -> dict[str, Any]:
+        summit_called[0] += 1
+        return {"pitches": []}
+
+    runner = UpgradeCabinetSummitRunner(
+        repo_root=tmp_path,
+        memory=mem,
+        summits_path=tmp_path / "summits_lh.jsonl",
+        summit_runner=_mock_summit,
+    )
+    pm = AthenaChancelleryDaemon(
+        repo_root=tmp_path,
+        memory=mem,
+        orchestrator=None,
+        bus=bus,
+        config=AthenaChancelleryConfig(enabled=True, auto_summit=True, auto_drain=False, low_watermark=6, high_watermark=12),
+        state_path=tmp_path / "athena_lh.json",
+        summit_runner=runner,
+    )
+
+    async def _run() -> dict[str, Any]:
+        out = await pm.tick_chancellery()
+        # Let background summit task complete
+        if pm._bg_tasks:
+            await asyncio.gather(*list(pm._bg_tasks), return_exceptions=True)
+        return out
+
+    tick_res = asyncio.run(_run())
+    assert tick_res.get("summit_spawned") is True
+    assert summit_called[0] >= 1
+
+
+
 

@@ -16,6 +16,11 @@ from core.rsi.athena.codebase_map import (
     scan_codebase_health,
 )
 from core.rsi.athena.failure_diagnosis import diagnose_rsi_failure
+from core.rsi.athena.frontier_scanner import (
+    PRODUCT_HORIZON_THEMES,
+    build_summit_frontier_packet,
+    synthesize_evergreen_blueprints,
+)
 from core.rsi.athena.preflight import (
     compile_athena_contract,
     format_athena_contract_for_prompt,
@@ -42,10 +47,12 @@ __all__ = [
     "CABINET_ATTENDEES",
     "PRReviewConfig",
     "PRReviewVerdict",
+    "PRODUCT_HORIZON_THEMES",
     "UpgradeCabinetSummitRunner",
     "VALID_ENGINEERING_TRACKS",
     "build_athena_review_repair_prompt",
     "build_athena_routes",
+    "build_summit_frontier_packet",
     "classify_engineering_track",
     "compile_athena_contract",
     "compute_track_quotas",
@@ -56,4 +63,5 @@ __all__ = [
     "inspect_diff_engineering_gates",
     "is_athena_entity_id",
     "scan_codebase_health",
+    "synthesize_evergreen_blueprints",
 ]

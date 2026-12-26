@@ -73,15 +73,15 @@ class AthenaChancelleryConfig:
     enabled: bool = False
     auto_summit: bool = True
     auto_drain: bool = True
-    low_watermark: int = 4
-    high_watermark: int = 10
+    low_watermark: int = 6
+    high_watermark: int = 12
     max_parallel_per_wave: int = 4
     max_frontend_per_wave: int = 1
     max_merges_before_hotswap: int = 4
     post_run_topup_delay_s: float = 2.0
     max_item_strikes: int = 2
     max_consecutive_failed_waves: int = 3
-    summit_check_interval_s: float = 90.0
+    summit_check_interval_s: float = 45.0
     post_wave_settle_s: float = 8.0
     boot_resume_delay_s: float = 8.0
     min_review_score: float = 7.5
@@ -188,6 +188,9 @@ class AthenaChancelleryDaemon:
         self._drainer_busy: bool = False
         self._topup_scheduled: bool = False
         self._sliding_pool_migrated: bool = False
+        self._evergreen_buffer_migrated: bool = False
+        self.horizon_theme_cursor: int = 0
+        self.consecutive_empty_summits: int = 0
         self._summit_lock = asyncio.Lock()
         self._drain_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
@@ -272,7 +275,18 @@ class AthenaChancelleryDaemon:
         else:
             self._sliding_pool_migrated = True
 
+        if not bool(raw.get("evergreen_buffer_migrated", False)):
+            if self.config.low_watermark <= 4 and self.config.high_watermark <= 10:
+                self.config.low_watermark = 6
+                self.config.high_watermark = 12
+                self.config.summit_check_interval_s = 45.0
+            self._evergreen_buffer_migrated = True
+        else:
+            self._evergreen_buffer_migrated = True
+
         stats = raw.get("stats") if isinstance(raw.get("stats"), Mapping) else {}
+        self.horizon_theme_cursor = int(stats.get("horizon_theme_cursor") or 0)
+        self.consecutive_empty_summits = int(stats.get("consecutive_empty_summits") or 0)
         self.summits_convened_total = int(stats.get("summits_convened_total") or 0)
         self.blueprints_approved_total = int(stats.get("blueprints_approved_total") or 0)
         self.waves_launched_total = int(stats.get("waves_launched_total") or 0)
@@ -302,8 +316,11 @@ class AthenaChancelleryDaemon:
             "name": "Athena",
             "title": "Prime Minister of Celestia",
             "sliding_pool_migrated": True,
+            "evergreen_buffer_migrated": True,
             "config": self.config.to_dict(),
             "stats": {
+                "horizon_theme_cursor": self.horizon_theme_cursor,
+                "consecutive_empty_summits": self.consecutive_empty_summits,
                 "summits_convened_total": self.summits_convened_total,
                 "blueprints_approved_total": self.blueprints_approved_total,
                 "waves_launched_total": self.waves_launched_total,
@@ -456,6 +473,7 @@ class AthenaChancelleryDaemon:
         }
         self.directives.insert(0, entry)
         self.directives = self.directives[:20]
+        self.consecutive_empty_summits = 0
         self._persist_state()
         self._emit("athena.directive.updated", {"directives": self.directives})
         return entry
@@ -745,17 +763,27 @@ class AthenaChancelleryDaemon:
             if (self.memory is not None and hasattr(self.memory, "list_rsi_backlog"))
             else []
         )
-        active_count = len(open_items) + len(in_prog_items)
+        ready_open = len(open_items)
         now_m = time.monotonic()
+        eff_interval = (
+            self.config.summit_check_interval_s
+            if self.consecutive_empty_summits == 0
+            else min(300.0, 30.0 * (2 ** min(3, self.consecutive_empty_summits)))
+        )
+        urgent_empty = ready_open == 0 and (
+            self._last_summit_mono == 0.0
+            or (now_m - self._last_summit_mono) >= (15.0 if self.consecutive_empty_summits == 0 else eff_interval)
+        )
+        below_low = ready_open < self.config.low_watermark and (
+            self._last_summit_mono == 0.0 or (now_m - self._last_summit_mono) >= eff_interval
+        )
+        below_high_periodic = ready_open < self.config.high_watermark and (
+            (now_m - self._last_summit_mono) >= max(eff_interval, self.config.summit_check_interval_s)
+        )
         need_summit = (
             self.config.auto_summit
             and not self._summit_busy
-            and active_count < self.config.high_watermark
-            and (
-                active_count < self.config.low_watermark
-                or self._last_summit_mono == 0.0
-                or (now_m - self._last_summit_mono) >= self.config.summit_check_interval_s
-            )
+            and (urgent_empty or below_low or below_high_periodic)
         )
         if need_summit:
             out["summit_spawned"] = True
@@ -779,6 +807,8 @@ class AthenaChancelleryDaemon:
         if self._summit_lock.locked():
             return {"ok": True, "skipped": True, "reason": "summit_in_progress"}
 
+        if force:
+            self.consecutive_empty_summits = 0
         async with self._summit_lock:
             self._summit_busy = True
             self._last_summit_mono = time.monotonic()
@@ -786,20 +816,32 @@ class AthenaChancelleryDaemon:
             try:
                 res = await self.summit_runner.convene_summit(
                     high_watermark=self.config.high_watermark,
+                    max_new_per_summit=6,
                     track_weights=self.config.track_weights,
                     directives=self.directives,
                     recent_pr_reviews=self.pr_reviews,
                     user_pitch=user_pitch,
                     trigger=trigger,
+                    theme_cursor=self.horizon_theme_cursor,
                     now_utc=self._now_utc(),
                 )
+                if "next_theme_cursor" in res:
+                    self.horizon_theme_cursor = int(res["next_theme_cursor"])
+                else:
+                    self.horizon_theme_cursor += 1
                 stocked = int(res.get("stocked") or 0)
+                if stocked > 0:
+                    self.consecutive_empty_summits = 0
+                elif not res.get("skipped"):
+                    self.consecutive_empty_summits += 1
                 if res.get("summit"):
                     self.summits_convened_total += 1
                     self.last_summit_at = _now_iso(self._now_utc())
                     summ = res["summit"]
+                    synth_cnt = int(summ.get("evergreen_synthesized_count") or 0)
+                    synth_note = f" ({synth_cnt} evergreen)" if synth_cnt > 0 else ""
                     self.last_summit_summary = (
-                        f"Cabinet Summit: {summ.get('approved_count', stocked)} approved, "
+                        f"Cabinet Summit: {summ.get('approved_count', stocked)} approved{synth_note}, "
                         f"{summ.get('deferred_count', 0)} deferred, {summ.get('rejected_count', 0)} rejected."
                     )
                 elif res.get("skipped"):
@@ -820,7 +862,8 @@ class AthenaChancelleryDaemon:
                 self._persist_state()
                 self._emit("athena.summit.completed", {**res, "summary": self.last_summit_summary})
                 if stocked > 0 and self.is_auto_drain_active():
-                    self._wake_event.set()
+                    self._signal_wake()
+                    self._spawn_bg(self.drain_next_wave(force=False), name="athena.post_summit_fill")
                 return res
             finally:
                 self._summit_busy = False
@@ -1177,6 +1220,7 @@ class AthenaChancelleryDaemon:
             self.upgrades_merged_total += 1
             self.consecutive_failed_runs = 0
             self.consecutive_failed_waves = 0
+            self.consecutive_empty_summits = 0
             self._health_cache = None  # invalidate codebase map after merge
             if bid is not None:
                 if bid in self._active_wave_backlog_ids:
