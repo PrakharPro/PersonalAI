@@ -19,6 +19,7 @@ from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from core.cognition import compute_escalator, failure_autopsy
 from core.cognition.belief_ledger_synapse import BeliefLedgerSynapse
+from core.reasoner import failure_aware_reasoner
 from core.synapses.celestia_reasoner_cognition_synapse import CelestiaReasonerCognitionSynapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -219,6 +220,11 @@ def resolve_compute_plan(
     branches: int | None = None,
     depth: int | None = None,
     verify_code: bool | None = None,
+    avoidance_rules: Sequence[failure_autopsy.AvoidanceRule | Mapping[str, Any]] | None = None,
+    tool_errors: Sequence[Mapping[str, Any] | str] | None = None,
+    autopsy_engine: failure_autopsy.FailureAutopsyEngine | None = None,
+    mark_rules_injected: bool = False,
+    problem: str = "",
 ) -> dict[str, Any]:
     """Resolve effective branch/depth/verify plan from explicit args or RoutingTelemetryEngine recommendation."""
     rec = route_recommendation if isinstance(route_recommendation, Mapping) else {}
@@ -242,12 +248,24 @@ def resolve_compute_plan(
     raw_b = params.get("branches", def_b) if branches is None else branches
     raw_d = params.get("depth", def_d) if depth is None else depth
     raw_v = params.get("verify_code", def_v) if verify_code is None else verify_code
-    return {
+    plan = {
         "gear": eff_gear,
         "branches": max(2, min(4, int(raw_b))),
         "depth": max(1, min(3, int(raw_d))),
         "verify_code": bool(raw_v),
     }
+    return failure_aware_reasoner.apply_avoidance_rules_to_compute_plan(
+        plan,
+        avoidance_rules=avoidance_rules,
+        tool_errors=tool_errors,
+        autopsy_engine=autopsy_engine,
+        mark_rules_injected=mark_rules_injected,
+        problem=problem,
+        explicit_gear=compute_gear,
+        explicit_branches=branches,
+        explicit_depth=depth,
+        explicit_verify_code=verify_code,
+    )
 
 
 class CelestiaReasoner:
@@ -345,10 +363,8 @@ class CelestiaReasoner:
             escalator=escalator if escalator is not None else self._escalator,
             record_voi=record_voi,
         )
-        eff_compute_gear = compute_gear
         eff_route_rec = route_recommendation
         if compute_gear is None and route_recommendation is None and str(problem or "").strip():
-            eff_compute_gear = cognition.gear
             eff_route_rec = {
                 "compute_escalation": {
                     "gear": cognition.gear,
@@ -356,16 +372,15 @@ class CelestiaReasoner:
                 }
             }
         plan = resolve_compute_plan(
-            compute_gear=eff_compute_gear,
+            compute_gear=compute_gear,
             route_recommendation=eff_route_rec,
             branches=branches,
             depth=depth,
             verify_code=verify_code,
-        )
-        autopsy = failure_autopsy.analyze_and_score_rules(
             tool_errors=pending_errors,
-            engine=self._autopsy,
-            mark_injected=mark_rules_injected,
+            autopsy_engine=self._autopsy,
+            mark_rules_injected=mark_rules_injected,
+            problem=str(problem or ""),
         )
         belief_ledger = self._belief_ledger
         eff_topic = str(problem or f"compute_plan:{plan['gear']}").strip()
@@ -396,9 +411,6 @@ class CelestiaReasoner:
                 record_evidence=False,
             )
             ast_edges.extend(reg["edges"])
-        plan["avoidance_rules"] = autopsy["active_rules"]
-        plan["pruned_rules"] = autopsy["pruned_rules"]
-        plan["avoidance_prompt_block"] = autopsy["prompt_block"]
         plan["ast_belief_edges"] = ast_edges
         plan["entropy"] = cognition.entropy
         plan["adjusted_draft"] = cognition.adjusted_draft
