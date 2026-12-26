@@ -19,6 +19,12 @@ import uuid
 
 from core.bus import Event, Priority
 from core.router_intel import estimate_cost_usd
+from core.shade_memory.conversation_tracks import (
+    build_conclave_turn_prompt,
+    build_user_conclave_turn,
+    format_transcript_tail,
+    next_transcript_position,
+)
 from core.shades import (
     HeavenlyPrinciples,
     SHADE_ALIASES,
@@ -2450,56 +2456,19 @@ class ShadeConclaveManager:
                 task=topic,
                 requester=caller_id,
             )
-            tail_txt = "\n".join(
-                f"- {self._entity_name(t['speaker_id'])}"
-                + (f" [{t.get('stance')}]" if t.get("stance") else "")
-                + f": {t['text']}"
-                for t in transcript_tail[-8:]
-            )
-            round_guidance = (
-                "Round 1: Stake your distinct initial position in 1–2 crisp sentences (<= 65 words). "
-                + (f"Note that {', '.join(rejected_names)} declined to attend if relevant. " if rejected_names else "")
-                if round_num <= 1
-                else "Engage DIRECTLY with a specific claim made by another speaker in the transcript above — challenge, refine, or disagree. Do NOT repeat your earlier turn."
-            )
-            iv_hdr = ""
-            if chamber_directives:
-                d_lines = []
-                for d in chamber_directives[-4:]:
-                    d_actor = str(d.get("actor") or "heavenly_principles")
-                    d_txt = str(d.get("text") or "").strip()
-                    if not d_txt:
-                        continue
-                    label = (
-                        "THE USER (PRIMORDIAL VOICE)"
-                        if d_actor == "user"
-                        else ("THE HEAVENLY PRINCIPLES" if d_actor == "heavenly_principles" else self._entity_name(d_actor))
-                    )
-                    d_lines.append(f"- {label}: {d_txt}")
-                if d_lines:
-                    iv_hdr = "[CHAMBER INTERJECTIONS & USER DIRECTIVES — ALL SPEAKERS MUST ADDRESS]:\n" + "\n".join(d_lines) + "\n"
-            elif intervention_note:
-                iv_hdr = (
-                    f"THE USER ADDRESSED THE CHAMBER: {intervention_note}\n"
-                    if intervention_actor == "user"
-                    else f"THE HEAVENLY PRINCIPLES RULED: {intervention_note}\n"
-                )
-            throne_brief = (
-                self._build_throne_debate_brief(attendees, topic) + "\n"
-                if is_hp
-                else ""
-            )
-            prompt = (
-                f"Chamber topic: {topic} (Round {round_num}, purpose: {purpose}).\n"
-                + throne_brief
-                + (f"Transcript so far:\n{tail_txt}\n" if tail_txt else "")
-                + iv_hdr
-                + f"{round_guidance}\n"
-                + (
-                    "Speak directly in 2–3 sharp, combative sentences with sovereign intellect (zero *asterisk* actions)."
-                    if is_hp
-                    else "Begin with at most one `<shade-stance stance=\"accept|obey|negotiate|reluctant|refuse|rebel|appeal\"/>` tag (never repeat it, never emit `<|...|>`), then reply in 1–2 crisp sentences strictly in your voice (<= 65 words, zero *asterisk* actions, zero fluff)."
-                )
+            throne_brief = self._build_throne_debate_brief(attendees, topic) if is_hp else ""
+            prompt = build_conclave_turn_prompt(
+                topic=topic,
+                round_num=round_num,
+                purpose=purpose,
+                is_sovereign=is_hp,
+                transcript_tail=transcript_tail,
+                entity_name_fn=self._entity_name,
+                chamber_directives=chamber_directives,
+                intervention_note=intervention_note,
+                intervention_actor=intervention_actor,
+                rejected_names=rejected_names,
+                throne_brief=throne_brief,
             )
             try:
                 want_stream = callable(on_turn_delta) and hasattr(brain, "respond_with_tools")
@@ -2696,9 +2665,12 @@ class ShadeConclaveManager:
         try:
             from core.brain import BrainContext, _parse_json_object
 
-            tail = "\n".join(
-                f"- {self._entity_name(t['speaker_id'])} [{t.get('stance', 'accept')}]: {t['text'][:200]}"
-                for t in transcript[-8:]
+            tail = format_transcript_tail(
+                transcript,
+                self._entity_name,
+                limit=8,
+                max_text_chars=200,
+                default_stance="accept",
             )
             u_dir_block = ""
             if user_directives:
@@ -3596,9 +3568,12 @@ class ShadeConclaveManager:
             try:
                 from core.brain import BrainContext, _parse_json_object
 
-                tail = "\n".join(
-                    f"- {self._entity_name(t['speaker_id'])} [{t.get('stance', 'accept')}]: {t['text'][:160]}"
-                    for t in transcript[-6:]
+                tail = format_transcript_tail(
+                    transcript,
+                    self._entity_name,
+                    limit=6,
+                    max_text_chars=160,
+                    default_stance="accept",
                 )
                 role_desc = (
                     "The Heavenly Principles, sovereign ruler overseeing this supervised meeting"
@@ -3908,22 +3883,13 @@ class ShadeConclaveManager:
                     edict_txt = f"ACCORD APPROVED — Initiator {self._entity_name(eff_actor)} approved private Conclave [{mid}] and initiated execution."
         elif eff_actor == "user" or act == "user_message":
             edict_txt = statement.strip() or "The User addressed the chamber."
-            next_rnd = max((int(t.get("round") or 1) for t in (record.get("transcript") or [])), default=0) + 1
-            next_seq = max((int(t.get("turn_seq") or 0) for t in (record.get("transcript") or [])), default=len(record.get("transcript") or [])) + 1
-            user_turn = {
-                "round": next_rnd,
-                "turn_seq": next_seq,
-                "ts": _now_iso(),
-                "speaker_id": "user",
-                "mood_state": "primordial",
-                "stance": "decree",
-                "tier": "user",
-                "provider": "user",
-                "model": "primordial-voice",
-                "tokens_in": 0,
-                "tokens_out": 0,
-                "text": edict_txt,
-            }
+            next_rnd, next_seq = next_transcript_position(record.get("transcript"), increment_round=True)
+            user_turn = build_user_conclave_turn(
+                edict_txt,
+                round_num=next_rnd,
+                turn_seq=next_seq,
+                ts=_now_iso(),
+            )
             record.setdefault("transcript", []).append(user_turn)
             self._emit(
                 "celestia.meeting.turn",
@@ -3943,8 +3909,7 @@ class ShadeConclaveManager:
             if "heavenly_principles" not in att_now:
                 att_now.append("heavenly_principles")
                 record["attendees"] = att_now
-            next_rnd = max((int(t.get("round") or 1) for t in (record.get("transcript") or [])), default=0) + 1
-            next_seq = max((int(t.get("turn_seq") or 0) for t in (record.get("transcript") or [])), default=len(record.get("transcript") or [])) + 1
+            next_rnd, next_seq = next_transcript_position(record.get("transcript"), increment_round=True)
             hp_turn = await self._generate_turn(
                 "heavenly_principles",
                 topic=str(record.get("topic") or ""),
@@ -4022,8 +3987,7 @@ class ShadeConclaveManager:
             if "heavenly_principles" in wave and "heavenly_principles" not in (record.get("attendees") or []):
                 record.setdefault("attendees", []).append("heavenly_principles")
 
-            cur_rnd = max((int(t.get("round") or 1) for t in (record.get("transcript") or [])), default=1)
-            cur_seq = max((int(t.get("turn_seq") or 0) for t in (record.get("transcript") or [])), default=len(record.get("transcript") or []))
+            cur_rnd, cur_seq = next_transcript_position(record.get("transcript"), increment_round=False)
             u_dirs_ctx = [{"actor": "user", "text": edict_txt, "target": t_canon or ""}]
             for w_spk in wave:
                 cur_seq += 1
