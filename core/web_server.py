@@ -33,6 +33,7 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from core.bus import Event, Priority
 from core.providers import list_provider_catalog
+from core.telemetry_router import build_telemetry_handlers
 from core.rsi.config import assert_git_repo_root, is_forbidden_secret_path, sanitize_rsi_text
 from core.tools.approval_cards import build_approval_card
 from core.tools.policy import normalize_trust_mode
@@ -7114,49 +7115,6 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
 
-    # --- Routing & Cost Telemetry ---
-    async def api_telemetry_analytics(request: Request) -> JSONResponse:
-        tel = _resolve_telemetry_engine(wctx)
-        if tel is None:
-            return JSONResponse(
-                {
-                    "ok": True,
-                    "available": False,
-                    "analytics": {
-                        "total_turns": 0,
-                        "total_cost_usd": 0.0,
-                        "total_input_tokens": 0,
-                        "total_cached_tokens": 0,
-                        "total_output_tokens": 0,
-                        "cache_hit_rate": 0.0,
-                        "avg_ttft_ms": 0.0,
-                        "avg_total_ms": 0.0,
-                        "success_rate": 1.0,
-                        "by_provider": [],
-                        "by_task_kind": [],
-                        "recent_turns": [],
-                    },
-                }
-            )
-        hours = _safe_float_param(
-            request.query_params.get("hours"),
-            default=168.0,
-            min_value=1.0,
-            max_value=24.0 * 365,
-        )
-        analytics = await asyncio.to_thread(tel.get_analytics, hours=hours)
-        return JSONResponse({"ok": True, "available": True, "analytics": _to_jsonable(analytics)})
-
-    async def api_telemetry_recommend(request: Request) -> JSONResponse:
-        tel = _resolve_telemetry_engine(wctx)
-        if tel is None:
-            return JSONResponse({"ok": False, "error": "RoutingTelemetryEngine unavailable"}, status_code=503)
-        body = await _json_body(request)
-        text = str(body.get("text") or body.get("prompt") or "").strip()
-        avail = body.get("available_providers") if isinstance(body.get("available_providers"), list) else None
-        rec = await asyncio.to_thread(tel.recommend_route, text, available_providers=avail)
-        return JSONResponse({"ok": True, "recommendation": _to_jsonable(rec)})
-
     # --- Remote Bridge & Mobile Companion PWA ---
     async def api_remote_info(request: Request) -> JSONResponse:
         rb = _resolve_remote_bridge(wctx)
@@ -9451,25 +9409,6 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse(res, status_code=404)
         return JSONResponse(res)
 
-    async def api_token_savings_get(_request: Request) -> JSONResponse:
-        opt = _get_token_optimizer(wctx)
-        if opt is None:
-            return JSONResponse({"ok": False, "error": "TokenOptimizer unavailable"}, status_code=503)
-        return JSONResponse({"ok": True, "stats": _to_jsonable(opt.get_stats())})
-
-    async def api_token_savings_patch(request: Request) -> JSONResponse:
-        opt = _get_token_optimizer(wctx)
-        if opt is None:
-            return JSONResponse({"ok": False, "error": "TokenOptimizer unavailable"}, status_code=503)
-        body = await _json_body(request)
-        stats = opt.configure(
-            enabled=body.get("enabled") if "enabled" in body else None,
-            prefer_cheapest_for_easy=body.get("prefer_cheapest_for_easy") if "prefer_cheapest_for_easy" in body else None,
-            dynamic_schema_pruning=body.get("dynamic_schema_pruning") if "dynamic_schema_pruning" in body else None,
-            tool_output_compression=body.get("tool_output_compression") if "tool_output_compression" in body else None,
-        )
-        return JSONResponse({"ok": True, "stats": _to_jsonable(stats)})
-
     async def api_rsi_conveyor_get(_request: Request) -> JSONResponse:
         conv = getattr(wctx.state, "architect_conveyor", None) if wctx.state is not None else None
         if conv is None or not hasattr(conv, "get_status"):
@@ -9539,6 +9478,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         st = await asyncio.to_thread(conv.get_status)
         code = 200 if res.get("ok") else 400
         return JSONResponse({"ok": bool(res.get("ok")), "result": _to_jsonable(res), "conveyor": _to_jsonable(st)}, status_code=code)
+
+    telemetry_handlers = build_telemetry_handlers(
+        wctx,
+        resolve_telemetry_engine=_resolve_telemetry_engine,
+        get_token_optimizer=_get_token_optimizer,
+        to_jsonable=_to_jsonable,
+        json_body=_json_body,
+        safe_float_param=_safe_float_param,
+    )
 
     routes: list[Any] = [
         Route("/api/health", api_health, methods=["GET"]),
@@ -9618,8 +9566,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/plans/{plan_id}", api_plan_item, methods=["GET", "DELETE"]),
         Route("/api/plans/{plan_id}/execute", api_plan_execute, methods=["POST"]),
         Route("/api/plans/{plan_id}/tasks/{task_id}/action", api_plan_task_action, methods=["POST"]),
-        Route("/api/telemetry/analytics", api_telemetry_analytics, methods=["GET"]),
-        Route("/api/telemetry/recommend", api_telemetry_recommend, methods=["POST"]),
+        Route("/api/telemetry/analytics", telemetry_handlers["analytics"], methods=["GET"]),
+        Route("/api/telemetry/recommend", telemetry_handlers["recommend"], methods=["POST"]),
+        Route("/api/telemetry/token-savings", telemetry_handlers["token_savings"], methods=["GET", "PATCH"]),
         Route("/api/remote/info", api_remote_info, methods=["GET"]),
         Route("/api/remote/config", api_remote_config, methods=["POST"]),
         Route("/api/remote/notify", api_remote_notify, methods=["POST"]),
@@ -9686,8 +9635,6 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/celestia/audit", api_celestia_audit, methods=["GET"]),
         Route("/api/celestia/jobs", api_celestia_jobs, methods=["GET"]),
         Route("/api/celestia/jobs/{run_id}/cancel", api_celestia_job_cancel, methods=["POST"]),
-        Route("/api/telemetry/token-savings", api_token_savings_get, methods=["GET"]),
-        Route("/api/telemetry/token-savings", api_token_savings_patch, methods=["PATCH"]),
         Route("/api/steward/status", api_steward_status, methods=["GET"]),
         Route("/api/steward/config", api_steward_config, methods=["PATCH"]),
         Route("/api/steward/sweep", api_steward_sweep, methods=["POST"]),
