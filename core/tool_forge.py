@@ -18,6 +18,7 @@ from typing import Any, Mapping, Sequence
 
 from core.bus import Event, Priority
 from core.tools import forge_bench
+from core.tools.evolution import executable_compiler
 from core.tools.registry import (
     ToolContext,
     ToolRegistry,
@@ -421,8 +422,10 @@ class ToolForge:
         name: str,
         description: str,
         parameters: Mapping[str, Any] | None,
-        code: str,
+        code: str = "",
         *,
+        skill_spec: Mapping[str, Any] | None = None,
+        workspace_root: Path | None = None,
         test_code: str = "",
         test_cases: Sequence[Mapping[str, Any]] | None = None,
         verify_behavior: bool = True,
@@ -436,7 +439,19 @@ class ToolForge:
                 "stage": "validate",
                 "error": f"Invalid tool name {name!r}; must match ^[a-z][a-z0-9_]{{1,48}}$.",
             }
-        ok_ast, ast_err = _validate_tool_source(code)
+        compiler_mode = "raw_python"
+        raw_code = str(code or "")
+        raw_params: Mapping[str, Any] | None = parameters if isinstance(parameters, Mapping) else None
+        if skill_spec is not None and not raw_code.strip():
+            ok_cmp, compiled_src, compiled_params, compiler_mode, cmp_err = executable_compiler.compile_skill_spec(
+                name, description, code=raw_code, skill_spec=skill_spec, parameters=raw_params,
+            )
+            if not ok_cmp:
+                return {"ok": False, "stage": "compile", "error": cmp_err, "compiler_mode": compiler_mode}
+            raw_code = compiled_src
+            if raw_params is None:
+                raw_params = compiled_params
+        ok_ast, ast_err = _validate_tool_source(raw_code)
         if not ok_ast:
             return {"ok": False, "stage": "syntax", "error": ast_err}
 
@@ -444,22 +459,33 @@ class ToolForge:
         if not reg_name.startswith("forged_"):
             reg_name = f"forged_{slug}"
         eff_tier = _parse_tier(tier)
-        eff_params = normalize_openai_schema(parameters if isinstance(parameters, Mapping) else {"type": "object", "properties": {}})
+        eff_params = normalize_openai_schema(raw_params if isinstance(raw_params, Mapping) else {"type": "object", "properties": {}})
         eff_desc = str(description or f"Forged tool {reg_name}").strip()
 
         bench: dict[str, Any] | None = None
         if verify_behavior:
-            bench = forge_bench.verify_forged_tool(code, parameters=eff_params, test_cases=test_cases)
-            if not bench.get("ok"):
+            compiled = executable_compiler.compile_and_verify_skill(
+                reg_name,
+                eff_desc,
+                code=raw_code,
+                skill_spec=skill_spec,
+                parameters=eff_params,
+                test_cases=test_cases,
+                workspace_root=workspace_root,
+            )
+            bench = compiled.get("forge_bench")
+            if not compiled.get("ok"):
                 return {
                     "ok": False,
-                    "stage": "forge_bench",
-                    "error": str(bench.get("reason") or "Behavioral verification failed."),
-                    "stdout": str(bench.get("stdout") or ""),
-                    "stderr": str(bench.get("stderr") or ""),
-                    "results": list(bench.get("results") or ()),
+                    "stage": str(compiled.get("stage") or "forge_bench"),
+                    "error": str(compiled.get("reason") or "Behavioral verification failed."),
+                    "stdout": str(compiled.get("stdout") or ""),
+                    "stderr": str(compiled.get("stderr") or ""),
+                    "results": list(compiled.get("results") or ()),
                     "forge_bench": bench,
+                    "compiler_mode": str(compiled.get("compiler_mode") or compiler_mode),
                 }
+            compiler_mode = str(compiled.get("compiler_mode") or compiler_mode)
 
         with self._lock:
             if not overwrite and slug in self._meta:
@@ -474,7 +500,7 @@ class ToolForge:
                 description=eff_desc,
                 parameters=eff_params,
                 tier=eff_tier,
-                user_code=code,
+                user_code=raw_code,
             )
             mod_path.write_text(full_source, encoding="utf-8")
 
@@ -525,7 +551,12 @@ class ToolForge:
             self._meta[slug] = meta
             self._save_metadata_unlocked()
             self._emit_updated("forged", meta)
-            out: dict[str, Any] = {"ok": True, "tool": dict(meta), "test_output": stdout}
+            out: dict[str, Any] = {
+                "ok": True,
+                "tool": dict(meta),
+                "test_output": stdout,
+                "compiler_mode": compiler_mode,
+            }
             if bench is not None:
                 out["forge_bench"] = bench
             return out
@@ -637,38 +668,46 @@ def register_forge_tools(registry: ToolRegistry, forge: ToolForge | None = None)
         if ctx.bus is not None and eng._bus is None:
             eng.bind_bus(ctx.bus)
         code = str(args.get("code") or "")
+        skill_spec = args.get("skill_spec") if isinstance(args.get("skill_spec"), Mapping) else None
         params = args.get("parameters") if isinstance(args.get("parameters"), Mapping) else None
         raw_cases = args.get("test_cases") if isinstance(args.get("test_cases"), list) else None
         ws_root = Path(ctx.active_workspace_path) if getattr(ctx, "active_workspace_path", None) else None
-        bench = await asyncio.to_thread(
-            forge_bench.verify_forged_tool,
-            code,
+        compiled = await asyncio.to_thread(
+            executable_compiler.compile_and_verify_skill,
+            str(args.get("name") or ""),
+            str(args.get("description") or ""),
+            code=code,
+            skill_spec=skill_spec,
             parameters=params,
             test_cases=raw_cases,
             workspace_root=ws_root,
         )
-        if not bench.get("ok"):
-            reason = str(bench.get("reason") or "Behavioral verification failed.")
+        if not compiled.get("ok"):
+            stage = str(compiled.get("stage") or "forge_bench")
+            reason = str(compiled.get("reason") or "Behavioral verification failed.")
             err_payload = {
                 "ok": False,
-                "stage": "forge_bench",
+                "stage": stage,
                 "error": reason,
-                "stdout": str(bench.get("stdout") or ""),
-                "stderr": str(bench.get("stderr") or ""),
-                "results": list(bench.get("results") or ()),
-                "forge_bench": bench,
+                "compiler_mode": str(compiled.get("compiler_mode") or "raw_python"),
+                "stdout": str(compiled.get("stdout") or ""),
+                "stderr": str(compiled.get("stderr") or ""),
+                "results": list(compiled.get("results") or ()),
+                "forge_bench": compiled.get("forge_bench"),
             }
             return ToolResult(
                 ok=False,
                 output=json.dumps(err_payload, ensure_ascii=False),
-                summary=f"forge_tool {args.get('name')} (forge_bench): {reason}",
+                summary=f"forge_tool {args.get('name')} ({stage}): {reason}",
             )
         res = await asyncio.to_thread(
             eng.forge_tool,
             str(args.get("name") or ""),
             str(args.get("description") or ""),
-            params,
-            code,
+            compiled.get("parameters") or params,
+            str(compiled.get("source") or code),
+            skill_spec=skill_spec,
+            workspace_root=ws_root,
             test_code=str(args.get("test_code") or ""),
             test_cases=raw_cases,
             verify_behavior=False,
@@ -676,7 +715,11 @@ def register_forge_tools(registry: ToolRegistry, forge: ToolForge | None = None)
             overwrite=bool(args.get("overwrite", True)),
         )
         if res.get("ok"):
-            res = {**res, "forge_bench": bench}
+            res = {
+                **res,
+                "compiler_mode": str(compiled.get("compiler_mode") or "raw_python"),
+                "forge_bench": compiled.get("forge_bench"),
+            }
         return ToolResult(
             ok=bool(res.get("ok")),
             output=json.dumps(res, ensure_ascii=False),
@@ -724,13 +767,14 @@ def register_forge_tools(registry: ToolRegistry, forge: ToolForge | None = None)
                     "name": {"type": "string", "description": "Snake_case tool slug (e.g. 'csv_pivot'). Registered as forged_<name>."},
                     "description": {"type": "string"},
                     "parameters": {"type": ["object", "null"], "description": "JSON Schema object for tool parameters."},
-                    "code": {"type": "string", "description": "Python module source defining run(args, ctx)."},
+                    "code": {"type": ["string", "null"], "description": "Python module source defining run(args, ctx)."},
+                    "skill_spec": {"type": ["object", "null"], "description": "Optional declarative skill spec compiled into real executable Python."},
                     "test_code": {"type": ["string", "null"], "description": "Optional Python verification snippet run with `mod` and `run` in scope."},
                     "test_cases": {"type": ["array", "null"], "description": "Optional list of behavioral test cases (at least 2 differing inputs)."},
                     "tier": {"type": ["string", "null"], "enum": ["READ_ONLY", "SAFE_WRITE", "APPROVAL_REQUIRED", None]},
                     "overwrite": {"type": ["boolean", "null"]},
                 },
-                "required": ["name", "description", "code"],
+                "required": ["name", "description"],
             },
             tier=ToolTier.SAFE_WRITE,
             handler=_handle_forge_tool,
