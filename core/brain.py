@@ -27,6 +27,7 @@ import httpx
 
 from core import rem_recall_surface
 from core.memory_eviction_hook import invalidate_on_recall
+from core.cognition import rem_claim_guard_synapse
 from core.rag import live_cache_hook, live_recall_hook
 from core.synapses import brain_cognition_recall_synapse
 from core.personalities import (
@@ -5741,6 +5742,30 @@ class HybridBrain:
                     parsed = parse_brain_response(raw_text, snark_locked=bool(ctx.snark_locked))
                     if self._last_finish_reason == "length" and "token limit" not in parsed["bubble"].lower() and "truncated" not in parsed["bubble"].lower():
                         parsed["bubble"] = f"{parsed['bubble']}\n\n_(truncated at token limit)_"
+                try:
+                    rem_guard_res = rem_claim_guard_synapse.verify_consolidated_reply(
+                        parsed["bubble"],
+                        problem=user_text,
+                        context=ctx,
+                        brain=self,
+                        task_kind="coding" if eff_mode == "tutor" else "",
+                        defer_unverified_rewrite=True,
+                    )
+                    if rem_guard_res.checked:
+                        self.stats["rem_claim_guard_runs"] = int(self.stats.get("rem_claim_guard_runs", 0)) + 1
+                    if rem_guard_res.timed_out:
+                        self.stats["rem_claim_guard_timeouts"] = int(self.stats.get("rem_claim_guard_timeouts", 0)) + 1
+                    if rem_guard_res.superseded_count:
+                        self.stats["rem_claim_guard_superseded"] = (
+                            int(self.stats.get("rem_claim_guard_superseded", 0)) + rem_guard_res.superseded_count
+                        )
+                    if rem_guard_res.mutated and rem_guard_res.reply:
+                        parsed["bubble"] = rem_guard_res.reply
+                except Exception as exc:
+                    self.stats["rem_claim_guard_failures"] = int(self.stats.get("rem_claim_guard_failures", 0)) + 1
+                    logger.warning("rem_claim_guard_synapse verification failed: %s", exc, exc_info=True)
+                    if parsed["bubble"] and "[rem claim guard unavailable]" not in parsed["bubble"]:
+                        parsed["bubble"] = f"{parsed['bubble']}\n\n[rem claim guard unavailable]"
                 try:
                     verify_res = brain_cognition_recall_synapse.recall_into_verification(
                         self,
