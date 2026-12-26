@@ -73,10 +73,12 @@ class AthenaChancelleryConfig:
     enabled: bool = False
     auto_summit: bool = True
     auto_drain: bool = True
-    low_watermark: int = 3
-    high_watermark: int = 8
-    max_parallel_per_wave: int = 2
+    low_watermark: int = 4
+    high_watermark: int = 10
+    max_parallel_per_wave: int = 4
     max_frontend_per_wave: int = 1
+    max_merges_before_hotswap: int = 4
+    post_run_topup_delay_s: float = 2.0
     max_item_strikes: int = 2
     max_consecutive_failed_waves: int = 3
     summit_check_interval_s: float = 90.0
@@ -97,6 +99,7 @@ class AthenaChancelleryConfig:
             "high_watermark": int(self.high_watermark),
             "max_parallel_per_wave": int(self.max_parallel_per_wave),
             "max_frontend_per_wave": int(self.max_frontend_per_wave),
+            "max_merges_before_hotswap": int(self.max_merges_before_hotswap),
             "max_item_strikes": int(self.max_item_strikes),
             "max_consecutive_failed_waves": int(self.max_consecutive_failed_waves),
             "summit_check_interval_s": float(self.summit_check_interval_s),
@@ -167,6 +170,7 @@ class AthenaChancelleryDaemon:
         self.upgrades_merged_total: int = 0
         self.items_quarantined_total: int = 0
         self.consecutive_failed_waves: int = 0
+        self.consecutive_failed_runs: int = 0
         self.circuit_breaker_tripped: bool = False
         self.circuit_breaker_reason: str = ""
         self.last_summit_at: str | None = None
@@ -182,6 +186,8 @@ class AthenaChancelleryDaemon:
         # Runtime flags
         self._summit_busy: bool = False
         self._drainer_busy: bool = False
+        self._topup_scheduled: bool = False
+        self._sliding_pool_migrated: bool = False
         self._summit_lock = asyncio.Lock()
         self._drain_lock = asyncio.Lock()
         self._stop_event = asyncio.Event()
@@ -191,6 +197,7 @@ class AthenaChancelleryDaemon:
         self._bg_tasks: set[asyncio.Task[Any]] = set()
         self._unsubscribers: list[Callable[[], None]] = []
         self._last_summit_mono: float = 0.0
+        self._active_slot_runs: dict[int, dict[str, Any]] = {}
         self._active_wave_campaign_id: int | None = None
         self._active_wave_backlog_ids: list[int] = []
         self._active_wave_merged_ids: set[int] = set()
@@ -239,9 +246,11 @@ class AthenaChancelleryDaemon:
         if "high_watermark" in cfg:
             self.config.high_watermark = max(self.config.low_watermark, min(20, int(cfg["high_watermark"])))
         if "max_parallel_per_wave" in cfg:
-            self.config.max_parallel_per_wave = max(1, min(3, int(cfg["max_parallel_per_wave"])))
+            self.config.max_parallel_per_wave = max(1, min(5, int(cfg["max_parallel_per_wave"])))
         if "max_frontend_per_wave" in cfg:
             self.config.max_frontend_per_wave = max(1, min(2, int(cfg["max_frontend_per_wave"])))
+        if "max_merges_before_hotswap" in cfg:
+            self.config.max_merges_before_hotswap = max(1, min(12, int(cfg["max_merges_before_hotswap"])))
         if "min_review_score" in cfg:
             self.config.min_review_score = max(5.0, min(9.5, float(cfg["min_review_score"])))
         if isinstance(cfg.get("track_weights"), Mapping):
@@ -250,6 +259,19 @@ class AthenaChancelleryDaemon:
                 k: float(tw.get(k, self.config.track_weights[k])) for k in VALID_ENGINEERING_TRACKS
             }
 
+        if not bool(raw.get("sliding_pool_migrated", False)):
+            if (
+                self.config.max_parallel_per_wave == 2
+                and self.config.low_watermark == 3
+                and self.config.high_watermark == 8
+            ):
+                self.config.max_parallel_per_wave = 4
+                self.config.low_watermark = 4
+                self.config.high_watermark = 10
+            self._sliding_pool_migrated = True
+        else:
+            self._sliding_pool_migrated = True
+
         stats = raw.get("stats") if isinstance(raw.get("stats"), Mapping) else {}
         self.summits_convened_total = int(stats.get("summits_convened_total") or 0)
         self.blueprints_approved_total = int(stats.get("blueprints_approved_total") or 0)
@@ -257,6 +279,7 @@ class AthenaChancelleryDaemon:
         self.upgrades_merged_total = int(stats.get("upgrades_merged_total") or 0)
         self.items_quarantined_total = int(stats.get("items_quarantined_total") or 0)
         self.consecutive_failed_waves = int(stats.get("consecutive_failed_waves") or 0)
+        self.consecutive_failed_runs = int(stats.get("consecutive_failed_runs") or 0)
         self.circuit_breaker_tripped = bool(stats.get("circuit_breaker_tripped", False))
         self.circuit_breaker_reason = str(stats.get("circuit_breaker_reason") or "")
         self.last_summit_at = stats.get("last_summit_at")
@@ -278,6 +301,7 @@ class AthenaChancelleryDaemon:
             "entity_id": ATHENA_ENTITY_ID,
             "name": "Athena",
             "title": "Prime Minister of Celestia",
+            "sliding_pool_migrated": True,
             "config": self.config.to_dict(),
             "stats": {
                 "summits_convened_total": self.summits_convened_total,
@@ -286,6 +310,7 @@ class AthenaChancelleryDaemon:
                 "upgrades_merged_total": self.upgrades_merged_total,
                 "items_quarantined_total": self.items_quarantined_total,
                 "consecutive_failed_waves": self.consecutive_failed_waves,
+                "consecutive_failed_runs": self.consecutive_failed_runs,
                 "circuit_breaker_tripped": self.circuit_breaker_tripped,
                 "circuit_breaker_reason": self.circuit_breaker_reason,
                 "last_summit_at": self.last_summit_at,
@@ -804,14 +829,49 @@ class AthenaChancelleryDaemon:
     async def run_architect_refill(self, *, force: bool = False) -> dict[str, Any]:
         return await self.convene_upgrade_summit(force=force, trigger="refill_alias")
 
+    def _reconcile_active_slots(self) -> None:
+        if self.orchestrator is None or not callable(getattr(self.orchestrator, "active_run_ids", None)):
+            return
+        try:
+            live_ids = {int(rid) for rid in (self.orchestrator.active_run_ids() or ())}
+        except Exception:
+            return
+        for rid in list(self._active_slot_runs.keys()):
+            if rid not in live_ids:
+                self._active_slot_runs.pop(rid, None)
+
+    def _schedule_sliding_topup(self) -> None:
+        if self._topup_scheduled or self._stop_event.is_set():
+            return
+        self._topup_scheduled = True
+
+        async def _topup() -> None:
+            try:
+                delay = max(0.0, float(self.config.post_run_topup_delay_s))
+                if delay > 0:
+                    try:
+                        await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                        return
+                    except TimeoutError:
+                        pass
+                if not self._stop_event.is_set():
+                    await self.tick_chancellery()
+            finally:
+                self._topup_scheduled = False
+
+        if not self._spawn_bg(_topup(), name="athena.sliding_topup"):
+            self._topup_scheduled = False
+
     def select_next_2wide_wave(
         self,
         open_items: Sequence[Mapping[str, Any]],
         *,
         max_items: int | None = None,
+        claimed_files: set[str] | None = None,
+        active_fe_count: int = 0,
     ) -> tuple[list[dict[str, Any]], list[RSIProposal]]:
-        """Pick up to 2 (default) file-disjoint items with at most 1 frontend `web/src/` item per wave."""
-        cap = max(1, min(3, int(max_items if max_items is not None else self.config.max_parallel_per_wave)))
+        """Pick up to `max_items` (default 4) file-disjoint items respecting `max_frontend_per_wave` and live active scopes."""
+        cap = max(1, min(5, int(max_items if max_items is not None else self.config.max_parallel_per_wave)))
         max_fe = max(1, min(cap, int(self.config.max_frontend_per_wave)))
         sorted_items = sorted(
             [dict(it) for it in open_items if isinstance(it, Mapping) and str(it.get("status") or "open") == "open"],
@@ -819,25 +879,21 @@ class AthenaChancelleryDaemon:
         )
         selected_items: list[dict[str, Any]] = []
         selected_props: list[RSIProposal] = []
-        claimed_files: set[str] = set()
-        fe_count = 0
+        eff_claimed: set[str] = set(claimed_files or ())
+        fe_count = max(0, int(active_fe_count))
 
         for it in sorted_items:
             prop = _proposal_from_backlog_item(it)
             scope = _normalize_scope_set(prop.files_in_scope if prop is not None else (it.get("suggested_files") or ()))
-            if scope and (scope & claimed_files):
+            if scope and (scope & eff_claimed):
                 continue
             touches_fe = any(f.startswith("web/src/") for f in scope)
             if touches_fe and fe_count >= max_fe:
                 continue
-            if selected_props and prop is None:
-                continue
-            if not selected_props and selected_items and prop is not None:
-                continue
             selected_items.append(it)
             if prop is not None:
                 selected_props.append(prop)
-            claimed_files.update(scope)
+            eff_claimed.update(scope)
             if touches_fe:
                 fe_count += 1
             if len(selected_items) >= cap:
@@ -852,8 +908,6 @@ class AthenaChancelleryDaemon:
             return {"ok": True, "skipped": True, "reason": "auto_drain_paused_or_breaker_tripped"}
         if not force and not self._is_system_healthy():
             return {"ok": True, "skipped": True, "reason": "system_unhealthy"}
-        if self.orchestrator.is_busy():
-            return {"ok": True, "skipped": True, "reason": "orchestrator_busy"}
         if self.project_orchestrator is not None and self.project_orchestrator.is_busy():
             return {"ok": True, "skipped": True, "reason": "project_orchestrator_busy"}
         if self._drain_lock.locked():
@@ -862,25 +916,176 @@ class AthenaChancelleryDaemon:
         async with self._drain_lock:
             self._drainer_busy = True
             try:
-                if self.orchestrator.is_busy():
-                    return {"ok": True, "skipped": True, "reason": "orchestrator_busy"}
+                self._reconcile_active_slots()
+                mq = getattr(self.orchestrator, "merge_queue", None)
+                if not force and mq is not None:
+                    pending_rst = bool(getattr(mq, "_pending_restart", False))
+                    merged_batch = getattr(mq, "_merged_in_batch", ())
+                    if pending_rst and len(merged_batch) >= int(self.config.max_merges_before_hotswap):
+                        return {
+                            "ok": True,
+                            "skipped": True,
+                            "reason": "draining_for_hotswap",
+                            "merged_pending_restart": len(merged_batch),
+                        }
+
+                orch_cap = max(
+                    1,
+                    int(
+                        getattr(
+                            getattr(self.orchestrator, "config", None),
+                            "max_concurrent_runs",
+                            self.config.max_parallel_per_wave,
+                        )
+                    ),
+                )
+                slot_cap = min(int(self.config.max_parallel_per_wave), orch_cap)
+                if callable(getattr(self.orchestrator, "active_run_count", None)):
+                    active_count = int(self.orchestrator.active_run_count())
+                else:
+                    active_count = len(self._active_slot_runs)
+                free_slots = slot_cap - active_count
+                if free_slots <= 0:
+                    return {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": "all_slots_busy",
+                        "active_slots": active_count,
+                        "max_slots": slot_cap,
+                    }
+
+                active_claimed_files: set[str] = set()
+                active_fe_rids: set[int] = set()
+                for rid, info in self._active_slot_runs.items():
+                    fset = info.get("files") or set()
+                    active_claimed_files.update(fset)
+                    if bool(info.get("touches_fe")) or any(str(f).startswith("web/src/") for f in fset):
+                        active_fe_rids.add(int(rid))
+                if callable(getattr(self.orchestrator, "active_run_scopes", None)):
+                    for sc in (self.orchestrator.active_run_scopes() or ()):
+                        if not isinstance(sc, Mapping):
+                            continue
+                        sc_files = _normalize_scope_set(sc.get("files_in_scope") or ())
+                        active_claimed_files.update(sc_files)
+                        if any(f.startswith("web/src/") for f in sc_files):
+                            raw_rid = sc.get("run_id")
+                            active_fe_rids.add(int(raw_rid) if raw_rid is not None else -len(active_fe_rids) - 1)
+                active_fe_count = len(active_fe_rids)
+
                 open_items = await asyncio.to_thread(self.memory.list_rsi_backlog, status="open", limit=40)
                 if not open_items:
                     return {"ok": True, "skipped": True, "reason": "pile_empty"}
 
                 wave_items, wave_props = self.select_next_2wide_wave(
                     open_items,
-                    max_items=self.config.max_parallel_per_wave,
+                    max_items=free_slots,
+                    claimed_files=active_claimed_files,
+                    active_fe_count=active_fe_count,
                 )
                 if not wave_items:
-                    return {"ok": True, "skipped": True, "reason": "no_disjoint_items"}
+                    return {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": "no_disjoint_items",
+                        "active_slots": active_count,
+                        "max_slots": slot_cap,
+                    }
 
-                wave_ids = [int(it["id"]) for it in wave_items]
                 now_utc = self._now_utc()
+                use_sliding_bg = callable(getattr(self.orchestrator, "start_background_run", None))
+                if use_sliding_bg:
+                    launched_run_ids: list[int] = []
+                    launched_bids: list[int] = []
+                    last_err = ""
+                    for it in wave_items:
+                        bid = int(it["id"])
+                        prop = _proposal_from_backlog_item(it)
+                        scope = _normalize_scope_set(
+                            prop.files_in_scope if prop is not None else (it.get("suggested_files") or ())
+                        )
+                        await asyncio.to_thread(
+                            self.memory.update_rsi_backlog_item,
+                            bid,
+                            status="in_progress",
+                            now=now_utc,
+                        )
+                        user_goal = (
+                            prop.problem_statement
+                            if prop is not None
+                            else str(it.get("problem_statement") or it.get("title") or "")
+                        )
+                        start_res = await self.orchestrator.start_background_run(
+                            trigger_source="self_diagnosis",
+                            user_goal=user_goal,
+                            precomputed_proposal=prop,
+                            backlog_id=bid,
+                            thread_id="athena_chancellery",
+                        )
+                        if start_res.get("ok") and start_res.get("run_id"):
+                            rid = int(start_res["run_id"])
+                            self._active_slot_runs[rid] = {
+                                "backlog_id": bid,
+                                "files": set(scope),
+                                "touches_fe": any(f.startswith("web/src/") for f in scope),
+                                "title": str(it.get("title") or ""),
+                            }
+                            await asyncio.to_thread(
+                                self.memory.update_rsi_backlog_item,
+                                bid,
+                                status="in_progress",
+                                linked_run_id=rid,
+                                now=now_utc,
+                            )
+                            launched_run_ids.append(rid)
+                            launched_bids.append(bid)
+                        else:
+                            last_err = str(start_res.get("error") or "start_background_run rejected")
+                            await asyncio.to_thread(
+                                self.memory.update_rsi_backlog_item,
+                                bid,
+                                status="open",
+                                linked_run_id=None,
+                                now=self._now_utc(),
+                            )
+
+                    if not launched_bids:
+                        return {"ok": False, "error": last_err or "Failed to launch any slot"}
+
+                    new_active = active_count + len(launched_run_ids)
+                    self.waves_launched_total += 1
+                    self.last_wave_at = _now_iso(now_utc)
+                    self.last_wave_summary = (
+                        f"Sliding pool ({new_active}/{slot_cap} active): launched "
+                        + ", ".join(f"#{b}" for b in launched_bids)
+                    )
+                    self._persist_state()
+                    self._emit(
+                        "athena.wave.started",
+                        {
+                            "launched_run_ids": launched_run_ids,
+                            "backlog_ids": launched_bids,
+                            "active_slots": new_active,
+                            "max_slots": slot_cap,
+                            "summary": self.last_wave_summary,
+                        },
+                        priority=Priority.HIGH,
+                    )
+                    return {
+                        "ok": True,
+                        "launched_run_ids": launched_run_ids,
+                        "backlog_ids": launched_bids,
+                        "active_slots": new_active,
+                        "max_slots": slot_cap,
+                    }
+
+                # Legacy fallback when a mock orchestrator only implements start_campaign()
+                if self.orchestrator.is_busy():
+                    return {"ok": True, "skipped": True, "reason": "orchestrator_busy"}
+                wave_ids = [int(it["id"]) for it in wave_items]
                 for bid in wave_ids:
                     await asyncio.to_thread(self.memory.update_rsi_backlog_item, bid, status="in_progress", now=now_utc)
 
-                goal_summary = "Athena Chancellery 2-Wide Wave: " + "; ".join(
+                goal_summary = f"Athena Chancellery {len(wave_items)}-Slot Wave: " + "; ".join(
                     f"#{it['id']} {str(it.get('title') or '')[:70]}" for it in wave_items
                 )
                 start_res = await self.orchestrator.start_campaign(
@@ -948,37 +1153,71 @@ class AthenaChancelleryDaemon:
     async def _on_run_finished(self, event: Event) -> None:
         p = event.payload if isinstance(event.payload, Mapping) else {}
         status = str(p.get("status") or "").strip().lower()
+        raw_rid = p.get("run_id")
+        slot_info: dict[str, Any] | None = None
+        if raw_rid is not None and not isinstance(raw_rid, bool):
+            try:
+                slot_info = self._active_slot_runs.pop(int(raw_rid), None)
+            except (TypeError, ValueError):
+                slot_info = None
+
         raw_bid = p.get("backlog_id")
-        if raw_bid is None or isinstance(raw_bid, bool):
-            return
-        try:
-            bid = int(raw_bid)
-        except (TypeError, ValueError):
-            return
-        if bid <= 0:
-            return
+        if (raw_bid is None or isinstance(raw_bid, bool)) and slot_info is not None:
+            raw_bid = slot_info.get("backlog_id")
+        bid: int | None = None
+        if raw_bid is not None and not isinstance(raw_bid, bool):
+            try:
+                parsed = int(raw_bid)
+                if parsed > 0:
+                    bid = parsed
+            except (TypeError, ValueError):
+                bid = None
+
         if status == "merged":
             self.upgrades_merged_total += 1
+            self.consecutive_failed_runs = 0
+            self.consecutive_failed_waves = 0
             self._health_cache = None  # invalidate codebase map after merge
-            if bid in self._active_wave_backlog_ids:
-                self._active_wave_merged_ids.add(bid)
-            if self.memory is not None and hasattr(self.memory, "update_rsi_backlog_item"):
-                await asyncio.to_thread(
-                    self.memory.update_rsi_backlog_item,
-                    bid,
-                    status="resolved",
-                    linked_run_id=p.get("run_id"),
-                    now=self._now_utc(),
-                )
+            if bid is not None:
+                if bid in self._active_wave_backlog_ids:
+                    self._active_wave_merged_ids.add(bid)
+                if self.memory is not None and hasattr(self.memory, "update_rsi_backlog_item"):
+                    await asyncio.to_thread(
+                        self.memory.update_rsi_backlog_item,
+                        bid,
+                        status="resolved",
+                        linked_run_id=raw_rid,
+                        now=self._now_utc(),
+                    )
+            try:
+                await asyncio.to_thread(self.summit_runner.revalidate_pile_against_head, now_utc=self._now_utc())
+            except Exception:
+                pass
             self._persist_state()
         elif status in ("failed", "rejected"):
-            if bid in self._active_wave_backlog_ids:
-                self._active_wave_failed_ids.add(bid)
-            err = str(p.get("error") or p.get("summary") or f"RSI run {status}")
-            await self._record_item_failure_strike(bid, err)
+            if bid is not None:
+                if bid in self._active_wave_backlog_ids:
+                    self._active_wave_failed_ids.add(bid)
+                err = str(p.get("error") or p.get("summary") or f"RSI run {status}")
+                await self._record_item_failure_strike(bid, err)
+            self.consecutive_failed_runs += 1
+            self.consecutive_failed_waves = self.consecutive_failed_runs // max(
+                2,
+                min(4, int(self.config.max_parallel_per_wave)),
+            )
+            if self.consecutive_failed_runs >= int(self.config.max_consecutive_failed_waves) * 2:
+                self.circuit_breaker_tripped = True
+                self.circuit_breaker_reason = (
+                    f"{self.consecutive_failed_runs} consecutive runs failed with 0 merges; Athena paused auto-drain."
+                )
+                self._emit(
+                    "athena.circuit_breaker",
+                    {"tripped": True, "reason": self.circuit_breaker_reason},
+                    priority=Priority.HIGH,
+                )
             self._persist_state()
         elif status == "cancelled":
-            if self.memory is not None and hasattr(self.memory, "update_rsi_backlog_item"):
+            if bid is not None and self.memory is not None and hasattr(self.memory, "update_rsi_backlog_item"):
                 await asyncio.to_thread(
                     self.memory.update_rsi_backlog_item,
                     bid,
@@ -986,6 +1225,9 @@ class AthenaChancelleryDaemon:
                     linked_run_id=None,
                     now=self._now_utc(),
                 )
+
+        if self.config.enabled and not self.circuit_breaker_tripped:
+            self._schedule_sliding_topup()
 
     async def _on_campaign_finished(self, event: Event) -> None:
         p = event.payload if isinstance(event.payload, Mapping) else {}
@@ -1055,6 +1297,7 @@ class AthenaChancelleryDaemon:
         high_watermark: int | None = None,
         max_parallel_per_wave: int | None = None,
         max_frontend_per_wave: int | None = None,
+        max_merges_before_hotswap: int | None = None,
         min_review_score: float | None = None,
         reset_circuit_breaker: bool = False,
         **_ignored: Any,
@@ -1071,9 +1314,11 @@ class AthenaChancelleryDaemon:
         if high_watermark is not None:
             self.config.high_watermark = max(self.config.low_watermark, min(20, int(high_watermark)))
         if max_parallel_per_wave is not None:
-            self.config.max_parallel_per_wave = max(1, min(3, int(max_parallel_per_wave)))
+            self.config.max_parallel_per_wave = max(1, min(5, int(max_parallel_per_wave)))
         if max_frontend_per_wave is not None:
             self.config.max_frontend_per_wave = max(1, min(2, int(max_frontend_per_wave)))
+        if max_merges_before_hotswap is not None:
+            self.config.max_merges_before_hotswap = max(1, min(12, int(max_merges_before_hotswap)))
         if min_review_score is not None:
             self.config.min_review_score = max(5.0, min(9.5, float(min_review_score)))
             self.pr_reviewer.config.min_overall_score = float(self.config.min_review_score)
@@ -1081,6 +1326,7 @@ class AthenaChancelleryDaemon:
             self.circuit_breaker_tripped = False
             self.circuit_breaker_reason = ""
             self.consecutive_failed_waves = 0
+            self.consecutive_failed_runs = 0
         self._persist_state()
         if self.config.enabled and not self.circuit_breaker_tripped:
             self._signal_wake()
@@ -1179,6 +1425,18 @@ class AthenaChancelleryDaemon:
             if self.pr_reviews
             else None
         )
+        self._reconcile_active_slots()
+        active_slots = (
+            int(self.orchestrator.active_run_count())
+            if (self.orchestrator is not None and callable(getattr(self.orchestrator, "active_run_count", None)))
+            else len(self._active_slot_runs)
+        )
+        slot_bids = [
+            int(info["backlog_id"])
+            for info in self._active_slot_runs.values()
+            if info.get("backlog_id") is not None
+        ]
+        merged_active_bids = list(dict.fromkeys([*self._active_wave_backlog_ids, *slot_bids]))
         return {
             **self.config.to_dict(),
             "entity_id": ATHENA_ENTITY_ID,
@@ -1193,9 +1451,11 @@ class AthenaChancelleryDaemon:
             "open_count": len(open_items),
             "in_progress_count": len(in_prog_items),
             "blocked_count": len(blocked_items),
+            "active_slots": active_slots,
+            "max_slots": int(self.config.max_parallel_per_wave),
             "track_counts": track_counts,
             "active_wave_campaign_id": self._active_wave_campaign_id,
-            "active_wave_backlog_ids": list(self._active_wave_backlog_ids),
+            "active_wave_backlog_ids": merged_active_bids,
             "summits_convened_total": self.summits_convened_total,
             "blueprints_approved_total": self.blueprints_approved_total,
             "blueprints_stocked_total": self.blueprints_approved_total,
@@ -1203,6 +1463,7 @@ class AthenaChancelleryDaemon:
             "upgrades_merged_total": self.upgrades_merged_total,
             "items_quarantined_total": self.items_quarantined_total,
             "consecutive_failed_waves": self.consecutive_failed_waves,
+            "consecutive_failed_runs": self.consecutive_failed_runs,
             "circuit_breaker_tripped": self.circuit_breaker_tripped,
             "circuit_breaker_reason": self.circuit_breaker_reason,
             "last_summit_at": self.last_summit_at,

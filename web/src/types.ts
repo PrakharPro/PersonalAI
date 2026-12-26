@@ -1150,6 +1150,8 @@ export interface AthenaStatusSnapshot extends Partial<ArchitectConveyorStatus> {
   drainer_busy?: boolean;
   max_parallel_per_wave: number;
   max_frontend_per_wave?: number;
+  active_slots?: number;
+  max_slots?: number;
   min_review_score?: number;
   track_weights?: Record<string, number>;
   track_counts?: Record<string, number>;

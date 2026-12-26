@@ -288,6 +288,8 @@ class _ActiveRunHandle:
     thread_id: str = "default"
     stage: str = "diagnosing"
     campaign_id: int | None = None
+    backlog_id: int | None = None
+    files_in_scope: tuple[str, ...] = ()
     builder_backend: str = "agy"
     cancel_requested: bool = False
     last_step_at: float = field(default_factory=time.monotonic)
@@ -387,6 +389,18 @@ class RSIOrchestrator:
 
     def active_run_count(self) -> int:
         return len(self.active_run_ids()) + max(0, self._starting_slots)
+
+    def active_run_scopes(self) -> list[dict[str, Any]]:
+        return [
+            {
+                "run_id": h.run_id,
+                "backlog_id": h.backlog_id,
+                "files_in_scope": list(h.files_in_scope),
+                "title": h.title,
+            }
+            for h in self._active_runs.values()
+            if h.task is None or not h.task.done()
+        ]
 
     def active_campaign_count(self) -> int:
         return sum(1 for t in self._active_campaigns.values() if not t.done())
@@ -1416,6 +1430,8 @@ class RSIOrchestrator:
                 thread_id=eff_tid,
                 stage="diagnosing",
                 campaign_id=campaign_id,
+                backlog_id=backlog_id,
+                files_in_scope=tuple(precomputed_proposal.files_in_scope) if precomputed_proposal is not None else (),
             )
             self._active_runs[run_id] = handle
             self._emit_rsi_event(
@@ -1599,6 +1615,8 @@ class RSIOrchestrator:
                     thread_id=eff_tid,
                     stage="diagnosis",
                     campaign_id=campaign_id,
+                    backlog_id=backlog_id,
+                    files_in_scope=tuple(precomputed_proposal.files_in_scope) if precomputed_proposal is not None else (),
                 )
             self._set_run_stage(run_id, "diagnosis")
             stage = "diagnosis"
@@ -1923,6 +1941,11 @@ class RSIOrchestrator:
                     now=self._now_utc(),
                 )
                 await self._log_activity("rsi_proposed", f"RSI #{run_id} built via {builder_backend}: {proposal.title}", run_id=run_id)
+                _h_prop = self._active_runs.get(run_id)
+                if _h_prop is not None:
+                    _h_prop.files_in_scope = tuple(proposal.files_in_scope)
+                    if backlog_id is not None:
+                        _h_prop.backlog_id = backlog_id
 
                 # 4. Independent Python Verification Gate (+ warm-session self-repair loop!)
                 stage = "verification"
@@ -2338,8 +2361,7 @@ class RSIOrchestrator:
                         await asyncio.shield(active_session.close(force=True))
                     except BaseException:
                         pass
-                if owns_handle:
-                    self._active_runs.pop(run_id, None)
+                self._active_runs.pop(run_id, None)
                 if run_started_emitted:
                     self._emit_rsi_event(
                         "rsi.run.finished",
