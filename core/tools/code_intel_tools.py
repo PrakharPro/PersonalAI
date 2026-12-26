@@ -11,8 +11,10 @@ import re
 import shutil
 from typing import Any, Final
 
+from core.tools import ast_call_graph_lab_bench
 from core.tools.code_graph import query_code_graph
 from core.tools.dev_tools import _resolve_workspace_and_manager
+from core.tools.lab_bench import LabContainmentError
 from core.tools.python_interpreter import register_lab_bench_tool
 from core.tools import venv_introspector
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
@@ -872,3 +874,30 @@ def register_code_intel_tools(registry: ToolRegistry) -> None:
     )
     register_lab_bench_tool(registry)
     venv_introspector.register_venv_introspect_tool(registry)
+
+    async def _handle_code_graph_lab_bench(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        try:
+            root, label = await _resolve_search_root(args, ctx)
+            res = await asyncio.to_thread(
+                ast_call_graph_lab_bench.run_code_graph_experiment,
+                root.parent if root.is_file() else root,
+                mode=str(args.get("mode") or "who_calls"), target=str(args.get("target") or ""),
+                lab_mode=str(args.get("lab_mode") or "profile"),
+                lab_params=args.get("lab_params") if isinstance(args.get("lab_params"), dict) else None,
+                venv_package=str(args.get("venv_package") or ""), venv_symbol=str(args.get("venv_symbol") or ""),
+                venv_path=args.get("venv_path"),
+                max_hops=_clamp_int(args.get("max_hops"), default=3, minimum=1, maximum=6),
+                limit=_clamp_int(args.get("limit"), default=40, minimum=1, maximum=200),
+                max_commits=_clamp_int(args.get("max_commits"), default=200, minimum=10, maximum=1000),
+                timeout_s=float(args.get("timeout_s") if args.get("timeout_s") is not None else 3.0),
+            )
+        except LabContainmentError as exc:
+            return ToolResult(ok=False, denied=True, output=json.dumps({"ok": False, "blocked": True, "error": str(exc)}), summary=f"code_graph_lab_bench blocked: {exc}"[:120], is_dev_tool=True)
+        except (WorkspaceSecurityError, WorkspaceAmbiguityError, FileNotFoundError, ValueError) as exc:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"code_graph_lab_bench error: {exc}"[:120], is_dev_tool=True)
+        lab_out, venv_out = res.get("lab_experiment") or {}, res.get("venv_introspection") or {}
+        payload = {"ok": bool(res.get("ok")), "target_root": label, "graph_mode": res.get("graph_mode", args.get("mode")), "target": res.get("target", args.get("target")), "executable_edge_count": res.get("executable_edge_count", 0), "executable_edges": res.get("executable_edges", []), "lab_experiment": lab_out, "venv_introspection": venv_out, **({"error": res["error"]} if "error" in res else {})}
+        return ToolResult(ok=payload["ok"], output=json.dumps(payload, ensure_ascii=False), summary=f"code_graph_lab_bench ({payload['graph_mode']}): {payload['executable_edge_count']} edge(s), lab={lab_out.get('mode', '?')}:{'ok' if lab_out.get('ok') else 'err'}, venv={len(venv_out.get('signatures') or ())} sig(s)", is_dev_tool=True)
+
+    if registry.get("code_graph_lab_bench") is None:
+        registry.register(ToolSpec(name="code_graph_lab_bench", description="Query the AST call graph for executable edges, run a sandboxed lab_bench micro-experiment on them, and introspect .venv AST signatures with secret redaction.", parameters=ast_call_graph_lab_bench.CODE_GRAPH_LAB_TOOL_PARAMETERS, tier=ToolTier.READ_ONLY, handler=_handle_code_graph_lab_bench, mutating=False, worker_allowed=True, is_dev_tool=True, source="code_intel"))
