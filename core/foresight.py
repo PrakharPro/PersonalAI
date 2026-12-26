@@ -15,6 +15,7 @@ import uuid
 
 from core.synapses.council_foresight_synapse import council_foresight_synapse
 from core.synapses.foresight_indexer_synapse import foresight_indexer_synapse
+from core.synapses.venv_foresight_prune_synapse import venv_foresight_prune_synapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from plugins.senses.semantic_clipboard import ForesightClipboardAdapter, SemanticClipboardSense
 
@@ -136,6 +137,7 @@ class ForesightEngine:
         self._conn: sqlite3.Connection | None = None
         self._last_prewarm: dict[str, Any] | None = None
         self._last_council_review: dict[str, Any] | None = None
+        self._last_venv_prune: dict[str, Any] | None = None
         self._clipboard_adapter: ForesightClipboardAdapter = (
             clipboard_adapter if clipboard_adapter is not None else ForesightClipboardAdapter(bus=bus)
         )
@@ -720,6 +722,8 @@ class ForesightEngine:
         council_engine: Any = None,
         enable_council_review: bool = True,
         include_challenged: bool = False,
+        venv_path: Path | str | None = None,
+        enable_venv_prune: bool = True,
     ) -> list[dict[str, Any]]:
         """Discover disjoint, non-duplicative next-stage RSI blueprint candidates."""
         candidates = get_upgrade_candidates(
@@ -749,6 +753,18 @@ class ForesightEngine:
             _council_review=False,
         )
         eff_bus = bus if bus is not None else self._bus
+        venv_prune_report: dict[str, Any] | None = None
+        if enable_venv_prune:
+            try:
+                candidates, venv_prune_report = venv_foresight_prune_synapse.prune_candidates_by_venv(
+                    candidates,
+                    venv_path=venv_path,
+                    repo_root=repo_root,
+                    bus=eff_bus,
+                )
+                self._last_venv_prune = venv_prune_report
+            except Exception as exc:
+                logger.warning("Foresight venv candidate pruning failed: %s", exc)
         council_report: dict[str, Any] | None = None
         if enable_council_review:
             try:
@@ -778,6 +794,9 @@ class ForesightEngine:
             "slugs": [str(c.get("slug") or "") for c in candidates],
             "scope_mode": scope_mode,
         }
+        if venv_prune_report is not None:
+            horizon_payload["venv_prune"] = venv_prune_report
+            horizon_payload["pruned_venv_slugs"] = list(venv_prune_report.get("pruned_slugs") or ())
         if council_report is not None:
             horizon_payload["council_review"] = council_report
             horizon_payload["mean_risk_score"] = council_report.get("mean_risk_score", 0.0)
