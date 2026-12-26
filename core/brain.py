@@ -1163,6 +1163,7 @@ class BrainConfig:
     worker_timeout_s: float = 180.0
     max_history_turns: int = 40
     reanchor_every_turns: int = 0
+    tool_evolution_enabled: bool = False
     memory_retrieval_limit: int = 6
     ollama_base_url: str = "http://127.0.0.1:11434"
     ollama_model: str = "phi4-mini"
@@ -3067,6 +3068,8 @@ class HybridBrain:
         self._system_prompt_cache: OrderedDict[tuple[str, str, str, str], str] = OrderedDict()
         self._last_finish_reason: str = "unknown"
         self._rag_trace_seq: int = 0
+        self._tool_evolution_checked: bool = False
+        self._last_tool_evolution_report: dict[str, Any] | None = None
         self._context_cache: HybridContextCache = (
             context_cache
             if context_cache is not None
@@ -6733,6 +6736,19 @@ class HybridBrain:
             error_detail=f"Tool loop hit max_steps={max_steps} without a final response.",
         )
 
+    def run_tool_evolution_hook(self, registry: ToolRegistry | None, tool_ctx: ToolContext | None = None, *, force: bool = False) -> dict[str, Any] | None:
+        if self._tool_evolution_checked and not force:
+            return self._last_tool_evolution_report
+        env_on = os.environ.get("KIRI_TOOL_EVOLUTION_ENABLED", "").strip().lower() in ("1", "true", "yes", "on")
+        if not (bool(getattr(self.config, "tool_evolution_enabled", False)) or env_on):
+            self._tool_evolution_checked = True
+            return None
+        from core.tools.evolution.registry import run_brain_tool_evolution_hook
+        sk_mgr = getattr(tool_ctx, "skill_manager", None) if tool_ctx is not None else None
+        self._last_tool_evolution_report = run_brain_tool_evolution_hook(enabled=True, registry=registry, skill_manager=sk_mgr)
+        self._tool_evolution_checked = True
+        return self._last_tool_evolution_report
+
     async def respond_with_tools(
         self,
         user_text: str,
@@ -6774,6 +6790,13 @@ class HybridBrain:
                     matched = sk_mgr.match_triggered_skills(user_text)
                     if matched:
                         ctx = replace(ctx, triggered_skills=tuple(matched))
+                except Exception:
+                    pass
+        if allow_tools and registry is not None and not self._tool_evolution_checked:
+            evo_report = self.run_tool_evolution_hook(registry, tool_ctx)
+            if evo_report is not None and callable(on_meta):
+                try:
+                    on_meta({"tool_evolution": evo_report})
                 except Exception:
                     pass
 

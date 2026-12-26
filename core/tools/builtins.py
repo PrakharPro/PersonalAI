@@ -1282,6 +1282,9 @@ def register_builtin_tools(registry: ToolRegistry) -> None:
         register_python_interpreter_tools(registry)
     if registry.get("artifact_publish") is None:
         register_artifact_tools(registry)
+    if registry.get("tool_evolution_migrate") is None:
+        from core.tools.evolution.registry import register_tool_evolution_tools
+        register_tool_evolution_tools(registry)
 
     registry.register(
         ToolSpec(
