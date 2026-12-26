@@ -784,3 +784,394 @@ export function filterVoteMatrixRows(
   if (statusFilter === "all") return [...rows];
   return rows.filter((r) => r.statusBucket === statusFilter);
 }
+
+/* ============================================================================
+   Live Opinion Heatmap Helpers (Pure, Event-Driven, Zero Side Effects)
+   ============================================================================ */
+
+export type OpinionStance = "for" | "against" | "abstain";
+export type OpinionStanceFilter = "all" | OpinionStance;
+export type OpinionVoteStatusFilter = "all" | "active" | "concluded";
+
+export const OPINION_STANCE_FILTERS: ReadonlyArray<{
+  id: OpinionStanceFilter;
+  label: string;
+}> = [
+  { id: "all", label: "All Stances" },
+  { id: "for", label: "For" },
+  { id: "against", label: "Against" },
+  { id: "abstain", label: "Abstain" },
+];
+
+export const OPINION_STATUS_FILTERS: ReadonlyArray<{
+  id: OpinionVoteStatusFilter;
+  label: string;
+}> = [
+  { id: "all", label: "All Votes" },
+  { id: "active", label: "Active" },
+  { id: "concluded", label: "Concluded" },
+];
+
+export interface PollingBarWidths {
+  forPct: number;
+  againstPct: number;
+  abstainPct: number;
+  total: number;
+}
+
+export interface OpinionHeatTileStyle {
+  backgroundColor: string;
+  borderColor: string;
+  color: string;
+}
+
+export interface ShadeOpinionHeatmapEntry {
+  shadeId: MatrixMemberId;
+  shortName: string;
+  faction: ShadeFactionInfo;
+  currentStance: VotePosition;
+  currentStanceLabel: string;
+  currentTone: VoteMatrixTone;
+  currentReason: string;
+  isSpeaking: boolean;
+  hasLiveVote: boolean;
+  forCount: number;
+  againstCount: number;
+  abstainCount: number;
+  participatingCount: number;
+  bars: PollingBarWidths;
+  momentumScore: number;
+  heatIntensity: number;
+  recentCells: Array<{
+    conclaveId: string;
+    topic: string;
+    position: VotePosition;
+    tone: VoteMatrixTone;
+    isActive: boolean;
+  }>;
+  latestConclaveId: string | null;
+}
+
+export interface ConclaveOpinionHeatmapModel {
+  statusFilter: OpinionVoteStatusFilter;
+  stanceFilter: OpinionStanceFilter;
+  statusCounts: Record<OpinionVoteStatusFilter, number>;
+  stanceCounts: Record<OpinionStanceFilter, number>;
+  totalConclaves: number;
+  matchedConclaves: number;
+  activeConclavesCount: number;
+  aggregateCounts: {
+    forCount: number;
+    againstCount: number;
+    abstainCount: number;
+  };
+  aggregateBars: PollingBarWidths;
+  allShades: ShadeOpinionHeatmapEntry[];
+  visibleShades: ShadeOpinionHeatmapEntry[];
+}
+
+export function classifyOpinionStance(input: {
+  stance?: string | null;
+  rsvpDecision?: string | null;
+  accordAction?: string | null;
+  accordStatus?: string | null;
+  isCaller?: boolean;
+  hasTurns?: boolean;
+}): OpinionStance {
+  const accordAction = String(input.accordAction || "").trim().toLowerCase();
+  if (
+    accordAction === "veto_accord" ||
+    accordAction === "veto" ||
+    accordAction === "reject"
+  ) {
+    return "against";
+  }
+  if (
+    accordAction === "approve_accord" ||
+    accordAction === "approve" ||
+    accordAction === "ratify"
+  ) {
+    return "for";
+  }
+
+  const accordStatus = String(input.accordStatus || "").trim().toLowerCase();
+  if (accordStatus === "vetoed") return "against";
+  if (accordStatus === "approved") return "for";
+
+  const stance = String(input.stance || "").trim().toLowerCase();
+  if (stance) {
+    if (AGAINST_STANCES.has(stance)) return "against";
+    if (ABSTAIN_STANCES.has(stance)) return "abstain";
+    if (FOR_STANCES.has(stance)) return "for";
+    return input.hasTurns ? "for" : "abstain";
+  }
+
+  if (input.hasTurns === true) return "for";
+
+  const rsvpDecision = String(input.rsvpDecision || "").trim().toLowerCase();
+  if (rsvpDecision === "rejected" || rsvpDecision === "blocked_exile") {
+    return "against";
+  }
+  if (rsvpDecision === "accepted" || rsvpDecision === "mandatory") {
+    return "abstain";
+  }
+
+  if (input.isCaller === true) return "for";
+
+  return "abstain";
+}
+
+export function matchesOpinionStatusFilter(
+  statusBucket: ConclaveStatusBucket,
+  statusFilter: OpinionVoteStatusFilter
+): boolean {
+  if (statusFilter === "all") return true;
+  if (statusFilter === "active") {
+    return statusBucket === "active" || statusBucket === "pending";
+  }
+  return statusBucket === "closed";
+}
+
+function sanitizeVoteCount(raw: number): number {
+  return Number.isFinite(raw) ? Math.max(0, Math.floor(raw)) : 0;
+}
+
+export function computePollingBarWidths(
+  forCount: number,
+  againstCount: number,
+  abstainCount: number
+): PollingBarWidths {
+  const counts = [
+    sanitizeVoteCount(forCount),
+    sanitizeVoteCount(againstCount),
+    sanitizeVoteCount(abstainCount),
+  ];
+  const total = counts[0] + counts[1] + counts[2];
+  if (total === 0) {
+    return { forPct: 0, againstPct: 0, abstainPct: 0, total: 0 };
+  }
+
+  const exact = counts.map((c) => (c / total) * 100);
+  const floors = exact.map((p) => Math.floor(p));
+  let remainder = 100 - (floors[0] + floors[1] + floors[2]);
+
+  const order = [0, 1, 2]
+    .filter((i) => counts[i] > 0)
+    .sort((a, b) => {
+      const fracDiff = exact[b] - floors[b] - (exact[a] - floors[a]);
+      if (Math.abs(fracDiff) > 1e-12) return fracDiff;
+      return a - b;
+    });
+
+  let cursor = 0;
+  while (remainder > 0 && order.length > 0) {
+    floors[order[cursor % order.length]] += 1;
+    remainder -= 1;
+    cursor += 1;
+  }
+
+  return {
+    forPct: floors[0],
+    againstPct: floors[1],
+    abstainPct: floors[2],
+    total,
+  };
+}
+
+export function getOpinionHeatTileStyle(
+  position: VotePosition,
+  heatIntensity: number
+): OpinionHeatTileStyle {
+  const safe = Number.isFinite(heatIntensity) ? heatIntensity : 0;
+  const clamped = Math.min(1, Math.max(0, safe));
+  const alpha = (0.08 + clamped * 0.16).toFixed(3);
+
+  if (position === "for") {
+    return {
+      backgroundColor: `rgba(52, 211, 153, ${alpha})`,
+      borderColor: "var(--cel-state-ok-line)",
+      color: "var(--cel-state-ok)",
+    };
+  }
+  if (position === "against") {
+    return {
+      backgroundColor: `rgba(244, 93, 116, ${alpha})`,
+      borderColor: "var(--cel-state-err-line)",
+      color: "var(--cel-state-err)",
+    };
+  }
+  if (position === "abstain") {
+    return {
+      backgroundColor: `rgba(240, 180, 41, ${alpha})`,
+      borderColor: "var(--cel-state-warn-line)",
+      color: "var(--cel-state-warn)",
+    };
+  }
+  return {
+    backgroundColor: "var(--cel-void)",
+    borderColor: "var(--cel-hairline)",
+    color: "var(--cel-text-3)",
+  };
+}
+
+export function filterOpinionHeatmapShades(
+  entries: ReadonlyArray<ShadeOpinionHeatmapEntry>,
+  stanceFilter: OpinionStanceFilter
+): ShadeOpinionHeatmapEntry[] {
+  if (stanceFilter === "all") return [...entries];
+  return entries.filter((entry) => entry.currentStance === stanceFilter);
+}
+
+export function buildConclaveOpinionHeatmap(
+  model: VoteMatrixModel,
+  options?: {
+    statusFilter?: OpinionVoteStatusFilter;
+    stanceFilter?: OpinionStanceFilter;
+    focusConclaveId?: string | null;
+  }
+): ConclaveOpinionHeatmapModel {
+  const statusFilter: OpinionVoteStatusFilter = options?.statusFilter ?? "all";
+  const stanceFilter: OpinionStanceFilter = options?.stanceFilter ?? "all";
+  const focusConclaveId = options?.focusConclaveId ?? null;
+
+  const statusCounts: Record<OpinionVoteStatusFilter, number> = {
+    all: model.rows.length,
+    active: 0,
+    concluded: 0,
+  };
+  for (const row of model.rows) {
+    if (matchesOpinionStatusFilter(row.statusBucket, "active")) {
+      statusCounts.active += 1;
+    } else {
+      statusCounts.concluded += 1;
+    }
+  }
+
+  const matchedRows = model.rows.filter((row) =>
+    matchesOpinionStatusFilter(row.statusBucket, statusFilter)
+  );
+  const activeConclavesCount = matchedRows.filter(
+    (row) => row.statusBucket === "active"
+  ).length;
+  const focusRow = focusConclaveId
+    ? matchedRows.find((row) => row.conclaveId === focusConclaveId) ?? null
+    : null;
+
+  const aggregateCounts = { forCount: 0, againstCount: 0, abstainCount: 0 };
+  const stanceCounts: Record<OpinionStanceFilter, number> = {
+    all: MATRIX_MEMBER_IDS.length,
+    for: 0,
+    against: 0,
+    abstain: 0,
+  };
+
+  const allShades: ShadeOpinionHeatmapEntry[] = MATRIX_MEMBER_IDS.map((sid) => {
+    const faction = model.factions[sid];
+    let forCount = 0;
+    let againstCount = 0;
+    let abstainCount = 0;
+    let participatingCount = 0;
+    let isSpeaking = false;
+    let hasLiveVote = false;
+    let firstParticipatingRow: VoteMatrixRow | null = null;
+    const recentCells: ShadeOpinionHeatmapEntry["recentCells"] = [];
+
+    for (const row of matchedRows) {
+      const cell = row.cells[sid];
+      if (!cell || !cell.participated) continue;
+      if (!firstParticipatingRow) firstParticipatingRow = row;
+      participatingCount += 1;
+      if (cell.isSpeaking) isSpeaking = true;
+      if (row.statusBucket === "active") hasLiveVote = true;
+
+      if (cell.position === "for") {
+        forCount += 1;
+        aggregateCounts.forCount += 1;
+      } else if (cell.position === "against") {
+        againstCount += 1;
+        aggregateCounts.againstCount += 1;
+      } else if (cell.position === "abstain") {
+        abstainCount += 1;
+        aggregateCounts.abstainCount += 1;
+      }
+
+      if (recentCells.length < 6) {
+        recentCells.push({
+          conclaveId: row.conclaveId,
+          topic: row.topic,
+          position: cell.position,
+          tone: cell.tone,
+          isActive: row.statusBucket === "active",
+        });
+      }
+    }
+
+    const activeSourceRow =
+      focusRow && focusRow.cells[sid]?.participated
+        ? focusRow
+        : firstParticipatingRow;
+    const currentCell = activeSourceRow ? activeSourceRow.cells[sid] : null;
+    const currentStance: VotePosition = currentCell?.position ?? "uninvolved";
+    const meta = VOTE_POSITION_META[currentStance];
+
+    if (
+      currentStance === "for" ||
+      currentStance === "against" ||
+      currentStance === "abstain"
+    ) {
+      stanceCounts[currentStance] += 1;
+    }
+
+    const bars = computePollingBarWidths(forCount, againstCount, abstainCount);
+    const momentumScore =
+      participatingCount === 0
+        ? 0
+        : Math.round(((forCount - againstCount) / participatingCount) * 100);
+    const heatIntensity =
+      participatingCount === 0
+        ? 0
+        : Math.min(1, Math.max(0.2, Math.abs(momentumScore) / 100));
+
+    return {
+      shadeId: sid,
+      shortName: faction.shortName,
+      faction,
+      currentStance,
+      currentStanceLabel: meta.label,
+      currentTone: meta.tone,
+      currentReason: currentCell?.reason ?? "No votes in filter",
+      isSpeaking,
+      hasLiveVote,
+      forCount,
+      againstCount,
+      abstainCount,
+      participatingCount,
+      bars,
+      momentumScore,
+      heatIntensity,
+      recentCells,
+      latestConclaveId: activeSourceRow?.conclaveId ?? null,
+    };
+  });
+
+  const aggregateBars = computePollingBarWidths(
+    aggregateCounts.forCount,
+    aggregateCounts.againstCount,
+    aggregateCounts.abstainCount
+  );
+  const visibleShades = filterOpinionHeatmapShades(allShades, stanceFilter);
+
+  return {
+    statusFilter,
+    stanceFilter,
+    statusCounts,
+    stanceCounts,
+    totalConclaves: model.rows.length,
+    matchedConclaves: matchedRows.length,
+    activeConclavesCount,
+    aggregateCounts,
+    aggregateBars,
+    allShades,
+    visibleShades,
+  };
+}
