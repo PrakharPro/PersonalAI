@@ -2946,6 +2946,65 @@ def _build_memory_replay_payload(
     }
 
 
+def _collect_brain_warmup_inputs(wctx: WorkbenchContext) -> tuple[list[Any], list[Any], Any, str | None]:
+    """Gather existing User Twin rules and recent episodic context without creating disk state."""
+    rules: list[Any] = []
+    twin = wctx.user_twin or (getattr(wctx.state, "user_twin", None) if wctx.state is not None else None)
+    if twin is not None and callable(getattr(twin, "get_status", None)):
+        try:
+            st = twin.get_status()
+            if isinstance(st, Mapping) and isinstance(st.get("rules"), list):
+                rules = list(st["rules"])
+        except Exception:
+            logger.debug("Warmup input UserTwin read failed", exc_info=True)
+
+    episodic: list[Any] = []
+    mem = wctx.memory
+    if mem is not None:
+        if callable(getattr(mem, "list_episodic_diary", None)):
+            try:
+                episodic.extend(list(mem.list_episodic_diary(limit=8) or ()))
+            except Exception:
+                logger.debug("Warmup input episodic diary read failed", exc_info=True)
+        if callable(getattr(mem, "list_open_loops", None)):
+            try:
+                episodic.extend(list(mem.list_open_loops(statuses=("open", "surfaced"), limit=6) or ()))
+            except Exception:
+                logger.debug("Warmup input open loops read failed", exc_info=True)
+        if callable(getattr(mem, "list_activity_log", None)):
+            try:
+                episodic.extend(list(mem.list_activity_log(days=7, limit=8) or ()))
+            except Exception:
+                logger.debug("Warmup input activity log read failed", exc_info=True)
+
+    indexer = wctx.indexer or (getattr(wctx.state, "indexer", None) if wctx.state is not None else None)
+    ws = str(getattr(wctx.state, "active_workspace_path", "") or "").strip() if wctx.state is not None else ""
+    if not ws and wctx.repo_root is not None:
+        ws = str(wctx.repo_root)
+    return rules, episodic, indexer, (ws or None)
+
+
+async def _run_workbench_brain_warmup(
+    wctx: WorkbenchContext,
+    *,
+    force: bool = False,
+    max_intents: int | None = None,
+) -> dict[str, Any] | None:
+    brain = wctx.brain or (getattr(wctx.state, "brain", None) if wctx.state is not None else None)
+    if brain is None or not callable(getattr(brain, "prefetch_warmup", None)):
+        return None
+    rules, episodic, indexer, ws_path = await asyncio.to_thread(_collect_brain_warmup_inputs, wctx)
+    return await brain.prefetch_warmup(
+        rules,
+        episodic,
+        indexer=indexer,
+        workspace_path=ws_path,
+        max_intents=max_intents,
+        bus=wctx.bus,
+        force=force,
+    )
+
+
 def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
     """Create the Starlette ASGI application for Kiri Workbench REST API + static React SPA."""
     cfg = wctx.config or {}
@@ -6279,6 +6338,66 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
 
         return await asyncio.to_thread(_gather_sync)
 
+    async def api_brain_warmup_status(_request: Request) -> JSONResponse:
+        brain = wctx.brain or (getattr(wctx.state, "brain", None) if wctx.state is not None else None)
+        if brain is not None and callable(getattr(brain, "get_warmup_status", None)):
+            return JSONResponse(_to_jsonable({"ok": True, **dict(brain.get_warmup_status())}))
+        cache = getattr(brain, "context_cache", None) if brain is not None else None
+        cached_count = int(getattr(cache, "size", 0) or 0) if cache is not None else 0
+        return JSONResponse(
+            {
+                "ok": True,
+                "status": "idle",
+                "ready": False,
+                "warming": False,
+                "enabled": False,
+                "cached_count": cached_count,
+                "max_entries": 0,
+                "populated_count": 0,
+                "total_intents": 0,
+                "processed_intents": 0,
+                "skipped_count": 0,
+                "failed_count": 0,
+                "duration_ms": 0,
+                "hit_rate": 0.0,
+                "exact_hits": 0,
+                "semantic_hits": 0,
+                "hits": 0,
+                "misses": 0,
+                "last_error": "",
+                "intents": [],
+            }
+        )
+
+    async def api_brain_warmup_trigger(request: Request) -> JSONResponse:
+        brain = wctx.brain or (getattr(wctx.state, "brain", None) if wctx.state is not None else None)
+        if brain is None or not callable(getattr(brain, "prefetch_warmup", None)):
+            return JSONResponse(
+                {"ok": False, "error": "Brain warmup unavailable", "ready": False, "cached_count": 0},
+                status_code=503,
+            )
+        body = await _json_body(request)
+        force = bool(body.get("force", False))
+        raw_max = body.get("max_intents")
+        max_intents = _safe_int_param(raw_max, default=0, min_value=1, max_value=64) if raw_max is not None else None
+        wait = bool(body.get("wait", False)) or str(request.query_params.get("wait") or "").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        if wait:
+            res = await _run_workbench_brain_warmup(wctx, force=force, max_intents=max_intents)
+            return JSONResponse(_to_jsonable({"ok": True, **(res or {})}))
+        _spawn_bg_task(
+            _run_workbench_brain_warmup(wctx, force=force, max_intents=max_intents),
+            name="kiri_brain_warmup",
+        )
+        cur = dict(brain.get_warmup_status()) if callable(getattr(brain, "get_warmup_status", None)) else {}
+        if cur and not cur.get("ready") and cur.get("enabled", True):
+            cur["warming"] = True
+            cur["status"] = "warming"
+        return JSONResponse(_to_jsonable({"ok": True, **cur}))
+
     async def api_command_center_activity(request: Request) -> JSONResponse:
         limit = _safe_int_param(request.query_params.get("limit"), default=40, min_value=1, max_value=100)
         category = str(request.query_params.get("category") or "all").strip().lower()
@@ -9390,6 +9509,10 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/command-center/overview", api_command_center_overview, methods=["GET"]),
         Route("/api/command-center/activity", api_command_center_activity, methods=["GET"]),
         Route("/api/command-center/activity/stream", api_command_center_activity_stream, methods=["GET"]),
+        Route("/brain/warmup-status", api_brain_warmup_status, methods=["GET"]),
+        Route("/api/brain/warmup-status", api_brain_warmup_status, methods=["GET"]),
+        Route("/brain/warmup", api_brain_warmup_trigger, methods=["POST"]),
+        Route("/api/brain/warmup", api_brain_warmup_trigger, methods=["POST"]),
         Route("/api/missions", api_missions, methods=["GET", "POST"]),
         Route("/api/missions/findings", api_mission_findings, methods=["GET"]),
         Route("/api/missions/findings/{finding_id}/ack", api_mission_finding_ack, methods=["POST"]),
@@ -9600,6 +9723,7 @@ class WorkbenchServer:
             self.port = int(port)
         self._server: Any = None
         self._task: asyncio.Task[None] | None = None
+        self._warmup_task: asyncio.Task[Any] | None = None
 
     @property
     def url(self) -> str:
@@ -9625,8 +9749,21 @@ class WorkbenchServer:
                 break
             await asyncio.sleep(0.05)
         logger.info("Kiri Workbench HTTP gateway listening on %s", self.url)
+        brain = self.wctx.brain or (getattr(self.wctx.state, "brain", None) if self.wctx.state is not None else None)
+        if brain is not None and callable(getattr(brain, "prefetch_warmup", None)):
+            self._warmup_task = asyncio.create_task(
+                _run_workbench_brain_warmup(self.wctx),
+                name="kiri_brain_startup_warmup",
+            )
 
     async def stop(self) -> None:
+        if self._warmup_task is not None and not self._warmup_task.done():
+            self._warmup_task.cancel()
+            try:
+                await self._warmup_task
+            except (asyncio.CancelledError, Exception):
+                pass
+        self._warmup_task = None
         if self._server is not None:
             self._server.should_exit = True
         if self._task is not None and not self._task.done():
