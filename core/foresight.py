@@ -13,6 +13,7 @@ import threading
 from typing import Any, Iterator, Mapping, Sequence
 import uuid
 
+from core.synapses.council_foresight_synapse import council_foresight_synapse
 from core.synapses.foresight_indexer_synapse import foresight_indexer_synapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -132,6 +133,7 @@ class ForesightEngine:
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._last_prewarm: dict[str, Any] | None = None
+        self._last_council_review: dict[str, Any] | None = None
         self.initialize()
 
     def _open_conn(self) -> sqlite3.Connection:
@@ -685,6 +687,9 @@ class ForesightEngine:
         limit: int = 5,
         domain_quota: Mapping[str, Any] | None = None,
         bus: Any = None,
+        council_engine: Any = None,
+        enable_council_review: bool = True,
+        include_challenged: bool = False,
     ) -> list[dict[str, Any]]:
         """Discover disjoint, non-duplicative next-stage RSI blueprint candidates."""
         candidates = get_upgrade_candidates(
@@ -708,15 +713,32 @@ class ForesightEngine:
             scope_mode=scope_mode,
             limit=limit,
             domain_quota=domain_quota,
+            council_engine=council_engine,
+            include_challenged=include_challenged,
             _prewarm=False,
+            _council_review=False,
         )
+        eff_bus = bus if bus is not None else self._bus
+        council_report: dict[str, Any] | None = None
+        if enable_council_review:
+            try:
+                candidates, council_report = _apply_council_gate(
+                    candidates,
+                    council_engine=council_engine,
+                    repo_root=repo_root,
+                    include_challenged=include_challenged,
+                    bus=eff_bus,
+                )
+                self._last_council_review = council_report
+            except Exception as exc:
+                logger.warning("Foresight council counter-argument check failed: %s", exc)
         prewarm_report: dict[str, Any] | None = None
         try:
             prewarm_report = foresight_indexer_synapse(
                 candidates,
                 indexer=indexer,
                 workspace_root=repo_root,
-                bus=bus if bus is not None else self._bus,
+                bus=eff_bus,
             )
             self._last_prewarm = prewarm_report
         except Exception as exc:
@@ -726,6 +748,13 @@ class ForesightEngine:
             "slugs": [str(c.get("slug") or "") for c in candidates],
             "scope_mode": scope_mode,
         }
+        if council_report is not None:
+            horizon_payload["council_review"] = council_report
+            horizon_payload["mean_risk_score"] = council_report.get("mean_risk_score", 0.0)
+            horizon_payload["challenged_count"] = council_report.get("challenged_count", 0)
+            horizon_payload["filtered_challenged_slugs"] = list(
+                council_report.get("filtered_challenged_slugs") or ()
+            )
         if prewarm_report is not None:
             horizon_payload["prewarm"] = prewarm_report
         self._emit_event(
@@ -734,6 +763,41 @@ class ForesightEngine:
             bus=bus,
         )
         return candidates
+
+
+def _apply_council_gate(
+    candidates: Sequence[Mapping[str, Any]],
+    *,
+    council_engine: Any = None,
+    repo_root: Path | str | None = None,
+    include_challenged: bool = False,
+    bus: Any = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    """Run Council stress test once, filter challenged items unless overridden, and rank by adjusted_gap_score."""
+    reviewed, report = council_foresight_synapse(
+        candidates,
+        council_engine=council_engine,
+        repo_root=repo_root,
+        reorder=False,
+        bus=bus,
+    )
+    filtered_slugs: list[str] = []
+    kept: list[dict[str, Any]] = []
+    for cand in reviewed:
+        crev = cand.get("council_review") if isinstance(cand.get("council_review"), Mapping) else {}
+        if not include_challenged and str(crev.get("verdict") or "") == "challenged":
+            filtered_slugs.append(str(cand.get("slug") or ""))
+            continue
+        kept.append(cand)
+    kept.sort(
+        key=lambda c: (
+            float((c.get("council_review") or {}).get("adjusted_gap_score", c.get("gap_score", 0.0))),
+            -float((c.get("council_review") or {}).get("risk_score", 0.0)),
+        ),
+        reverse=True,
+    )
+    report["filtered_challenged_slugs"] = filtered_slugs
+    return kept, report
 
 
 def get_upgrade_candidates(
@@ -758,7 +822,10 @@ def get_upgrade_candidates(
     scope_mode: str = "celestia_first",
     limit: int = 5,
     domain_quota: Mapping[str, Any] | None = None,
+    council_engine: Any = None,
+    include_challenged: bool = False,
     _prewarm: bool = True,
+    _council_review: bool = True,
 ) -> list[dict[str, Any]]:
     """Run `HorizonScanner` and return disjoint next-stage RSI blueprint candidates."""
     from core.foresight_scanner import HorizonScanner
@@ -803,6 +870,16 @@ def get_upgrade_candidates(
             limit=limit,
             domain_quota=domain_quota,
         )
+    if _council_review:
+        try:
+            candidates, _ = _apply_council_gate(
+                candidates,
+                council_engine=council_engine,
+                repo_root=repo_root,
+                include_challenged=include_challenged,
+            )
+        except Exception as exc:
+            logger.warning("Foresight council counter-argument check failed: %s", exc)
     if _prewarm and indexer is not None:
         try:
             foresight_indexer_synapse(candidates, indexer=indexer, workspace_root=repo_root)
