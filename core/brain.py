@@ -27,7 +27,7 @@ import httpx
 
 from core.episodic import rem_recall_surface
 from core.memory_eviction_hook import invalidate_on_recall
-from core.rag import live_cache_hook
+from core.rag import live_cache_hook, live_recall_hook
 from core.synapses import brain_cognition_recall_synapse
 from core.personalities import (
     PersonaSettings,
@@ -3022,11 +3022,13 @@ class HybridBrain:
         capability_manifest: str = "",
         context_cache: HybridContextCache | None = None,
         memory_store: Any = None,
+        recall_engine: Any = None,
     ) -> None:
         self.config: BrainConfig = (
             config if isinstance(config, BrainConfig) else BrainConfig.from_mapping(config, agent_cfg=agent_config)
         )
         self._memory_store: Any = memory_store
+        self._recall_engine: Any = recall_engine
         self._transport = transport
         self._now_dt_provider = now_dt_provider
         self._ollama_launcher = ollama_launcher
@@ -5643,6 +5645,23 @@ class HybridBrain:
             is_user_reply=is_user_reply,
             invalidate_fn=self.invalidate_context_cache,
         )
+        temporal_res = live_recall_hook.invalidate_on_chat_recall(
+            self,
+            context=ctx,
+            user_text=user_text,
+            is_user_reply=is_user_reply,
+            privacy_mode=privacy_active,
+            isolated=isolated,
+            invalidate_fn=self.invalidate_context_cache,
+        )
+        if temporal_res.get("lines"):
+            ctx = replace(
+                ctx,
+                retrieved_memories=live_recall_hook.merge_temporal_recall_lines(
+                    ctx.retrieved_memories,
+                    temporal_res["lines"],
+                ),
+            )
         if is_user_reply and not isolated and not privacy_active:
             mem_store = getattr(self, "_memory_store", None) or getattr(self, "memory_store", None) or getattr(self, "memory", None)
             if mem_store is not None:
