@@ -17,6 +17,17 @@ from typing import Any, Final
 import uuid
 
 from core.bus import Event, Priority
+from core.shade_memory.conversation_tracks import (
+    MAX_CHAMBER_TURNS,
+    MAX_MEMORIES_PER_SHADE,
+    MAX_SOVEREIGN_MEMORIES,
+    append_chamber_turn,
+    normalize_chamber_conversations,
+    rank_shade_memories,
+    record_shade_memory_entry,
+    record_sovereign_memory_entry,
+    serialize_chamber_conversations,
+)
 from core.token_budget import (
     BudgetDecision,
     ThrottleLevel,
@@ -39,7 +50,6 @@ SHADE_IDS: Final[tuple[str, ...]] = ("reason", "space", "time", "life", "death",
 DECREE_PIPELINE: Final[tuple[str, ...]] = ("time", "reason", "life", "space", "death")
 TIER_ORDER: Final[tuple[str, ...]] = ("nano", "fast", "agent", "deep")
 SOVEREIGN_MODEL_TIER: Final[str] = "agent"
-MAX_MEMORIES_PER_SHADE: Final[int] = 25
 MAX_PERSONA_CHARS: Final[int] = 480
 MAX_EDICTS: Final[int] = 200
 DEFAULT_PER_RUN_SOFT_CAP_TOKENS: Final[int] = 120_000
@@ -249,9 +259,6 @@ GRAND_ARCHITECT_TOOLS: Final[frozenset[str]] = frozenset(
         "celestia_blackboard",
     }
 )
-
-MAX_CHAMBER_TURNS: Final[int] = 40
-MAX_SOVEREIGN_MEMORIES: Final[int] = 25
 
 AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
     # Logos (reason)
@@ -2357,11 +2364,10 @@ class HeavenlyPrinciples:
             if isinstance(raw.get("sovereign_memories"), list):
                 self._sovereign_memories = [dict(m) for m in raw["sovereign_memories"] if isinstance(m, dict)][-MAX_SOVEREIGN_MEMORIES:]
             if isinstance(raw.get("chamber_conversations"), dict):
-                loaded_ch: dict[str, list[dict[str, Any]]] = {}
-                for k, v in raw["chamber_conversations"].items():
-                    if isinstance(v, list):
-                        loaded_ch[str(k)] = [dict(m) for m in v if isinstance(m, dict)][-MAX_CHAMBER_TURNS:]
-                self._chamber_conversations = loaded_ch
+                self._chamber_conversations = normalize_chamber_conversations(
+                    raw.get("chamber_conversations"),
+                    max_turns=MAX_CHAMBER_TURNS,
+                )
             if isinstance(raw.get("token_economy"), dict):
                 inc_ec = raw["token_economy"]
                 base_ec = self._default_token_economy()
@@ -2407,9 +2413,10 @@ class HeavenlyPrinciples:
             "shades": self._shades,
             "edicts": self._edicts[-MAX_EDICTS:],
             "sovereign_memories": self._sovereign_memories[-MAX_SOVEREIGN_MEMORIES:],
-            "chamber_conversations": {
-                k: v[-MAX_CHAMBER_TURNS:] for k, v in self._chamber_conversations.items()
-            },
+            "chamber_conversations": serialize_chamber_conversations(
+                self._chamber_conversations,
+                max_turns=MAX_CHAMBER_TURNS,
+            ),
             "token_economy": {
                 **self._token_economy,
                 "advisories": list(self._token_economy.get("advisories") or [])[-MAX_TOKEN_ADVISORIES:],
@@ -2478,33 +2485,32 @@ class HeavenlyPrinciples:
         clean_reply, _ = strip_shade_stance_tag(reply_text, default_stance=stance)
         if not clean_reply:
             return
-        ts = _now_iso()
         with self._lock:
-            conv = self._chamber_conversations.setdefault(canon, [])
-            conv.append({"id": f"ch_{uuid.uuid4().hex[:8]}", "role": "user", "content": str(user_text).strip(), "ts": ts})
-            conv.append(
-                {
-                    "id": f"ch_{uuid.uuid4().hex[:8]}",
-                    "role": "assistant",
-                    "entity_id": canon,
-                    "content": clean_reply,
-                    "stance": stance,
-                    "mood_state": mood_state,
-                    "model": model,
-                    "ts": ts,
-                }
+            appended = append_chamber_turn(
+                self._chamber_conversations,
+                canon,
+                user_text,
+                clean_reply,
+                stance=stance,
+                model=model,
+                mood_state=mood_state,
+                ts=_now_iso(),
+                max_turns=MAX_CHAMBER_TURNS,
             )
-            self._chamber_conversations[canon] = conv[-MAX_CHAMBER_TURNS:]
-            self._persist_locked()
+            if appended is not None:
+                self._persist_locked()
 
     def record_sovereign_memory(self, summary: str) -> None:
-        clean = " ".join(str(summary or "").split()).strip()[:200]
-        if not clean:
-            return
         with self._lock:
-            self._sovereign_memories.append({"id": f"sov_{uuid.uuid4().hex[:6]}", "ts": _now_iso(), "summary": clean})
-            self._sovereign_memories = self._sovereign_memories[-MAX_SOVEREIGN_MEMORIES:]
-            self._persist_locked()
+            prev_len = len(self._sovereign_memories)
+            self._sovereign_memories = record_sovereign_memory_entry(
+                self._sovereign_memories,
+                summary,
+                ts=_now_iso(),
+                max_memories=MAX_SOVEREIGN_MEMORIES,
+            )
+            if len(self._sovereign_memories) != prev_len or str(summary or "").strip():
+                self._persist_locked()
 
     def _derive_mood(self, shade: Mapping[str, Any]) -> str:
         status = str(shade.get("status") or "active")
@@ -2556,43 +2562,16 @@ class HeavenlyPrinciples:
         actors: Sequence[str] = (),
         pinned: bool | None = None,
     ) -> dict[str, Any]:
-        clean_kind = kind if kind in ("triumph", "grievance", "rivalry", "redemption", "edict") else "edict"
-        clean_sum = " ".join(str(summary or "").split()).strip()[:200]
-        is_pinned = bool(weight >= 8) if pinned is None else bool(pinned)
-        mems: list[dict[str, Any]] = shade.setdefault("memories", [])
-
-        # Routine win folding
-        if clean_kind == "triumph" and weight <= 5 and mems:
-            last = mems[-1]
-            if last.get("kind") == "triumph" and int(last.get("weight") or 0) <= 5 and not last.get("pinned"):
-                cnt = int(last.get("count") or 1) + 1
-                last["count"] = cnt
-                last["ts"] = _now_iso()
-                last["summary"] = f"Completed {cnt} consecutive clean orders (latest: {clean_sum[:100]})"
-                return last
-
-        entry = {
-            "id": f"mem_{uuid.uuid4().hex[:6]}",
-            "ts": _now_iso(),
-            "kind": clean_kind,
-            "weight": int(weight),
-            "pinned": is_pinned,
-            "count": 1,
-            "actors": [str(a) for a in actors] or [shade["id"]],
-            "summary": clean_sum,
-        }
-        mems.append(entry)
-
-        # Salience-preserving eviction
-        while len(mems) > MAX_MEMORIES_PER_SHADE:
-            unpinned = [i for i, m in enumerate(mems) if not m.get("pinned")]
-            if unpinned:
-                # Lowest weight + recency index bonus
-                victim_idx = min(unpinned, key=lambda i: (int(mems[i].get("weight") or 0), i))
-            else:
-                victim_idx = 0
-            mems.pop(victim_idx)
-        return entry
+        return record_shade_memory_entry(
+            shade,
+            kind=kind,
+            summary=summary,
+            weight=weight,
+            actors=actors,
+            pinned=pinned,
+            ts=_now_iso(),
+            max_memories=MAX_MEMORIES_PER_SHADE,
+        )
 
     def _append_edict_locked(
         self,
@@ -2726,12 +2705,7 @@ class HeavenlyPrinciples:
         allowed = s.get("effective_authorities") or []
         stripped = s.get("stripped_authorities") or {}
 
-        # Rank top 2 memories by (pinned, weight, ts)
-        mems = sorted(
-            s.get("memories") or [],
-            key=lambda m: (bool(m.get("pinned")), int(m.get("weight") or 0), str(m.get("ts") or "")),
-            reverse=True,
-        )[:2]
+        mems = rank_shade_memories(s.get("memories"), limit=2)
         mem_parts = [f"[{m.get('kind', 'edict')}] {str(m.get('summary') or '')[:90]}" for m in mems]
 
         stripped_parts = [f"{a} (held by {_holder_label(h)})" for a, h in sorted(stripped.items())]
@@ -3266,11 +3240,7 @@ class HeavenlyPrinciples:
                 extra += " [present rival in this exchange]"
             bond_lines.append(f"- {o_name} ({o_title}): {b_val:+d} ({rel}){extra}")
 
-        mems = sorted(
-            s.get("memories") or [],
-            key=lambda m: (bool(m.get("pinned")), int(m.get("weight") or 0), str(m.get("ts") or "")),
-            reverse=True,
-        )[:8]
+        mems = rank_shade_memories(s.get("memories"), limit=8)
         mem_lines = [f"- [{m.get('kind', 'edict')}] {m.get('summary', '')}" for m in mems]
 
         req_label = (
