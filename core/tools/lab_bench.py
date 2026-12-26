@@ -12,6 +12,7 @@ import statistics
 import time
 from typing import Any, Final
 
+from core.synapses import code_intel_synapse
 from core.tools.workspace import is_reparse_or_junction
 
 _MAX_FILE_BYTES: Final[int] = 2_000_000
@@ -306,7 +307,9 @@ def run_lab_experiment(
     mode: str, *, workspace_root: Path, path: str | None = None, pattern: str | None = None, flags: str = "",
     samples: list[str] | None = None, fuzz_count: int = 0, seed: int = 42, values: list[Any] | None = None,
     column: str | None = None, bins: int = 8, data: Any = None, fmt: str | None = None,
-    checks: list[dict[str, Any]] | None = None, timeout_s: float = 3.0,
+    checks: list[dict[str, Any]] | None = None, graph_mode: str = "who_calls", target: str = "",
+    venv_package: str = "", venv_symbol: str = "", venv_path: str | Path | None = None,
+    max_hops: int = 3, limit: int = 40, db_path: Path | None = None, timeout_s: float = 3.0,
 ) -> dict[str, Any]:
     """Run a deterministic, bounded (<5s), workspace-contained empirical micro-experiment with secret redaction."""
     eff_mode, raw_t = str(mode or "").strip().lower(), _to_float(timeout_s)
@@ -322,9 +325,15 @@ def run_lab_experiment(
             _, rows = _load_rows(workspace_root, path, data, fmt, deadline)
             results = [_eval_check(rows, c, deadline) for c in checks if isinstance(c, dict)]
             res = {"ok": True, "mode": "property", "row_count": len(rows), "all_passed": all(r["passed"] for r in results), "checks": results}
-        else: res = {"ok": False, "mode": eff_mode, "error": f"Unsupported mode: {eff_mode!r}. Use regex, stats, profile, or property."}
+        elif eff_mode == "code_graph":
+            res = code_intel_synapse.execute_code_graph(
+                workspace_root, graph_mode=graph_mode, target=target, path=path,
+                venv_package=venv_package, venv_symbol=venv_symbol, venv_path=venv_path,
+                max_hops=max_hops, limit=limit, deadline=deadline, db_path=db_path,
+            )
+        else: res = {"ok": False, "mode": eff_mode, "error": f"Unsupported mode: {eff_mode!r}. Use regex, stats, profile, property, or code_graph."}
     except LabContainmentError: raise
-    except _LabTimeoutError as exc: res = {"ok": False, "mode": eff_mode, "timed_out": True, "error": str(exc)}
+    except (_LabTimeoutError, TimeoutError) as exc: res = {"ok": False, "mode": eff_mode, "timed_out": True, "error": str(exc)}
     except (re.error, ValueError, json.JSONDecodeError, FileNotFoundError, OSError) as exc: res = {"ok": False, "mode": eff_mode, "error": str(exc)}
     res["duration_ms"], res["timeout_s"] = int((time.monotonic() - t0) * 1000), eff_timeout
     return redact_secrets(res)
