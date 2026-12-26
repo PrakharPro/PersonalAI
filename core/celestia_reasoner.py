@@ -15,6 +15,7 @@ import time
 from typing import Any
 import uuid
 
+from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from core.cognition import compute_escalator
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
@@ -258,14 +259,28 @@ class CelestiaReasoner:
         bus: Any = None,
         max_history: int = 30,
         escalator: compute_escalator.ComputeEscalator | None = None,
+        belief_graph: BeliefGraph | None = None,
+        belief_db_path: Path | str | None = None,
     ) -> None:
         self._trees_path = Path(trees_path)
         self._brain = brain
         self._bus = bus
         self._max_history = max(5, int(max_history))
         self._escalator = escalator
+        if belief_graph is not None:
+            self._belief_graph = belief_graph
+        elif belief_db_path is not None:
+            self._belief_graph = BeliefGraph(db_path=belief_db_path)
+        elif self._trees_path != DEFAULT_TREES_PATH:
+            self._belief_graph = BeliefGraph(db_path=self._trees_path.with_name("belief_graph.sqlite3"))
+        else:
+            self._belief_graph = BeliefGraph()
         self._runs: list[dict[str, Any]] = []
         self._load()
+
+    @property
+    def belief_graph(self) -> BeliefGraph:
+        return self._belief_graph
 
     def _load(self) -> None:
         if not self._trees_path.is_file():
@@ -404,6 +419,7 @@ class CelestiaReasoner:
         compute_gear: str | None = None,
         route_recommendation: Mapping[str, Any] | None = None,
         escalator: compute_escalator.ComputeEscalator | None = None,
+        belief_graph: BeliefGraph | None = None,
     ) -> dict[str, Any]:
         clean_problem = str(problem or "").strip()
         if not clean_problem:
@@ -584,6 +600,14 @@ class CelestiaReasoner:
                 escalator=eff_escalator,
             )
 
+        eff_belief_graph = belief_graph if belief_graph is not None else self._belief_graph
+        belief_ledger = eff_belief_graph.record_reasoning_run(
+            clean_problem,
+            nodes,
+            winner_id=best_node["id"],
+            run_id=eff_run_id,
+        )
+
         result = {
             "ok": True,
             "run_id": eff_run_id,
@@ -598,6 +622,7 @@ class CelestiaReasoner:
             "voi_flipped": voi_flipped,
             "duration_ms": duration_ms,
             "created_at": time.time(),
+            "belief_ledger": belief_ledger,
         }
         self._runs.append(result)
         self._runs = self._runs[-self._max_history :]
