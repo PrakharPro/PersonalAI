@@ -47,7 +47,7 @@ _ATHENA_PR_REVIEW_SYSTEM_PROMPT = (
     "- NEVER penalize extracted submodules created in compliance with Turn-1 `repair_instructions`, and NEVER invent brand-new stylistic or UX-preference objections that were omitted on Turn 1!\n\n"
     "Evaluate the diff honestly on four strict axes (0.0 to 10.0):\n"
     "1. `wiring_completeness`: Are ALL new backend helpers, routes, and UI components actually wired end-to-end into live runtime callers / views (not dead island code tested only by isolated unit tests)?\n"
-    "2. `user_value`: Grade real **Cognitive & Instrument Capability Delta** — what can Kiri now reason about, verify, sense, compute, forge, or solve end-to-end that she literally could NOT do before? Score <= 4.5 (`REQUEST_CHANGES`) on echo-only forged tool templates (returning static dicts/constants), duplicate sticky-note wrappers around UserTwin directives, zero-capability file shuffles, or passive decorative UI panels lacking a real backend intelligence/instrument. Reward bounded (<=360 LOC) cognitive engines, new secret-redacted senses, analytical tools, and real input-transforming execution with behavioral tests.\n"
+    "2. `user_value`: Grade real **Cognitive & Instrument Capability Delta** — what can Kiri now reason about, verify, sense, compute, forge, or solve end-to-end that she literally could NOT do before? Score <= 4.5 (`REQUEST_CHANGES`) on echo-only forged tool templates (returning static dicts/constants), duplicate sticky-note wrappers around UserTwin directives, zero-capability file shuffles, or passive decorative UI panels lacking a real backend intelligence/instrument. Score <= 5.0 (`REQUEST_CHANGES`) on redundant sibling re-wiring of already-connected organ pairs that adds no new live user/chat capability. Reward bounded (<=360 LOC) cognitive engines, new secret-redacted senses, analytical tools, and real input-transforming execution with behavioral tests.\n"
     "3. `modularity`: Is the code clean, lean, well-decomposed into appropriate modules (not stuffing huge blocks into already-massive files)?\n"
     "4. `non_redundancy`: Does it avoid duplicating existing features, shortcuts (like Ctrl+K), routes, or palettes?\n\n"
     "DECISION RULES:\n"
@@ -536,6 +536,75 @@ def inspect_diff_engineering_gates(
                     f"Remove '__path__' assignment from '{rel}' and place submodules inside a non-colliding package directory."
                 )
 
+    # Gate 7: Anti-wrapper / non-canonical core/ directory sprawl guard
+    wrapper_violations: list[str] = []
+    _canonical_core_pkgs = frozenset({"cognition", "tools", "synapses", "security", "rag", "rsi"})
+    _wrapper_check_prefixes = ("core/synapses/", "core/cognition/")
+    import ast as _ast_g7
+
+    for rel in sorted(non_test_deltas.keys()):
+        if not rel.endswith(".py") or int(non_test_deltas[rel]["pre_loc"]) > 0:
+            continue
+        file_path = wt / rel
+        if not file_path.is_file():
+            continue
+        parts = Path(rel).parts
+        if len(parts) >= 3 and parts[0] == "core" and parts[1] not in _canonical_core_pkgs:
+            # Allow existing directories already tracked at base_ref (only block brand-new sprawl dirs)
+            dir_check = run_git_sync(wt, ["ls-tree", "-d", base_ref, f"core/{parts[1]}"], timeout_s=8.0)
+            already_existed = dir_check.returncode == 0 and bool((dir_check.stdout or "").strip())
+            if not already_existed:
+                msg = (
+                    f"Directory sprawl guard (Gate 7): new package 'core/{parts[1]}/' for '{rel}' is outside canonical packages "
+                    f"({', '.join(sorted(_canonical_core_pkgs))})."
+                )
+                wrapper_violations.append(msg)
+                violations.append(msg)
+                repair_hints.append(
+                    f"Relocate '{rel}' into a canonical package (core/cognition/, core/tools/, core/synapses/, core/security/, or core/rag/)."
+                )
+        if rel.startswith(_wrapper_check_prefixes):
+            post_txt = prod_corpus.get(rel, "")
+            if post_txt and "def run(" not in post_txt:
+                try:
+                    tree = _ast_g7.parse(post_txt)
+                    fn_nodes = [
+                        n for n in _ast_g7.walk(tree) if isinstance(n, (_ast_g7.FunctionDef, _ast_g7.AsyncFunctionDef))
+                    ]
+                    control_nodes = sum(
+                        1
+                        for fn in fn_nodes
+                        for n in _ast_g7.walk(fn)
+                        if isinstance(
+                            n,
+                            (
+                                _ast_g7.If,
+                                _ast_g7.For,
+                                _ast_g7.AsyncFor,
+                                _ast_g7.While,
+                                _ast_g7.Try,
+                                _ast_g7.ListComp,
+                                _ast_g7.DictComp,
+                                _ast_g7.SetComp,
+                                _ast_g7.GeneratorExp,
+                            ),
+                        )
+                    )
+                    stmt_count = sum(len(fn.body) for fn in fn_nodes)
+                    if fn_nodes and control_nodes < 2 and stmt_count < 4:
+                        msg = (
+                            f"Thin passthrough wrapper guard (Gate 7): '{rel}' adds boilerplate forwarding "
+                            f"without substantive branching/transformation logic (control_nodes={control_nodes}, stmts={stmt_count})."
+                        )
+                        wrapper_violations.append(msg)
+                        violations.append(msg)
+                        repair_hints.append(
+                            f"Replace thin forwarding in '{rel}' with substantive domain logic, validation, and branching, "
+                            "or call the target organ directly from the caller."
+                        )
+                except SyntaxError:
+                    pass
+
     return {
         "passed": len(violations) == 0,
         "net_non_test_loc": net_non_test_loc,
@@ -545,6 +614,7 @@ def inspect_diff_engineering_gates(
         "island_symbols": island_symbols,
         "stub_violations": stub_violations,
         "collision_violations": collision_violations,
+        "wrapper_violations": wrapper_violations,
         "violations": tuple(violations),
         "repair_hints": tuple(repair_hints),
     }

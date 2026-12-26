@@ -9,6 +9,7 @@ from typing import Any
 from core.rsi.athena.codebase_map import extract_ts_exported_symbols
 from core.rsi.athena.iq_gauntlet import evaluate_red_queen_gauntlet
 from core.rsi.athena.noosphere_substrates import scan_noosphere_frontiers
+from core.rsi.athena.saturation_and_epics import compute_saturation_ledger, scan_next_epic_stages
 from core.rsi.athena.synaptogenesis import scan_organ_synaptogenesis
 from core.rsi.config import run_git_sync
 from core.rsi.conveyor import _blueprint_fingerprint, _slugify, title_similarity_jaccard
@@ -304,11 +305,15 @@ def build_summit_frontier_packet(
     synaptogenesis = scan_organ_synaptogenesis(root, claimed_text=claimed_blob, cursor=cursor)
     iq_gauntlet = evaluate_red_queen_gauntlet(root, synaptogenesis_report=synaptogenesis, claimed_text=claimed_blob)
     noosphere_frontiers = scan_noosphere_frontiers(root, claimed_text=claimed_blob, cursor=cursor)
+    saturation_ledger = compute_saturation_ledger(root, recent_merged=recent_merged)
+    next_epic_stages = scan_next_epic_stages(root, claimed_text=claimed_blob, cursor=cursor)
 
     return {
         "theme_cursor": cursor,
         "product_horizon_theme": active_theme,
         "noosphere_frontiers": noosphere_frontiers,
+        "saturation_ledger": saturation_ledger,
+        "next_epic_stages": next_epic_stages,
         "synaptogenesis_catalysts": synaptogenesis["unwired_synergy_catalysts"][:6],
         "synapse_density_pct": synaptogenesis["synapse_density_pct"],
         "iq_gauntlet": iq_gauntlet,
@@ -369,13 +374,20 @@ def synthesize_evergreen_blueprints(
         existing_titles_low.add(title.lower())
         return True
 
-    # Source 0: P10 Darwin-Bench live-fire cognitive organ repair blueprints
+    # Source 0: P10 Darwin-Bench live-fire cognitive organ repair blueprints (L1 + L2)
     gauntlet_p0 = packet.get("iq_gauntlet") if isinstance(packet.get("iq_gauntlet"), Mapping) else {}
     for d_bp in (gauntlet_p0.get("darwin_failing_blueprints") or ()):
         if len(results) >= target_n:
             break
         if isinstance(d_bp, Mapping):
             _try_accept(dict(d_bp))
+
+    # Source 0.5: Gen-2 Superpower Epics — next unlocked stage in strict dependency order
+    for epic_bp in (packet.get("next_epic_stages") or ()):
+        if len(results) >= target_n:
+            break
+        if isinstance(epic_bp, Mapping):
+            _try_accept(dict(epic_bp))
 
     # Source 1: Noosphere cognitive-intelligence catalysts (45% primary priority!)
     noosphere = packet.get("noosphere_frontiers") if isinstance(packet.get("noosphere_frontiers"), Mapping) else {}
@@ -420,7 +432,13 @@ def synthesize_evergreen_blueprints(
             }
         )
 
-    # Source 4: Cross-lobe Synaptogenesis organ-fusion bridges
+    # Source 4: Cross-lobe Synaptogenesis organ-fusion bridges (skip saturated pairs!)
+    sat_ledger = packet.get("saturation_ledger") if isinstance(packet.get("saturation_ledger"), Mapping) else {}
+    sat_pairs = {
+        tuple(sorted((str(p[0]).lower(), str(p[1]).lower())))
+        for p in (sat_ledger.get("saturated_pairs") or ())
+        if len(p) == 2
+    }
     for cat in (packet.get("synaptogenesis_catalysts") or ()):
         if len(results) >= target_n:
             break
@@ -432,6 +450,8 @@ def synthesize_evergreen_blueprints(
         if (root / bridge).exists():
             continue
         sa, sb = Path(oa).stem, Path(ob).stem
+        if tuple(sorted((sa.lower(), sb.lower()))) in sat_pairs:
+            continue
         slug = _slugify(f"synapse-{sa}-{sb}")
         _try_accept(
             {

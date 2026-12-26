@@ -218,7 +218,8 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
     "workspace_exec": (
         "fs_read", "fs_write", "fs_edit", "fs_list", "fs_ops", "fs_multi_edit",
         "fs_apply_patch", "fs_search", "fs_move", "fs_move_copy", "fs_delete",
-        "fs_archive", "code_search", "code_symbols", "dev_read_file_slice",
+        "fs_archive", "code_search", "code_symbols", "code_graph", "lab_bench",
+        "code_graph_lab_bench", "venv_introspect", "dev_read_file_slice",
         "dev_search_code", "dev_tail_logs", "dev_run_check", "shell_exec", "shell_bg",
         "shell_exec_elevated", "shell_bg_start", "shell_bg_status", "shell_bg_input",
         "shell_bg_list", "python_exec", "doc_read", "doc_create",
@@ -246,7 +247,7 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "user_twin_status", "user_twin_manage",
         "activity_log_read", "recent_events_read",
     ),
-    "rag_index": ("knowledge_search", "knowledge_manage", "code_search", "code_symbols"),
+    "rag_index": ("knowledge_search", "knowledge_manage", "code_search", "code_symbols", "code_graph"),
     "time_travel_checkpoints": ("checkpoint_manage",),
     "foresight": ("foresight_predict", "foresight_feedback"),
     "missions_scheduler": (
@@ -256,7 +257,7 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "automation_delete", "automation_run_now",
     ),
     # Naberius (life)
-    "tool_forge": ("forge_tool", "forge_manage"),
+    "tool_forge": ("forge_tool", "forge_manage", "tool_evolution_migrate"),
     "prompt_evolution": ("evolver_status", "evolver_run", "persona_configure"),
     "skill_synthesis": ("skill_manage", "skill_create", "skill_list", "skill_read", "skill_delete"),
     "team_spawn": (

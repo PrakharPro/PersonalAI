@@ -21,6 +21,7 @@ from core.rsi.athena.frontier_scanner import (
     synthesize_evergreen_blueprints,
 )
 from core.rsi.athena.preflight import compile_athena_contract
+from core.rsi.athena.saturation_and_epics import is_proposal_saturated
 from core.rsi.capability_scorecard import evaluate_proposal_impact
 from core.rsi.config import extract_json_dict, run_git_sync, sanitize_rsi_text
 from core.rsi.conveyor import (
@@ -338,6 +339,11 @@ class UpgradeCabinetSummitRunner:
             if hasattr(self.memory, "list_rsi_runs")
             else []
         )
+        ready_runs = (
+            list(await asyncio.to_thread(self.memory.list_rsi_runs, status="ready_to_merge", limit=15) or [])
+            if hasattr(self.memory, "list_rsi_runs")
+            else []
+        )
 
         eff_high = max(1, min(20, int(high_watermark)))
         active_items = [*open_items, *in_prog_items]
@@ -385,6 +391,8 @@ class UpgradeCabinetSummitRunner:
                 "track_quotas": track_quotas,
                 "product_horizon_theme": pkt.get("product_horizon_theme"),
                 "noosphere_frontiers": pkt.get("noosphere_frontiers"),
+                "saturation_ledger": pkt.get("saturation_ledger"),
+                "next_epic_stages": pkt.get("next_epic_stages"),
                 "synaptogenesis_catalysts": pkt.get("synaptogenesis_catalysts"),
                 "synapse_density_pct": pkt.get("synapse_density_pct"),
                 "iq_gauntlet": pkt.get("iq_gauntlet"),
@@ -399,7 +407,7 @@ class UpgradeCabinetSummitRunner:
                     for it in (*active_items, *blocked_items)[:12]
                 ],
                 "do_not_repeat_recent_slugs": [
-                    str(r.get("slug") or "") for r in recent_merged[:10] if str(r.get("slug") or "").strip()
+                    str(r.get("slug") or "") for r in (*ready_runs, *recent_merged)[:15] if str(r.get("slug") or "").strip()
                 ],
                 "arena_vulnerable_targets": arena_vulns[:4],
                 "blackboard_open_items": blackboard_items[:6],
@@ -459,7 +467,7 @@ class UpgradeCabinetSummitRunner:
         existing_titles = {str(it.get("title") or "").strip().lower() for it in (*active_items, *blocked_items)}
         known_titles: list[str] = [
             *(str(it.get("title") or "") for it in (*active_items, *blocked_items, *resolved_items)),
-            *(str(r.get("title") or "") for r in recent_merged),
+            *(str(r.get("title") or "") for r in (*ready_runs, *recent_merged)),
         ]
         known_tests = {
             str(f).replace("\\", "/").strip().lower()
@@ -572,8 +580,19 @@ class UpgradeCabinetSummitRunner:
                             explicit_user_goal=user_pitch,
                         )
 
+                        sat_ledger = packet.get("saturation_ledger") if isinstance(packet.get("saturation_ledger"), Mapping) else {}
+                        is_sat, sat_reason = is_proposal_saturated(
+                            prop.files_in_scope,
+                            sat_ledger,
+                            is_epic=bool(raw_bp.get("epic_id")),
+                            is_darwin_fix=str(prop.slug).startswith("darwin-"),
+                            has_user_pitch=bool(user_pitch.strip()),
+                        )
+
                         if not safe_ok:
                             gate_note = f"unsafe:{safe_reason}"
+                        elif is_sat:
+                            gate_note = sat_reason
                         elif not prop.files_in_scope:
                             gate_note = "no_files_in_scope"
                         elif _is_self_refactor_rsi_split(prop, track):
@@ -646,6 +665,9 @@ class UpgradeCabinetSummitRunner:
                                     "athena_score": pitch_score,
                                     "base_head_sha": head_sha,
                                     "strikes": 0,
+                                    "epic_id": raw_bp.get("epic_id"),
+                                    "stage_index": raw_bp.get("stage_index"),
+                                    "stage_total": raw_bp.get("stage_total"),
                                     "blueprint": bp_dict,
                                 },
                                 now=now_utc,

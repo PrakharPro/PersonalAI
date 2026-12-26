@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from core.belief_graph import BeliefGraph
+from core.rsi.athena.darwin_ladder import run_darwin_ladder
 from core.cognition.claim_verifier import verify_draft_claims
 from core.cognition.compute_escalator import (
     ComputeEscalator,
@@ -251,66 +252,44 @@ _CHALLENGE_SPECS: tuple[dict[str, Any], ...] = (
 
 
 def run_darwin_bench(repo_root: Path | None = None) -> dict[str, Any]:
-    """Execute all 7 deterministic live-fire behavioral organ challenges in temp sandboxes."""
-    _ = repo_root
+    """Execute Level-1 organ checks and Level-2 live integration ladder in temp sandboxes."""
     t0 = time.perf_counter()
     results: list[dict[str, Any]] = []
     failing_blueprints: list[dict[str, Any]] = []
-
     for spec in _CHALLENGE_SPECS:
-        cid = str(spec["id"])
-        fn: Callable[[], tuple[bool, str]] = spec["fn"]
+        cid, fn = str(spec["id"]), spec["fn"]
         c0 = time.perf_counter()
         try:
             passed, detail = fn()
         except Exception as exc:
             passed, detail = False, f"{type(exc).__name__}: {exc}"
         c_ms = round((time.perf_counter() - c0) * 1000.0, 2)
-        results.append(
-            {
-                "id": cid,
-                "passed": bool(passed),
-                "detail": str(detail),
-                "elapsed_ms": c_ms,
-                "files_in_scope": list(spec["files_in_scope"]),
-            }
-        )
+        results.append({"id": cid, "passed": bool(passed), "detail": str(detail), "elapsed_ms": c_ms, "files_in_scope": list(spec["files_in_scope"])})
         if not passed:
             files = list(spec["files_in_scope"])
-            failing_blueprints.append(
-                {
-                    "probe_id": f"darwin_{cid}",
-                    "slug": f"darwin-fix-{cid.replace('_', '-')}",
-                    "track": "iq_gauntlet",
-                    "domain": "kiri_core",
-                    "priority": 10,
-                    "tier": 1,
-                    "title": f"Darwin-Bench: {spec['title']}",
-                    "detail": str(detail),
-                    "problem_statement": f"Live-fire Darwin-Bench challenge '{cid}' failed: {detail}",
-                    "user_value": f"Restores real end-to-end live-fire behavioral IQ on '{cid}'.",
-                    "proposed_architecture": (
-                        f"Fix the failing runtime path exercised by Darwin-Bench '{cid}' in {files[0]} "
-                        "without weakening the behavioral assertion."
-                    ),
-                    "entry_point_wiring": f"Ensure {files[0]} passes core.rsi.athena.darwin_bench.{cid} end-to-end.",
-                    "files_in_scope": files,
-                    "acceptance_criteria": [
-                        f"run_darwin_bench() passes challenge '{cid}'",
-                        "Existing unit tests pass with zero regressions",
-                    ],
-                    "touches_overlay": False,
-                }
-            )
-
-    passed_count = sum(1 for r in results if r["passed"])
-    total = len(results)
-    score = round((100.0 * passed_count / total), 1) if total else 0.0
+            failing_blueprints.append({
+                "probe_id": f"darwin_{cid}", "slug": f"darwin-fix-{cid.replace('_', '-')}",
+                "track": "iq_gauntlet", "domain": "kiri_core", "priority": 10, "tier": 1,
+                "title": f"Darwin-Bench: {spec['title']}", "detail": str(detail),
+                "problem_statement": f"Live-fire Darwin-Bench challenge '{cid}' failed: {detail}",
+                "user_value": f"Restores real end-to-end live-fire behavioral IQ on '{cid}'.",
+                "proposed_architecture": f"Fix the failing runtime path exercised by Darwin-Bench '{cid}' in {files[0]} without weakening the behavioral assertion.",
+                "entry_point_wiring": f"Ensure {files[0]} passes core.rsi.athena.darwin_bench.{cid} end-to-end.",
+                "files_in_scope": files, "acceptance_criteria": [f"run_darwin_bench() passes challenge '{cid}'", "Existing unit tests pass with zero regressions"],
+                "touches_overlay": False,
+            })
+    passed_count, total = sum(1 for r in results if r["passed"]), len(results)
+    l1_score = round((100.0 * passed_count / total), 1) if total else 0.0
+    ladder = run_darwin_ladder(Path(repo_root).resolve() if repo_root is not None else Path.cwd())
+    l2_score = float(ladder.get("level2_score") or 0.0)
+    failing_blueprints.extend(list(ladder.get("failing_blueprints") or ()))
     return {
-        "darwin_bench_score": score,
-        "passed_count": passed_count,
-        "total_challenges": total,
-        "challenges": results,
-        "failing_blueprints": failing_blueprints,
+        "darwin_bench_score": l1_score, "passed_count": passed_count, "total_challenges": total,
+        "level1_score": l1_score, "level1_passed": passed_count, "level1_total": total,
+        "level2_score": l2_score, "level2_passed": int(ladder.get("passed_count") or 0),
+        "level2_total": int(ladder.get("total_challenges") or 0),
+        "level2_challenges": list(ladder.get("challenges") or ()),
+        "combined_score": round(0.5 * l1_score + 0.5 * l2_score, 1),
+        "challenges": results, "failing_blueprints": failing_blueprints,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }

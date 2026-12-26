@@ -129,7 +129,7 @@ def _sample_values_for_schema(prop: Mapping[str, Any]) -> tuple[Any, Any]:
         "array": ([1, 2, 3], [10, 20, 30, 40]),
         "object": ({"a": 1}, {"b": 2, "c": 3}),
     }
-    return samples.get(typ, ("alpha_sample", "beta_789_xyz"))
+    return samples.get(typ, ("alpha_sample", "beta two three 789"))
 
 
 def synthesize_behavioral_cases(parameters: Mapping[str, Any] | None = None) -> list[dict[str, Any]]:

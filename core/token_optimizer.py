@@ -35,6 +35,7 @@ CORE_ENGINEERING_PACK: Final[tuple[str, ...]] = tuple(
         {
             "artifact_publish",
             "checkpoint_manage",
+            "code_graph",
             "code_search",
             "code_symbols",
             "fs_edit",
@@ -43,11 +44,13 @@ CORE_ENGINEERING_PACK: Final[tuple[str, ...]] = tuple(
             "fs_search",
             "fs_write",
             "git_inspect",
+            "lab_bench",
             "memory_search",
             "python_exec",
             "self_inspect",
             "shell_exec",
             "todo_manage",
+            "venv_introspect",
         }
     )
 )

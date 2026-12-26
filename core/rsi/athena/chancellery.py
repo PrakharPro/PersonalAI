@@ -483,6 +483,9 @@ class AthenaChancelleryDaemon:
             "darwin_bench_score": fit.get("darwin_bench_score"),
             "darwin_passed": fit.get("darwin_passed", 0),
             "darwin_total": fit.get("darwin_total", 0),
+            "darwin_l2_score": fit.get("darwin_l2_score"),
+            "darwin_l2_passed": fit.get("darwin_l2_passed", 0),
+            "darwin_l2_total": fit.get("darwin_l2_total", 0),
             "unlocked_tier": fit["unlocked_tier"],
             "passed_count": fit.get("passed_count", 0),
             "total_probes": fit.get("total_probes", 0),
@@ -511,6 +514,9 @@ class AthenaChancelleryDaemon:
                     "darwin_bench_score": fit.get("darwin_bench_score"),
                     "darwin_passed": fit.get("darwin_passed", 0),
                     "darwin_total": fit.get("darwin_total", 0),
+                    "darwin_l2_score": fit.get("darwin_l2_score"),
+                    "darwin_l2_passed": fit.get("darwin_l2_passed", 0),
+                    "darwin_l2_total": fit.get("darwin_l2_total", 0),
                     "unlocked_tier": fit["unlocked_tier"],
                     "passed_count": fit.get("passed_count", 0),
                     "total_probes": fit.get("total_probes", 0),
@@ -987,8 +993,11 @@ class AthenaChancelleryDaemon:
         max_items: int | None = None,
         claimed_files: set[str] | None = None,
         active_fe_count: int = 0,
+        blocked_titles: set[str] | None = None,
+        blocked_run_ids: set[int] | None = None,
+        active_epic_ids: set[str] | None = None,
     ) -> tuple[list[dict[str, Any]], list[RSIProposal]]:
-        """Pick up to `max_items` (default 4) file-disjoint items respecting `max_frontend_per_wave` and live active scopes."""
+        """Pick up to `max_items` file-disjoint items respecting frontend cap, ready_to_merge dedup, and Epic ordering."""
         cap = max(1, min(5, int(max_items if max_items is not None else self.config.max_parallel_per_wave)))
         max_fe = max(1, min(cap, int(self.config.max_frontend_per_wave)))
         sorted_items = sorted(
@@ -998,9 +1007,23 @@ class AthenaChancelleryDaemon:
         selected_items: list[dict[str, Any]] = []
         selected_props: list[RSIProposal] = []
         eff_claimed: set[str] = set(claimed_files or ())
+        eff_blocked_titles = {str(t).strip().lower() for t in (blocked_titles or ()) if str(t).strip()}
+        eff_blocked_rids = {int(r) for r in (blocked_run_ids or ())}
+        eff_epics = {str(e).strip() for e in (active_epic_ids or ()) if str(e).strip()}
         fe_count = max(0, int(active_fe_count))
 
         for it in sorted_items:
+            raw_rid = it.get("linked_run_id")
+            if raw_rid is not None and int(raw_rid) in eff_blocked_rids:
+                continue
+            ttl_low = str(it.get("title") or "").strip().lower()
+            if ttl_low and ttl_low in eff_blocked_titles:
+                continue
+            ev = it.get("evidence") if isinstance(it.get("evidence"), Mapping) else {}
+            bp = ev.get("blueprint") if isinstance(ev.get("blueprint"), Mapping) else {}
+            epic_id = str(ev.get("epic_id") or bp.get("epic_id") or "").strip()
+            if epic_id and epic_id in eff_epics:
+                continue
             prop = _proposal_from_backlog_item(it)
             scope = _normalize_scope_set(prop.files_in_scope if prop is not None else (it.get("suggested_files") or ()))
             if scope and (scope & eff_claimed):
@@ -1012,6 +1035,8 @@ class AthenaChancelleryDaemon:
             if prop is not None:
                 selected_props.append(prop)
             eff_claimed.update(scope)
+            if epic_id:
+                eff_epics.add(epic_id)
             if touches_fe:
                 fe_count += 1
             if len(selected_items) >= cap:
@@ -1094,11 +1119,25 @@ class AthenaChancelleryDaemon:
                 if not open_items:
                     return {"ok": True, "skipped": True, "reason": "pile_empty"}
 
+                blocked_titles: set[str] = set()
+                blocked_rids: set[int] = set()
+                if hasattr(self.memory, "list_rsi_runs"):
+                    for st_name in ("ready_to_merge", "merged"):
+                        for rr in (await asyncio.to_thread(self.memory.list_rsi_runs, status=st_name, limit=25) or ()):
+                            if rr.get("id") is not None:
+                                blocked_rids.add(int(rr["id"]))
+                            if st_name == "ready_to_merge" and rr.get("title"):
+                                blocked_titles.add(str(rr["title"]).strip().lower())
+                            elif st_name == "merged" and rr.get("title"):
+                                blocked_titles.add(str(rr["title"]).strip().lower())
+
                 wave_items, wave_props = self.select_next_2wide_wave(
                     open_items,
                     max_items=free_slots,
                     claimed_files=active_claimed_files,
                     active_fe_count=active_fe_count,
+                    blocked_titles=blocked_titles,
+                    blocked_run_ids=blocked_rids,
                 )
                 if not wave_items:
                     return {
@@ -1326,6 +1365,9 @@ class AthenaChancelleryDaemon:
                         "darwin_bench_score": fit.get("darwin_bench_score"),
                         "darwin_passed": fit.get("darwin_passed", 0),
                         "darwin_total": fit.get("darwin_total", 0),
+                        "darwin_l2_score": fit.get("darwin_l2_score"),
+                        "darwin_l2_passed": fit.get("darwin_l2_passed", 0),
+                        "darwin_l2_total": fit.get("darwin_l2_total", 0),
                         "unlocked_tier": fit["unlocked_tier"],
                         "passed_count": fit.get("passed_count", 0),
                         "total_probes": fit.get("total_probes", 0),
