@@ -301,7 +301,7 @@ async def run_backend(
         from core.brain import HybridBrain, load_dotenv
 
         load_dotenv(PROJECT_ROOT / ".env")
-        brain = HybridBrain(brain_cfg, agent_config=agent_cfg)
+        brain = HybridBrain(brain_cfg, agent_config=agent_cfg, memory_store=memory_store)
         state.set_privacy_mode(brain.privacy_mode)
 
     from core.projects import ProjectJail, ProjectsConfig

@@ -25,6 +25,7 @@ import urllib.parse
 
 import httpx
 
+from core.episodic import rem_recall_surface
 from core.memory_eviction_hook import invalidate_on_recall
 from core.rag import live_cache_hook
 from core.synapses import brain_cognition_recall_synapse
@@ -3020,10 +3021,12 @@ class HybridBrain:
         monotonic_clock: Callable[[], float] = time.monotonic,
         capability_manifest: str = "",
         context_cache: HybridContextCache | None = None,
+        memory_store: Any = None,
     ) -> None:
         self.config: BrainConfig = (
             config if isinstance(config, BrainConfig) else BrainConfig.from_mapping(config, agent_cfg=agent_config)
         )
+        self._memory_store: Any = memory_store
         self._transport = transport
         self._now_dt_provider = now_dt_provider
         self._ollama_launcher = ollama_launcher
@@ -3145,6 +3148,7 @@ class HybridBrain:
             "autonomous_timeouts": 0,
             "autonomous_fallbacks": 0,
             "episodic_requests": 0,
+            "rem_open_loops_surfaced": 0,
             "tool_loops": 0,
             "tool_calls_executed": 0,
             "context_compactions": 0,
@@ -5639,6 +5643,37 @@ class HybridBrain:
             is_user_reply=is_user_reply,
             invalidate_fn=self.invalidate_context_cache,
         )
+        if is_user_reply and not isolated and not privacy_active:
+            mem_store = getattr(self, "_memory_store", None) or getattr(self, "memory_store", None) or getattr(self, "memory", None)
+            if mem_store is not None:
+                try:
+                    now_wall = float(self._now_dt_provider().timestamp())
+                except Exception:
+                    now_wall = time.time()
+                try:
+                    loop_cand = rem_recall_surface.select_next_open_loop_to_surface(
+                        mem_store,
+                        now_wall=now_wall,
+                        exclude_lines=ctx.open_loops_lines,
+                    )
+                    if loop_cand is not None and loop_cand.get("id") is not None:
+                        surfaced = rem_recall_surface.surface_open_loop(
+                            mem_store,
+                            int(loop_cand["id"]),
+                            now=now_wall,
+                        ) or loop_cand
+                        recall_line = rem_recall_surface.format_open_loop_recall_line(surfaced)
+                        if recall_line:
+                            ctx = replace(
+                                ctx,
+                                open_loops_lines=rem_recall_surface.merge_open_loop_lines(
+                                    ctx.open_loops_lines,
+                                    recall_line,
+                                ),
+                            )
+                            self.stats["rem_open_loops_surfaced"] = int(self.stats.get("rem_open_loops_surfaced", 0)) + 1
+                except Exception:
+                    logger.debug("rem_recall_surface live recall hook failed", exc_info=True)
         messages = self.build_messages(user_text, context=ctx, mode=eff_mode, image_b64=image_b64, include_history=include_history)
         self.stats["requests"] += 1
         eff_surface = "chat_window" if str(ctx.surface).strip().lower() == "chat_window" else "bubble"
