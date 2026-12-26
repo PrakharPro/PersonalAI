@@ -27,6 +27,7 @@ import httpx
 
 from core.memory_eviction_hook import invalidate_on_recall
 from core.rag import live_cache_hook
+from core.synapses import brain_cognition_recall_synapse
 from core.personalities import (
     PersonaSettings,
     compose_dynamic_system_prompt,
@@ -5686,6 +5687,23 @@ class HybridBrain:
                     parsed = parse_brain_response(raw_text, snark_locked=bool(ctx.snark_locked))
                     if self._last_finish_reason == "length" and "token limit" not in parsed["bubble"].lower() and "truncated" not in parsed["bubble"].lower():
                         parsed["bubble"] = f"{parsed['bubble']}\n\n_(truncated at token limit)_"
+                try:
+                    verify_res = brain_cognition_recall_synapse.recall_into_verification(
+                        self,
+                        user_text=user_text,
+                        draft_text=parsed["bubble"],
+                        context=ctx,
+                        mode=eff_mode,
+                        thread_id=eff_tid,
+                        finish_reason=self._last_finish_reason,
+                    )
+                    if verify_res.triggered and verify_res.adjusted_bubble:
+                        parsed["bubble"] = verify_res.adjusted_bubble
+                except Exception as exc:
+                    self.stats["verification_failure"] = int(self.stats.get("verification_failure", 0)) + 1
+                    logger.warning("brain_cognition_recall_synapse verification failed: %s", exc, exc_info=True)
+                    if parsed["bubble"] and "[verification unavailable]" not in parsed["bubble"]:
+                        parsed["bubble"] = f"{parsed['bubble']}\n\n[verification unavailable]"
                 if parsed["bubble"] and include_history:
                     self._append_history_pair(str(user_text).strip(), parsed["bubble"], parsed.get("subvocal", ""), thread_id=eff_tid, speaker_label=cur_speaker)
                     self._turn_counts[eff_tid] = self._turn_counts.get(eff_tid, 0) + 1
