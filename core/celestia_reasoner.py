@@ -18,6 +18,7 @@ import uuid
 from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from core.cognition import compute_escalator, failure_autopsy
+from core.cognition.belief_ledger_synapse import BeliefLedgerSynapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_reasoner")
@@ -261,6 +262,7 @@ class CelestiaReasoner:
         escalator: compute_escalator.ComputeEscalator | None = None,
         belief_graph: BeliefGraph | None = None,
         belief_db_path: Path | str | None = None,
+        belief_ledger: BeliefLedgerSynapse | None = None,
         autopsy_engine: failure_autopsy.FailureAutopsyEngine | None = None,
     ) -> None:
         self._trees_path = Path(trees_path)
@@ -276,6 +278,9 @@ class CelestiaReasoner:
             self._belief_graph = BeliefGraph(db_path=self._trees_path.with_name("belief_graph.sqlite3"))
         else:
             self._belief_graph = BeliefGraph()
+        self._belief_ledger = (
+            belief_ledger if belief_ledger is not None else BeliefLedgerSynapse(belief_graph=self._belief_graph)
+        )
         self._autopsy = autopsy_engine if autopsy_engine is not None else failure_autopsy.FailureAutopsyEngine()
         self._captured_tool_errors: list[dict[str, Any]] = []
         self._runs: list[dict[str, Any]] = []
@@ -284,6 +289,10 @@ class CelestiaReasoner:
     @property
     def belief_graph(self) -> BeliefGraph:
         return self._belief_graph
+
+    @property
+    def belief_ledger(self) -> BeliefLedgerSynapse:
+        return self._belief_ledger
 
     def resolve_compute_plan(
         self,
@@ -295,8 +304,11 @@ class CelestiaReasoner:
         verify_code: bool | None = None,
         tool_errors: Sequence[Mapping[str, Any] | str] | None = None,
         mark_rules_injected: bool = True,
+        problem: str = "",
+        workspace_path: str | Path | None = None,
+        hypotheses: Sequence[Mapping[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Resolve compute plan and distill captured tool errors into scored test-time avoidance rules."""
+        """Resolve compute plan, distill tool errors, and register AST call-graph belief edges."""
         plan = resolve_compute_plan(
             compute_gear=compute_gear,
             route_recommendation=route_recommendation,
@@ -313,9 +325,40 @@ class CelestiaReasoner:
             engine=self._autopsy,
             mark_injected=mark_rules_injected,
         )
+        belief_ledger = self._belief_ledger
+        ws_root = Path(workspace_path) if workspace_path else PROJECT_ROOT
+        eff_topic = str(problem or f"compute_plan:{plan['gear']}").strip()
+        ast_edges: list[dict[str, Any]] = []
+        if hypotheses:
+            for h in hypotheses:
+                reg = belief_ledger.register_hypothesis_edge(
+                    topic=str(h.get("topic") or eff_topic),
+                    hypothesis_id=str(h.get("hypothesis_id") or ""),
+                    caller=str(h.get("caller") or ""),
+                    callee=str(h.get("callee") or ""),
+                    source_file=str(h.get("source_file") or ""),
+                    line_no=int(h.get("line_no") or 0),
+                    code_snippet=str(h.get("code_snippet") or ""),
+                    statement=str(h.get("statement") or ""),
+                    workspace_root=ws_root,
+                    record_evidence=bool(h.get("record_evidence", False)),
+                )
+                ast_edges.extend(reg["edges"])
+        else:
+            reg = belief_ledger.register_hypothesis_edge(
+                topic=eff_topic,
+                hypothesis_id=f"plan:{plan['gear']}",
+                caller="CelestiaReasoner.resolve_compute_plan",
+                callee=f"compute_gear.{plan['gear']}",
+                source_file="core/celestia_reasoner.py",
+                workspace_root=ws_root,
+                record_evidence=False,
+            )
+            ast_edges.extend(reg["edges"])
         plan["avoidance_rules"] = autopsy["active_rules"]
         plan["pruned_rules"] = autopsy["pruned_rules"]
         plan["avoidance_prompt_block"] = autopsy["prompt_block"]
+        plan["ast_belief_edges"] = ast_edges
         return plan
 
     def _load(self) -> None:
@@ -470,6 +513,8 @@ class CelestiaReasoner:
             verify_code=verify_code,
             tool_errors=tool_errors,
             mark_rules_injected=True,
+            problem=clean_problem,
+            workspace_path=workspace_path,
         )
         avoidance_rules = plan["avoidance_rules"]
         avoidance_block = plan["avoidance_prompt_block"]
@@ -656,6 +701,19 @@ class CelestiaReasoner:
             winner_id=best_node["id"],
             run_id=eff_run_id,
         )
+        eff_synapse = (
+            self._belief_ledger
+            if eff_belief_graph is self._belief_graph
+            else BeliefLedgerSynapse(belief_graph=eff_belief_graph)
+        )
+        ast_summary = eff_synapse.record_competing_hypotheses_ast(
+            topic=clean_problem,
+            nodes=nodes,
+            belief_ledger=belief_ledger,
+            workspace_root=eff_ws or PROJECT_ROOT,
+        )
+        belief_ledger["ast_call_graph"] = ast_summary
+        belief_ledger["persisted_ast_edges"] = len(eff_synapse.list_hypothesis_edges(topic=clean_problem))
         if avoidance_rules and best_node["verification_ok"] is True:
             self._autopsy.record_outcome([r["rule_id"] for r in avoidance_rules], prevented_error=True)
 
@@ -676,6 +734,7 @@ class CelestiaReasoner:
             "duration_ms": duration_ms,
             "created_at": time.time(),
             "belief_ledger": belief_ledger,
+            "ast_belief_edges": ast_summary["edges"],
         }
         self._runs.append(result)
         self._runs = self._runs[-self._max_history :]
