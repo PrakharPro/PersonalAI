@@ -15,6 +15,16 @@ from typing import Any, Final
 
 from core.affect import KiriAffectEngine
 from core.brain import BrainContext
+from core.episodic.rem_recall_surface import (
+    OPEN_LOOP_COOLDOWN_S,
+    OPEN_LOOP_MAX_AGE_DAYS,
+    OPEN_LOOP_MAX_SURFACES,
+    OPEN_LOOP_TRUSTED_SOURCES,
+    expire_stale_open_loops,
+    resolve_open_loop,
+    select_next_open_loop_to_surface,
+    surface_open_loop,
+)
 from core.memory import MemoryRecord, MemoryStore, ProvenanceError, fetch_unprompted_self_log
 from core.state import CompanionState
 from ui.protocol import is_valid_pose
@@ -29,12 +39,6 @@ _DURABLE_CANDIDATE_CATEGORIES: frozenset[str] = frozenset(
     {"facts", "preferences", "goals", "projects", "entities", "decisions", "workflows", "habits", "running_jokes"}
 )
 
-OPEN_LOOP_COOLDOWN_S: Final[float] = 64800.0
-OPEN_LOOP_MAX_SURFACES: Final[int] = 3
-OPEN_LOOP_MAX_AGE_DAYS: Final[int] = 14
-OPEN_LOOP_TRUSTED_SOURCES: Final[frozenset[str]] = frozenset(
-    {"user_explicit", "system_observed", "assistant_inferred"}
-)
 OPEN_LOOP_SOURCE_TYPES: Final[frozenset[str]] = frozenset(
     {"user_chat", "focus_session", "tutor_help", "diary", "curiosity", "affective_residue"}
 )
@@ -276,86 +280,6 @@ def create_open_loop(
         pass
 
     return memory.create_open_loop(**kwargs)
-
-
-def expire_stale_open_loops(
-    memory: Any,
-    *,
-    max_age_days: int = OPEN_LOOP_MAX_AGE_DAYS,
-    max_surfaces: int = OPEN_LOOP_MAX_SURFACES,
-    now: float | None = None,
-) -> int:
-    if memory is None or not hasattr(memory, "expire_stale_open_loops"):
-        return 0
-    return int(
-        memory.expire_stale_open_loops(
-            max_age_days=max_age_days,
-            max_surfaces=max_surfaces,
-            now=now,
-        )
-    )
-
-
-def select_next_open_loop_to_surface(
-    memory: Any,
-    *,
-    now_wall: float | None = None,
-) -> dict[str, Any] | None:
-    """Expire stale loops and return the highest-priority eligible loop outside its 18h cooldown."""
-    if memory is None or not hasattr(memory, "list_open_loops"):
-        return None
-    eff_now = float(time.time() if now_wall is None else now_wall)
-    expire_stale_open_loops(
-        memory,
-        max_age_days=OPEN_LOOP_MAX_AGE_DAYS,
-        max_surfaces=OPEN_LOOP_MAX_SURFACES,
-        now=eff_now,
-    )
-    candidates: list[dict[str, Any]] = []
-    for loop in memory.list_open_loops(statuses=("open", "surfaced"), limit=25):
-        trust = str(loop.get("source_trust", "") or "").strip().lower()
-        if trust not in OPEN_LOOP_TRUSTED_SOURCES:
-            continue
-        if int(loop.get("surface_count", 0) or 0) >= OPEN_LOOP_MAX_SURFACES:
-            continue
-        cd_until = loop.get("cooldown_until")
-        if cd_until is not None and eff_now < float(cd_until):
-            continue
-        candidates.append(dict(loop))
-    if not candidates:
-        return None
-    candidates.sort(
-        key=lambda item: (
-            -int(item.get("priority", 5) or 5),
-            float(item.get("created_at", 0.0) or 0.0),
-            int(item.get("id", 0) or 0),
-        )
-    )
-    return candidates[0]
-
-
-def surface_open_loop(
-    memory: Any,
-    loop_id: int,
-    *,
-    cooldown_s: float = OPEN_LOOP_COOLDOWN_S,
-    now: float | None = None,
-) -> dict[str, Any] | None:
-    if memory is None or not hasattr(memory, "surface_open_loop"):
-        return None
-    return memory.surface_open_loop(int(loop_id), cooldown_s=float(cooldown_s), now=now)
-
-
-def resolve_open_loop(
-    memory: Any,
-    loop_id: int,
-    *,
-    status: str = "resolved",
-    now: float | None = None,
-) -> bool:
-    if memory is None or not hasattr(memory, "resolve_open_loop"):
-        return False
-    return bool(memory.resolve_open_loop(int(loop_id), status=status, now=now))
 
 
 @dataclass(slots=True)
