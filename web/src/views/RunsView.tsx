@@ -27,6 +27,7 @@ import { api } from "../api";
 import { DiffLinesView } from "../components/CodeBlock";
 import { GoalPlannerPanel } from "../components/GoalPlannerPanel";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
+import { RsiFailureDiagnosisCard } from "../components/RsiFailureDiagnosisCard";
 import { TelemetryDashboard } from "../components/TelemetryDashboard";
 import {
   isProjectRunActive,
@@ -36,7 +37,7 @@ import {
   isWorkerJobActive,
   useWorkbenchStore,
 } from "../store";
-import type { RunFilterKind, TeamBoardMessage, TeamRunInfo } from "../types";
+import type { RsiFailureAnalysis, RunFilterKind, TeamBoardMessage, TeamRunInfo } from "../types";
 
 const TEAM_ROLES = ["researcher", "architect", "coder", "reviewer", "tester", "designer"];
 
@@ -53,6 +54,7 @@ interface UnifiedRun {
   sortMs: number;
   output?: string;
   error?: string;
+  failureAnalysis?: RsiFailureAnalysis | null;
   diffStat?: string;
   changedFiles?: string[];
   builderBackend?: string;
@@ -277,13 +279,16 @@ export function RunsView() {
         kind: "rsi",
         rawId: rid,
         title: r.slug ? `${r.slug} (#${rid})` : `RSI #${rid}`,
-        subtitle: r.summary || r.phase || "",
+        subtitle: r.failure_analysis?.category_label
+          ? `${r.failure_analysis.category_label} · ${r.failure_analysis.will_retry ? "Will retry" : "No auto-retry"}`
+          : r.summary || r.phase || "",
         status: r.status || "diagnosing",
         active: isRsiRunActive(r),
         isError: st === "failed" || st === "rejected" || st === "rolled_back",
         threadId: r.thread_id || "default",
         sortMs: toMs(r.updated_at ?? r.created_at),
         error: r.error,
+        failureAnalysis: r.failure_analysis || null,
         diffStat: r.diff_stat,
         builderBackend: r.builder_backend,
         phase: r.phase,
@@ -905,10 +910,14 @@ export function RunsView() {
                   </div>
                 ) : (
                   <>
-                    {selected.error && (
-                      <pre className="p-3 rounded-xl bg-[var(--danger)]/10 border border-[var(--danger)]/30 font-mono text-xs text-[var(--danger)] whitespace-pre-wrap">
-                        {stripAnsi(selected.error)}
-                      </pre>
+                    {selected.failureAnalysis ? (
+                      <RsiFailureDiagnosisCard diagnosis={selected.failureAnalysis} />
+                    ) : (
+                      selected.error && (
+                        <pre className="p-3 rounded-xl bg-[var(--danger)]/10 border border-[var(--danger)]/30 font-mono text-xs text-[var(--danger)] whitespace-pre-wrap">
+                          {stripAnsi(selected.error)}
+                        </pre>
+                      )
                     )}
                     <pre className="p-3.5 rounded-xl bg-[var(--code-bg)] border border-[var(--border-subtle)] font-mono text-xs leading-relaxed text-[var(--code-text)] whitespace-pre-wrap min-h-[180px]">
                       {detailLogs || stripAnsi(selected.output || selected.subtitle || "Waiting for output...")}

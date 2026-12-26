@@ -229,6 +229,24 @@ export interface WorkerJobInfo {
   created_at?: string | number;
   updated_at?: string | number;
   cancellable?: boolean;
+  failure_analysis?: RsiFailureAnalysis | null;
+}
+
+export interface RsiFailureAnalysis {
+  category: string;
+  category_label: string;
+  verdict_type: "real_defect" | "false_positive_or_transient" | "not_required" | "user_action" | "policy_guard" | string;
+  verdict_badge: string;
+  plain_explanation: string;
+  evidence_points: string[];
+  will_retry: boolean;
+  retry_status: string;
+  retry_plan: string;
+  backlog_id?: number | null;
+  backlog_status?: string | null;
+  strikes: number;
+  max_strikes: number;
+  raw_error?: string;
 }
 
 export interface RsiRunInfo {
@@ -264,6 +282,24 @@ export interface RsiRunInfo {
   created_at?: string | number;
   updated_at?: string | number;
   cancellable?: boolean;
+  failure_analysis?: RsiFailureAnalysis | null;
+}
+
+export interface RsiFailureAnalysis {
+  category: string;
+  category_label: string;
+  verdict_type: "real_defect" | "false_positive_or_transient" | "not_required" | "user_action" | "policy_guard" | string;
+  verdict_badge: string;
+  plain_explanation: string;
+  evidence_points: string[];
+  will_retry: boolean;
+  retry_status: string;
+  retry_plan: string;
+  backlog_id?: number | null;
+  backlog_status?: string | null;
+  strikes: number;
+  max_strikes: number;
+  raw_error?: string;
 }
 
 export interface RsiCampaignInfo {
@@ -948,6 +984,8 @@ export interface OuroborosOverview {
       title?: string;
       slug?: string;
       status?: string;
+      error?: string;
+      failure_analysis?: RsiFailureAnalysis | null;
       builder_backend?: string;
       ts?: string;
     }>;

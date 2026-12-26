@@ -488,3 +488,90 @@ def test_athena_rest_routes_directives_and_chamber_chat(tmp_path: Path) -> None:
     r_clr = client.delete("/api/shades/athena/conversation")
     assert r_clr.status_code == 200
     assert r_clr.json()["messages"] == []
+
+
+def test_structured_failure_diagnosis_answers_why_verdict_and_retry_disposition(tmp_path: Path) -> None:
+    from core.rsi.athena import diagnose_rsi_failure
+
+    # 1. Blocked by Athena PR Gate (real quality defect, Strike 1/2 -> still open in queue -> WILL RETRY!)
+    bl_open = {
+        "id": 53,
+        "status": "open",
+        "priority": 8,
+        "title": "Steward Ronova Death Conclave Memory",
+        "evidence": {"strikes": 1},
+    }
+    diag_pr = diagnose_rsi_failure(
+        {
+            "id": 57,
+            "status": "failed",
+            "title": "Steward Ronova Death Conclave Memory",
+            "error": "RuntimeError: Athena PR Review rejected (4.0/10): Static engineering gate blocked merge (4 violation(s)): Diff exceeds lean net non-test LOC cap (+1167 > +550 LOC for track='feature').",
+            "proposal": {"backlog_id": 53},
+        },
+        backlog_item=bl_open,
+    )
+    assert diag_pr is not None
+    assert diag_pr["category"] == "pr_review_rejected"
+    assert diag_pr["verdict_type"] == "real_defect"
+    assert diag_pr["will_retry"] is True
+    assert "Strike 1/2" in diag_pr["retry_plan"]
+    assert any("1167" in e for e in diag_pr["evidence_points"])
+
+    # 2. Not required / no upgrade needed -> WILL NOT RETRY
+    diag_nr = diagnose_rsi_failure(
+        {
+            "id": 60,
+            "status": "failed",
+            "error": "No upgrade needed: Feature already exists in core/brain.py",
+            "proposal": {"no_upgrade_needed": True, "reason": "Already implemented"},
+        }
+    )
+    assert diag_nr is not None
+    assert diag_nr["category"] == "not_required"
+    assert diag_nr["verdict_type"] == "not_required"
+    assert diag_nr["will_retry"] is False
+
+    # 3. Interrupted by process restart -> Transient (not a code defect) + Quarantined backlog -> NO AUTO-RETRY
+    bl_blocked = {"id": 44, "status": "blocked", "priority": 7, "title": "Restarted Spec", "evidence": {"strikes": 2}}
+    diag_rst = diagnose_rsi_failure(
+        {"id": 56, "status": "failed", "title": "Restarted Spec", "error": "Interrupted by process restart"},
+        backlog_item=bl_blocked,
+    )
+    assert diag_rst is not None
+    assert diag_rst["category"] == "interrupted_restart"
+    assert diag_rst["verdict_type"] == "false_positive_or_transient"
+    assert diag_rst["will_retry"] is False
+    assert diag_rst["retry_status"] == "quarantined"
+
+    # 4. End-to-end REST check: /api/runs attaches failure_analysis automatically
+    mem = _make_memory(tmp_path)
+    bus = EventBus()
+    bl = mem.upsert_rsi_backlog_item(
+        fingerprint="fp_diag_api",
+        title="Diag API Spec",
+        problem_statement="Test",
+        source="athena_chancellery",
+        priority=8,
+        suggested_files=["core/brain.py"],
+        evidence={"strikes": 1},
+    )
+    run = mem.create_rsi_run(
+        slug="diag-api-spec",
+        title="Diag API Spec",
+        trigger_source="self_diagnosis",
+        proposal={"slug": "diag-api-spec", "backlog_id": bl["id"]},
+        status="failed",
+    )
+    mem.update_rsi_run(run["id"], status="failed", error="AgyTimeoutError: agy turn timed out after 1200.0s")
+    app = build_workbench_app(WorkbenchContext(memory=mem, bus=bus))
+    client = TestClient(app)
+    r = client.get("/api/runs")
+    assert r.status_code == 200
+    rsi_list = r.json()["rsi_runs"]
+    assert len(rsi_list) == 1
+    fa = rsi_list[0]["failure_analysis"]
+    assert fa["category"] == "timeout_transient"
+    assert fa["verdict_type"] == "false_positive_or_transient"
+    assert fa["will_retry"] is True
+

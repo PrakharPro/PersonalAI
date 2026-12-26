@@ -14,6 +14,7 @@ import { api } from "../../../api";
 import { useWorkbenchStore } from "../../../store";
 import type { AthenaStatusSnapshot } from "../../../types";
 import { EntitySigil } from "../../EntityVisuals";
+import { RsiFailureDiagnosisCard } from "../../RsiFailureDiagnosisCard";
 import { useCelestiaLayoutStore } from "../celestiaLayoutStore";
 import { StatusChip, type CelestiaTone } from "../CelestiaPrimitives";
 import { AthenaHealthAndReviews } from "./AthenaHealthAndReviews";
@@ -44,6 +45,7 @@ export function AthenaChancelleryPanel({
   const [directiveDraft, setDirectiveDraft] = useState("");
   const [refreshingHealth, setRefreshingHealth] = useState(false);
   const [togglingLoop, setTogglingLoop] = useState(false);
+  const [expandedRunId, setExpandedRunId] = useState<number | null>(null);
 
   const athena: AthenaStatusSnapshot | null = localAthena || data?.darwinian?.athena || (data?.darwinian?.conveyor as AthenaStatusSnapshot | undefined) || null;
 
@@ -503,7 +505,7 @@ export function AthenaChancelleryPanel({
               </p>
             ) : (
               <ul className="space-y-1.5">
-                {recentRsiRuns.slice(0, 5).map((run, idx) => {
+                {recentRsiRuns.slice(0, 6).map((run, idx) => {
                   const st = String(run.status || "unknown").toLowerCase();
                   const stTone: CelestiaTone =
                     st === "merged"
@@ -513,20 +515,49 @@ export function AthenaChancelleryPanel({
                       : st === "failed" || st === "rejected" || st === "rolled_back"
                       ? "err"
                       : "cyan";
+                  const diag = run.failure_analysis || null;
+                  const runKey = Number(run.id ?? idx + 1);
+                  const isExpanded = expandedRunId === runKey;
                   return (
                     <li
                       key={run.id ?? idx}
-                      className="rounded border border-[var(--cel-hairline)] px-2.5 py-1.5 text-[11.5px] space-y-0.5"
+                      className="rounded border border-[var(--cel-hairline)] px-2.5 py-1.5 text-[11.5px] space-y-1"
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono text-[10.5px] text-[var(--cel-text-2)]">
                           RSI #{run.id ?? idx + 1}
                         </span>
-                        <StatusChip label={st.replace(/_/g, " ")} tone={stTone} size="sm" />
+                        <div className="flex items-center gap-1">
+                          {diag && (
+                            <StatusChip
+                              label={diag.will_retry ? "WILL RETRY" : "NO RETRY"}
+                              tone={diag.will_retry ? "cyan" : "neutral"}
+                              size="sm"
+                            />
+                          )}
+                          <StatusChip label={st.replace(/_/g, " ")} tone={stTone} size="sm" />
+                        </div>
                       </div>
                       <div className="text-[var(--cel-text-1)] truncate" title={run.title || run.slug || ""}>
                         {run.title || run.slug || "RSI upgrade"}
                       </div>
+                      {diag && (
+                        <div className="space-y-1.5 pt-0.5">
+                          <div className="flex items-center justify-between gap-2 text-[10.5px]">
+                            <span className="text-[var(--cel-state-err)] truncate">
+                              {diag.category_label} ({diag.verdict_badge})
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() => setExpandedRunId(isExpanded ? null : runKey)}
+                              className="font-mono text-[10px] text-[var(--cel-cyan)] hover:underline shrink-0"
+                            >
+                              {isExpanded ? "Hide why" : "Why?"}
+                            </button>
+                          </div>
+                          {isExpanded && <RsiFailureDiagnosisCard diagnosis={diag} compact />}
+                        </div>
+                      )}
                     </li>
                   );
                 })}

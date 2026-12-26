@@ -3128,6 +3128,25 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             legacy_id = getattr(rsi_orch, "_active_run_id", None) if rsi_orch is not None else None
             if legacy_id is not None:
                 active_rsi_ids = {int(legacy_id)}
+        rsi_backlog_all = (
+            await asyncio.to_thread(mem.list_rsi_backlog, limit=120)
+            if (mem and hasattr(mem, "list_rsi_backlog"))
+            else []
+        )
+        bl_by_id = {int(b["id"]): b for b in rsi_backlog_all if isinstance(b, Mapping) and b.get("id") is not None}
+        bl_by_title = {
+            str(b.get("title") or "").strip().lower(): b
+            for b in rsi_backlog_all
+            if isinstance(b, Mapping) and str(b.get("title") or "").strip()
+        }
+        pm_inst = getattr(st, "athena_chancellery", None) if st is not None else None
+        pr_reviews_by_run: dict[int, Mapping[str, Any]] = {}
+        if pm_inst is not None:
+            for rv in (getattr(pm_inst, "pr_reviews", None) or ()):
+                if isinstance(rv, Mapping) and rv.get("run_id") is not None:
+                    pr_reviews_by_run.setdefault(int(rv["run_id"]), rv)
+        from core.rsi.athena.failure_diagnosis import diagnose_rsi_failure
+
         rsi_runs: list[dict[str, Any]] = []
         for rr in raw_rsi:
             rr_id = int(rr["id"])
@@ -3148,6 +3167,16 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     else (rr.get("thread_id") or "default")
                 )
             )
+            failure_diag = (
+                diagnose_rsi_failure(
+                    rr,
+                    backlog_by_id=bl_by_id,
+                    backlog_by_title=bl_by_title,
+                    pr_review=pr_reviews_by_run.get(rr_id),
+                )
+                if not is_active_rr
+                else None
+            )
             rsi_runs.append(
                 {
                     "id": rr_id,
@@ -3158,6 +3187,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     "summary": str(rr.get("title") or rr.get("slug") or ""),
                     "diff_stat": str(rr.get("diff_stat") or ""),
                     "error": str(rr.get("error") or ""),
+                    "failure_analysis": failure_diag,
                     "builder_backend": str(rr.get("builder_backend") or ""),
                     "campaign_id": rr.get("campaign_id"),
                     "thread_id": str(live_tid or "default"),
@@ -7550,14 +7580,42 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 pass
             try:
                 if hasattr(wctx.memory, "list_rsi_runs"):
-                    raw_runs = await asyncio.to_thread(wctx.memory.list_rsi_runs, limit=5)
-                    for r in (raw_runs or [])[:5]:
+                    raw_runs = await asyncio.to_thread(wctx.memory.list_rsi_runs, limit=8)
+                    all_bl_ov = (
+                        await asyncio.to_thread(wctx.memory.list_rsi_backlog, limit=120)
+                        if hasattr(wctx.memory, "list_rsi_backlog")
+                        else []
+                    )
+                    ov_bl_by_id = {int(b["id"]): b for b in (all_bl_ov or []) if isinstance(b, Mapping) and b.get("id") is not None}
+                    ov_bl_by_title = {
+                        str(b.get("title") or "").strip().lower(): b
+                        for b in (all_bl_ov or [])
+                        if isinstance(b, Mapping) and str(b.get("title") or "").strip()
+                    }
+                    pm_ov = getattr(wctx.state, "athena_chancellery", None) if wctx.state is not None else None
+                    ov_pr_map = {
+                        int(rv["run_id"]): rv
+                        for rv in (getattr(pm_ov, "pr_reviews", None) or ())
+                        if isinstance(rv, Mapping) and rv.get("run_id") is not None
+                    }
+                    from core.rsi.athena.failure_diagnosis import diagnose_rsi_failure
+
+                    for r in (raw_runs or [])[:6]:
+                        rid_ov = int(r["id"]) if r.get("id") is not None else None
+                        fdiag = diagnose_rsi_failure(
+                            r,
+                            backlog_by_id=ov_bl_by_id,
+                            backlog_by_title=ov_bl_by_title,
+                            pr_review=ov_pr_map.get(rid_ov) if rid_ov is not None else None,
+                        )
                         recent_rsi_runs.append(
                             {
                                 "id": r.get("id"),
                                 "title": r.get("title"),
                                 "slug": r.get("slug"),
                                 "status": r.get("status"),
+                                "error": r.get("error"),
+                                "failure_analysis": fdiag,
                                 "builder_backend": r.get("builder_backend"),
                                 "ts": r.get("updated_at") or r.get("created_at"),
                             }
