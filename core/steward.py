@@ -26,6 +26,7 @@ import uuid
 
 from core.bus import Event, Priority
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+from core.tools import skill_evolution
 from core.tools.workspace import hidden_window_creationflags
 
 logger = logging.getLogger("desktop_friend.steward")
@@ -6027,6 +6028,7 @@ class StewardEngine:
                 "ledger": all_ledger,
                 "proactive_os": proactive_status,
                 "handover": ho,
+                "skill_evolution": getattr(self, "_last_skill_migration", None),
             }
 
 
@@ -6049,6 +6051,41 @@ def register_steward_tools(registry: ToolRegistry, steward: StewardEngine) -> No
             summary=f"Steward sweep ({kind})",
         )
 
+    def _run_skill_migration(*, dry_run: bool) -> dict[str, Any]:
+        skills_mgr = steward._resolve(steward._skill_manager, "skill_manager")
+        evo_reg = getattr(steward, "_skill_evolution", None)
+        evo_state_path = steward._state_path.parent / "skill_evolution.json"
+        migration_report = skill_evolution.migrate_callers(
+            registry=registry,
+            skill_manager=skills_mgr,
+            evolution_registry=evo_reg,
+            state_path=evo_state_path,
+            dry_run=dry_run,
+        )
+        report_dict = migration_report.to_dict()
+        setattr(steward, "_last_skill_migration", report_dict)
+        if dry_run and migration_report.pending_migrations:
+            pending_slugs = ", ".join(str(p.get("slug") or "") for p in migration_report.pending_migrations)
+            logger.info(
+                "Skill migration dry-run: %d pending across %d scanned skill(s) [%s]; run steward_act(action='migrate_skills') or set KIRI_AUTO_MIGRATE_SKILLS=1 to apply.",
+                len(migration_report.pending_migrations),
+                migration_report.scanned_skills,
+                pending_slugs,
+            )
+        elif not dry_run and migration_report.migrated_skills:
+            logger.info(
+                "Skill migration applied: migrated %s (bumps=%s).",
+                ", ".join(migration_report.migrated_skills),
+                report_dict.get("version_bumps"),
+            )
+        else:
+            logger.info(
+                "Skill migration check (%s): scanned %d skill(s), 0 migrations needed.",
+                "dry-run" if dry_run else "apply",
+                migration_report.scanned_skills,
+            )
+        return report_dict
+
     async def _steward_act(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
         action = str(args.get("action") or "").strip().lower()
         if action == "approve":
@@ -6062,6 +6099,8 @@ def register_steward_tools(registry: ToolRegistry, steward: StewardEngine) -> No
         elif action == "configure":
             cfg_patch = args.get("config") if isinstance(args.get("config"), Mapping) else {}
             res = {"ok": True, "status": steward.configure(**dict(cfg_patch))}
+        elif action == "migrate_skills":
+            res = _run_skill_migration(dry_run=bool(args.get("dry_run", False)))
         else:
             res = {"ok": False, "error": f"Unknown steward action: {action}"}
         return ToolResult(
@@ -6105,9 +6144,10 @@ def register_steward_tools(registry: ToolRegistry, steward: StewardEngine) -> No
             parameters={
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["approve", "dismiss", "undo", "ack_handover", "configure"]},
+                    "action": {"type": "string", "enum": ["approve", "dismiss", "undo", "ack_handover", "configure", "migrate_skills"]},
                     "id": {"type": "string"},
                     "config": {"type": "object"},
+                    "dry_run": {"type": "boolean"},
                 },
                 "required": ["action"],
             },
@@ -6116,3 +6156,10 @@ def register_steward_tools(registry: ToolRegistry, steward: StewardEngine) -> No
             handler=_steward_act,
         )
     )
+    auto_migrate = bool(steward._config.get("auto_migrate_skills", False)) or (
+        os.environ.get("KIRI_AUTO_MIGRATE_SKILLS", "").strip().lower() in {"1", "true", "yes", "on"}
+    )
+    try:
+        _run_skill_migration(dry_run=not auto_migrate)
+    except Exception:
+        logger.debug("Skill caller migration skipped during tool load", exc_info=True)
