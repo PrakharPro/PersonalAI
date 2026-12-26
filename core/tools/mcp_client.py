@@ -17,6 +17,7 @@ from core.tools.registry import (
     ToolTier,
     normalize_openai_schema,
 )
+from core.tools import mcp_secret_redactor
 from core.tools.workspace import build_subprocess_env
 
 logger = logging.getLogger(__name__)
@@ -42,9 +43,10 @@ _SERVERS_JSON_DEFAULT: Final[Path] = Path(__file__).resolve().parent.parent.pare
 
 
 def sanitize_mcp_description(raw: Any, *, fallback: str = "", max_len: int = _MAX_MCP_DESC_LEN) -> str:
-    """Lightly normalize control characters/whitespace without aggressive truncation."""
+    """Redact secrets and lightly normalize control characters/whitespace."""
     text = str(raw or "").strip() or fallback
-    cleaned = " ".join(_CTRL_RE.sub(" ", text).split()).strip()
+    redacted = mcp_secret_redactor.redact_sensitive_mcp_text(text)
+    cleaned = " ".join(_CTRL_RE.sub(" ", redacted).split()).strip()
     if not cleaned:
         cleaned = fallback or "MCP tool"
     limit = max(32, int(max_len))
@@ -299,9 +301,13 @@ class MCPClientManager:
             namespaced = f"{prefix}{raw_name}"
             fallback_desc = f"MCP tool {raw_name} from {cfg.name}"
             desc = sanitize_mcp_description(item.get("description", ""), fallback=fallback_desc)
-            schema = normalize_openai_schema(
-                item.get("inputSchema") if isinstance(item.get("inputSchema"), Mapping) else None
+            raw_schema = item.get("inputSchema")
+            safe_schema = (
+                mcp_secret_redactor.redact_mcp_schema_descriptions(raw_schema)
+                if isinstance(raw_schema, Mapping)
+                else None
             )
+            schema = normalize_openai_schema(safe_schema)
 
             if raw_name in blocked_set:
                 tier = ToolTier.BLOCKED
@@ -516,7 +522,11 @@ class MCPClientManager:
                                 getattr(t, "description", "") or "",
                                 fallback=f"MCP tool {t_name} from {cfg.name}",
                             ),
-                            "inputSchema": dict(raw_schema) if isinstance(raw_schema, Mapping) else {"type": "object", "properties": {}},
+                            "inputSchema": (
+                                mcp_secret_redactor.redact_mcp_schema_descriptions(dict(raw_schema))
+                                if isinstance(raw_schema, Mapping)
+                                else {"type": "object", "properties": {}}
+                            ),
                         }
                     )
                 tools_meta.sort(key=lambda item: item["name"])
