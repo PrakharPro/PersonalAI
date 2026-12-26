@@ -7289,18 +7289,25 @@ class HybridBrain:
                     isinstance(a, Mapping) and (str(a.get("kind") or "").lower() == "image" or str(a.get("mime") or "").lower().startswith("image/"))
                     for a in (getattr(ctx, "attachments", ()) or ())
                 )
-                opt_routing_meta = tok_opt.classify_complexity(
+                gov = getattr(opt_state, "compute_governor", None) if opt_state is not None else None
+                synth_source = getattr(ctx, "synthesis_source_code", None) or getattr(ctx, "source_code", None)
+                synth_entry = getattr(ctx, "synthesis_entry_func", None) or getattr(ctx, "entry_func", None)
+                synth_cases = getattr(ctx, "synthesis_test_cases", None) or getattr(ctx, "test_cases", None)
+                if not synth_source and "```" in user_text:
+                    _py_fence = re.search(r"```(?:python|py)\s*\n(.*?)```", user_text, re.DOTALL | re.IGNORECASE)
+                    if _py_fence:
+                        synth_source = _py_fence.group(1)
+                opt_routing_meta = tok_opt.optimize(
                     user_text,
                     has_attachments=bool(image_b64) or has_img_att_cls or bool(getattr(ctx, "attachments", ())),
                     context_refs=user_supplied_refs,
+                    governor=gov,
+                    source_code=synth_source,
+                    entry_func=synth_entry,
+                    test_cases=synth_cases,
                 )
                 if not model_tier:
-                    gov = getattr(opt_state, "compute_governor", None) if opt_state is not None else None
-                    eff_model_tier = tok_opt.resolve_effective_tier(
-                        str(opt_routing_meta.get("tier") or "agent"),
-                        needs_tools=bool(opt_routing_meta.get("needs_tools", True)),
-                        governor=gov,
-                    )
+                    eff_model_tier = str(opt_routing_meta.get("effective_tier") or "agent")
                 if allow_tools and registry is not None and not is_shade_scoped:
                     scoped_tools, _scope_meta = tok_opt.select_scoped_tools(
                         user_text,
@@ -7333,7 +7340,9 @@ class HybridBrain:
             for a in (getattr(ctx, "attachments", ()) or ())
         )
         _turn_t0 = time.monotonic()
-        opt_metrics: dict[str, int] = {"chars_compressed": 0}
+        opt_metrics: dict[str, int] = {
+            "chars_compressed": int(((opt_routing_meta or {}).get("synthesis") or {}).get("chars_saved") or 0)
+        }
         resp = await self._run_tool_loop(
             messages=messages,
             user_text=user_text,

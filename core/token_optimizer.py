@@ -19,6 +19,7 @@ from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec,
 logger = logging.getLogger("desktop_friend.token_optimizer")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
+__path__ = [str(Path(__file__).resolve().with_suffix(""))]
 DEFAULT_TOKEN_OPTIMIZER_PATH = PROJECT_ROOT / "data" / "token_optimizer.json"
 
 INTERNAL_DIRECTIVE_PREFIXES: Final[tuple[str, ...]] = (
@@ -608,6 +609,39 @@ class TokenOptimizer:
         if not prefer_cheap and rec in ("nano", "fast"):
             return "agent"
         return rec
+
+    def optimize(
+        self,
+        user_text: str,
+        *,
+        has_attachments: bool = False,
+        context_refs: Sequence[str] = (),
+        governor: Any = None,
+        source_code: str | None = None,
+        entry_func: str | None = None,
+        test_cases: Sequence[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Classify turn complexity, resolve effective tier, and optionally synthesize verified code variants."""
+        routing = self.classify_complexity(
+            user_text,
+            has_attachments=has_attachments,
+            context_refs=context_refs,
+        )
+        effective_tier = self.resolve_effective_tier(
+            str(routing.get("tier") or "agent"),
+            needs_tools=bool(routing.get("needs_tools", True)),
+            governor=governor,
+        )
+        result: dict[str, Any] = {**routing, "effective_tier": effective_tier, "synthesis": None}
+        if source_code and self.enabled:
+            from core.token_optimizer import synthesis_executor
+
+            result["synthesis"] = synthesis_executor.synthesize_and_verify_variants(
+                source_code,
+                entry_func=entry_func,
+                test_cases=test_cases,
+            )
+        return result
 
     def _build_pack_name_set(self, user_text: str, matched_packs: Sequence[str] | None = None) -> set[str]:
         selected: set[str] = set(CORE_ENGINEERING_PACK)
