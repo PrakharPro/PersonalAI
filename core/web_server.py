@@ -7078,12 +7078,17 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 kw["indexer"] = _resolve_indexer(wctx)
             if "state" in sig.parameters:
                 kw["state"] = wctx.state
+            if "bus" in sig.parameters and wctx.bus is not None:
+                kw["bus"] = wctx.bus
             if "limit" in sig.parameters:
                 kw["limit"] = limit
             res = await asyncio.to_thread(fe.predict, ws_root, **kw)
             weights = await asyncio.to_thread(fe.get_weights) if hasattr(fe, "get_weights") else []
             res_d = _to_jsonable(res) if isinstance(res, Mapping) else {"predictions": _to_jsonable(res)}
-            return JSONResponse({"ok": True, "available": True, **res_d, "weights": _to_jsonable(weights)})
+            prewarm = res_d.get("prewarm")
+            if prewarm is None and hasattr(fe, "get_last_prewarm"):
+                prewarm = await asyncio.to_thread(fe.get_last_prewarm)
+            return JSONResponse({"ok": True, "available": True, **res_d, "prewarm": _to_jsonable(prewarm), "weights": _to_jsonable(weights)})
         except Exception as exc:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
