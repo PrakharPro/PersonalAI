@@ -59,14 +59,22 @@ import {
   type InterventionWithEffects,
 } from "./conclaveDrama";
 import {
+  buildConclaveOpinionHeatmap,
   buildConclaveVoteMatrix,
   CONCLAVE_STATUS_FILTERS,
   FACTION_BLOC_META,
   filterVoteMatrixRows,
+  getOpinionHeatTileStyle,
   MATRIX_MEMBER_IDS,
+  OPINION_STANCE_FILTERS,
+  OPINION_STATUS_FILTERS,
   VOTE_POSITION_META,
+  type ConclaveOpinionHeatmapModel,
   type ConclaveStatusFilter,
   type FactionBloc,
+  type OpinionStanceFilter,
+  type OpinionVoteStatusFilter,
+  type ShadeOpinionHeatmapEntry,
   type VoteMatrixCell,
   type VoteMatrixModel,
   type VoteMatrixRow,
@@ -665,6 +673,355 @@ function VoteMatrixGrid({
   );
 }
 
+const OPINION_STANCE_DOT_COLOR: Record<Exclude<OpinionStanceFilter, "all">, string> = {
+  for: "var(--cel-state-ok)",
+  against: "var(--cel-state-err)",
+  abstain: "var(--cel-state-warn)",
+};
+
+function ConclaveOpinionHeatmap({
+  heatmap,
+  statusFilter,
+  stanceFilter,
+  collapsed,
+  onToggleCollapsed,
+  onStatusFilterChange,
+  onStanceFilterChange,
+  onInspectShade,
+}: {
+  heatmap: ConclaveOpinionHeatmapModel;
+  statusFilter: OpinionVoteStatusFilter;
+  stanceFilter: OpinionStanceFilter;
+  collapsed: boolean;
+  onToggleCollapsed: () => void;
+  onStatusFilterChange: (next: OpinionVoteStatusFilter) => void;
+  onStanceFilterChange: (next: OpinionStanceFilter) => void;
+  onInspectShade: (conclaveId: string | null, shadeId: string) => void;
+}) {
+  const agg = heatmap.aggregateBars;
+
+  const renderShadeTile = (entry: ShadeOpinionHeatmapEntry) => {
+    const tileStyle = getOpinionHeatTileStyle(entry.currentStance, entry.heatIntensity);
+    const pulseBar = entry.hasLiveVote || entry.isSpeaking;
+    const momentumLabel =
+      entry.participatingCount === 0
+        ? "0"
+        : entry.momentumScore > 0
+        ? `+${entry.momentumScore}`
+        : `${entry.momentumScore}`;
+
+    return (
+      <button
+        key={entry.shadeId}
+        type="button"
+        onClick={() => onInspectShade(entry.latestConclaveId, entry.shadeId)}
+        title={`${entry.shortName} · ${entry.currentStanceLabel} (${entry.currentReason}) · ${entry.forCount}F / ${entry.againstCount}A / ${entry.abstainCount}Ab`}
+        aria-label={`${entry.shortName} stance ${entry.currentStanceLabel}, ${entry.bars.forPct}% for, ${entry.bars.againstPct}% against, ${entry.bars.abstainPct}% abstain`}
+        className="w-full text-left rounded-[var(--cel-r-control)] border px-2 py-1.5 flex flex-col gap-1.5 transition hover:brightness-110"
+        style={{
+          backgroundColor: tileStyle.backgroundColor,
+          borderColor: tileStyle.borderColor,
+        }}
+      >
+        <div className="flex items-center justify-between gap-1.5 min-w-0">
+          <div className="flex items-center gap-1.5 min-w-0">
+            <EntityMedallion
+              entityId={entry.shadeId}
+              size="xs"
+              variant="orbital"
+              working={entry.isSpeaking}
+            />
+            <span
+              className="text-[11px] font-semibold truncate"
+              style={{ color: "var(--cel-text-1)" }}
+            >
+              {entry.shortName}
+            </span>
+          </div>
+          <StatusChip
+            label={entry.currentStance === "uninvolved" ? "—" : entry.currentStanceLabel}
+            tone={entry.currentTone}
+            dot={entry.currentStance !== "uninvolved"}
+            pulse={pulseBar}
+            size="sm"
+          />
+        </div>
+
+        {/* Animated live polling bar */}
+        <div
+          className={`h-2 w-full rounded-full overflow-hidden flex ${
+            pulseBar ? "cel-beacon-pulse" : ""
+          }`}
+          style={{ backgroundColor: "var(--cel-void)" }}
+          aria-hidden="true"
+        >
+          {entry.bars.total > 0 && (
+            <>
+              {entry.bars.forPct > 0 && (
+                <div
+                  className="h-full transition-all duration-300 ease-out"
+                  style={{
+                    width: `${entry.bars.forPct}%`,
+                    backgroundColor: "var(--cel-state-ok)",
+                  }}
+                />
+              )}
+              {entry.bars.againstPct > 0 && (
+                <div
+                  className="h-full transition-all duration-300 ease-out"
+                  style={{
+                    width: `${entry.bars.againstPct}%`,
+                    backgroundColor: "var(--cel-state-err)",
+                  }}
+                />
+              )}
+              {entry.bars.abstainPct > 0 && (
+                <div
+                  className="h-full transition-all duration-300 ease-out"
+                  style={{
+                    width: `${entry.bars.abstainPct}%`,
+                    backgroundColor: "var(--cel-state-warn)",
+                  }}
+                />
+              )}
+            </>
+          )}
+        </div>
+
+        {/* Bottom micro-telemetry row */}
+        <div className="flex items-center justify-between gap-1 text-[10px] font-mono tabular-nums">
+          <span style={{ color: "var(--cel-text-2)" }}>
+            {entry.bars.total > 0
+              ? `${entry.bars.forPct}%F · ${entry.bars.againstPct}%A`
+              : "Idle"}
+          </span>
+          <div className="flex items-center gap-0.5 shrink-0">
+            {entry.recentCells.slice(0, 4).map((rc, idx) => {
+              const segColor =
+                rc.position === "for"
+                  ? "var(--cel-state-ok)"
+                  : rc.position === "against"
+                  ? "var(--cel-state-err)"
+                  : rc.position === "abstain"
+                  ? "var(--cel-state-warn)"
+                  : "var(--cel-hairline-strong)";
+              return (
+                <span
+                  key={`${rc.conclaveId}-${idx}`}
+                  title={`${rc.topic}: ${rc.position}`}
+                  className="w-1.5 h-1.5 rounded-[1px]"
+                  style={{ backgroundColor: segColor }}
+                />
+              );
+            })}
+            <span
+              className="ml-1 font-semibold"
+              style={{
+                color:
+                  entry.momentumScore > 0
+                    ? "var(--cel-state-ok)"
+                    : entry.momentumScore < 0
+                    ? "var(--cel-state-err)"
+                    : "var(--cel-text-3)",
+              }}
+            >
+              {momentumLabel}
+            </span>
+          </div>
+        </div>
+      </button>
+    );
+  };
+
+  return (
+    <section
+      role="region"
+      aria-label="Conclave Live Opinion Heatmap"
+      className="cel-panel shrink-0 overflow-hidden"
+    >
+      <div className="cel-coord-bar">
+        <div className="flex items-center gap-2 min-w-0">
+          <Activity className="w-3 h-3 shrink-0" style={{ color: "var(--cel-gold)" }} />
+          <span className="truncate">
+            LIVE OPINION HEATMAP · {heatmap.matchedConclaves}/{heatmap.totalConclaves} CONCLAVES
+          </span>
+          {heatmap.activeConclavesCount > 0 && (
+            <span
+              className="inline-flex items-center gap-1 shrink-0"
+              style={{ color: "var(--cel-cyan)" }}
+            >
+              <OrbitalBeacon phase="meeting_round" size={14} />
+              {heatmap.activeConclavesCount} LIVE
+            </span>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 shrink-0">
+          <div
+            className="hidden sm:flex items-center gap-1.5"
+            aria-label="Aggregate opinion polling bar"
+          >
+            <div
+              className="w-24 h-1.5 rounded-full overflow-hidden flex"
+              style={{ backgroundColor: "var(--cel-void)" }}
+            >
+              {agg.total > 0 && (
+                <>
+                  {agg.forPct > 0 && (
+                    <div
+                      className="h-full transition-all duration-300 ease-out"
+                      style={{
+                        width: `${agg.forPct}%`,
+                        backgroundColor: "var(--cel-state-ok)",
+                      }}
+                    />
+                  )}
+                  {agg.againstPct > 0 && (
+                    <div
+                      className="h-full transition-all duration-300 ease-out"
+                      style={{
+                        width: `${agg.againstPct}%`,
+                        backgroundColor: "var(--cel-state-err)",
+                      }}
+                    />
+                  )}
+                  {agg.abstainPct > 0 && (
+                    <div
+                      className="h-full transition-all duration-300 ease-out"
+                      style={{
+                        width: `${agg.abstainPct}%`,
+                        backgroundColor: "var(--cel-state-warn)",
+                      }}
+                    />
+                  )}
+                </>
+              )}
+            </div>
+            <span className="tabular-nums" style={{ color: "var(--cel-text-2)" }}>
+              {agg.forPct}%F · {agg.againstPct}%A · {agg.abstainPct}%Ab
+            </span>
+          </div>
+
+          <button
+            type="button"
+            onClick={onToggleCollapsed}
+            aria-expanded={!collapsed}
+            aria-label={collapsed ? "Expand opinion heatmap" : "Collapse opinion heatmap"}
+            className="cel-btn px-1.5 py-0.5 text-[10px]"
+          >
+            {collapsed ? (
+              <ChevronDown className="w-3 h-3" />
+            ) : (
+              <ChevronUp className="w-3 h-3" />
+            )}
+          </button>
+        </div>
+      </div>
+
+      {!collapsed && (
+        <>
+          <div
+            className="px-3 py-1.5 border-b flex flex-wrap items-center justify-between gap-2"
+            style={{
+              borderColor: "var(--cel-hairline)",
+              backgroundColor: "var(--cel-deck)",
+            }}
+          >
+            <div
+              role="group"
+              aria-label="Filter opinion heatmap by status"
+              className="flex flex-wrap items-center gap-1"
+            >
+              {OPINION_STATUS_FILTERS.map((f) => {
+                const active = statusFilter === f.id;
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onStatusFilterChange(f.id)}
+                    className={`cel-btn px-2 py-0.5 text-[10.5px] ${
+                      active ? "cel-btn-gold font-semibold" : ""
+                    }`}
+                  >
+                    <span>{f.label}</span>
+                    <span className="font-mono text-[10px] tabular-nums opacity-80">
+                      {heatmap.statusCounts[f.id]}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            <div
+              role="group"
+              aria-label="Filter opinion heatmap by stance"
+              className="flex flex-wrap items-center gap-1"
+            >
+              {OPINION_STANCE_FILTERS.map((f) => {
+                const active = stanceFilter === f.id;
+                const dotColor = f.id === "all" ? null : OPINION_STANCE_DOT_COLOR[f.id];
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => onStanceFilterChange(f.id)}
+                    className={`cel-btn px-2 py-0.5 text-[10.5px] ${
+                      active ? "cel-btn-cyan font-semibold" : ""
+                    }`}
+                  >
+                    {dotColor && (
+                      <span
+                        aria-hidden="true"
+                        className="w-1.5 h-1.5 rounded-full shrink-0"
+                        style={{ backgroundColor: dotColor }}
+                      />
+                    )}
+                    <span>{f.label}</span>
+                    <span className="font-mono text-[10px] tabular-nums opacity-80">
+                      {heatmap.stanceCounts[f.id]}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div
+            data-testid="conclave-opinion-heatmap-grid"
+            className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 p-2"
+          >
+            {heatmap.visibleShades.length === 0 ? (
+              <div
+                className="col-span-full py-3 px-3 flex flex-wrap items-center justify-center gap-2 text-[11.5px]"
+                style={{ color: "var(--cel-text-3)" }}
+              >
+                <span>
+                  No shades match <strong>{stanceFilter}</strong> stance under{" "}
+                  <strong>{statusFilter}</strong> votes.
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onStatusFilterChange("all");
+                    onStanceFilterChange("all");
+                  }}
+                  className="cel-btn cel-btn-gold px-2.5 py-0.5 text-[10.5px]"
+                >
+                  Reset Filters
+                </button>
+              </div>
+            ) : (
+              heatmap.visibleShades.map(renderShadeTile)
+            )}
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
 type StreamEntry =
   | { kind: "turn"; ts: string; seq: number; data: MeetingTurn }
   | { kind: "intervention"; ts: string; seq: number; data: MeetingIntervention };
@@ -870,6 +1227,9 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
 
   const [tab, setTab] = useState<ViewTab>("all");
   const [matrixStatusFilter, setMatrixStatusFilter] = useState<ConclaveStatusFilter>("all");
+  const [heatmapStatusFilter, setHeatmapStatusFilter] = useState<OpinionVoteStatusFilter>("all");
+  const [heatmapStanceFilter, setHeatmapStanceFilter] = useState<OpinionStanceFilter>("all");
+  const [heatmapCollapsed, setHeatmapCollapsed] = useState<boolean>(false);
   const [lastSyncedAt, setLastSyncedAt] = useState<string>(() =>
     new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" })
   );
@@ -1050,6 +1410,16 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
     (liveConclaves?.[selectedMeetingId] || meetingsCache.some((m) => m.id === selectedMeetingId))
       ? selectedMeetingId
       : visibleMeetings[0]?.id || "";
+
+  const opinionHeatmapModel = useMemo(
+    () =>
+      buildConclaveOpinionHeatmap(voteMatrixModel, {
+        statusFilter: heatmapStatusFilter,
+        stanceFilter: heatmapStanceFilter,
+        focusConclaveId: effectiveMeetingId || null,
+      }),
+    [voteMatrixModel, heatmapStatusFilter, heatmapStanceFilter, effectiveMeetingId]
+  );
 
   // Fetch full detail if selected meeting isn't fully hydrated yet
   useEffect(() => {
@@ -1496,6 +1866,25 @@ export function ConclavesWorkspace({ density, isCompactStage }: CelestiaModuleSl
             Jump to chamber
           </button>
         </div>
+      )}
+
+      {tab !== "chronicle" && (
+        <ConclaveOpinionHeatmap
+          heatmap={opinionHeatmapModel}
+          statusFilter={heatmapStatusFilter}
+          stanceFilter={heatmapStanceFilter}
+          collapsed={heatmapCollapsed}
+          onToggleCollapsed={() => setHeatmapCollapsed((v) => !v)}
+          onStatusFilterChange={setHeatmapStatusFilter}
+          onStanceFilterChange={setHeatmapStanceFilter}
+          onInspectShade={(conclaveId, shadeId) => {
+            if (conclaveId) {
+              userPickedMeetingRef.current = true;
+              setSelectedMeetingId(conclaveId);
+            }
+            selectShade(shadeId, true);
+          }}
+        />
       )}
 
       {/* Main Content Area */}
