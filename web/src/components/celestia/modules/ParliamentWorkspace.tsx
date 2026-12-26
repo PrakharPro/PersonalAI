@@ -45,10 +45,111 @@ import {
   scoreDraftProposalImpact,
   type DraftVoteProposal,
   type HeatmapColumnId,
+  type ParliamentFactionId,
   type PassageOutlook,
   type ShadeVoteExposure,
   type VoteImpactRow,
 } from "./parliamentImpactHeatmap";
+
+type BillStageId = "draft" | "committee" | "floor" | "enacted";
+type AmendmentStance = "compromise" | "strengthen" | "soften";
+
+const BILL_STAGES: readonly BillStageId[] = ["draft", "committee", "floor", "enacted"];
+const STAGE_LABELS: Record<BillStageId, string> = {
+  draft: "Draft",
+  committee: "Committee",
+  floor: "Floor",
+  enacted: "Enacted",
+};
+
+interface BillStageTimelineStep {
+  stage: BillStageId;
+  label: string;
+  state: "completed" | "active" | "upcoming";
+  ts: string | null;
+}
+
+interface BillAmendmentItem {
+  id: string;
+  bill_id: string;
+  faction: ParliamentFactionId;
+  proposer_id: string;
+  proposer_name: string;
+  title: string;
+  clause: string;
+  stance: AmendmentStance;
+  stage_after: BillStageId;
+  vote_delta: number;
+  projected_ayes_after: number;
+  ts: string;
+}
+
+interface BillVoteProjection {
+  eligible_voters: number;
+  required_ayes: number;
+  required_override_ayes: number;
+  base_ayes: number;
+  projected_ayes: number;
+  projected_nays: number;
+  projected_aye_pct: number;
+  vote_delta: number;
+  net_score_delta: number;
+  passes_floor: boolean;
+  override_viable: boolean;
+  outlook: PassageOutlook;
+  by_faction: Record<ParliamentFactionId, { members: string[]; ayes: number; nays: number; score_delta: number }>;
+}
+
+interface TrackedParliamentBill extends ParliamentBill {
+  stage: BillStageId;
+  stage_index: number;
+  stage_timeline: BillStageTimelineStep[];
+  can_amend: boolean;
+  amendments: BillAmendmentItem[];
+  amendment_count: number;
+  amendments_by_faction: Record<ParliamentFactionId, BillAmendmentItem[]>;
+  vote_projection: BillVoteProjection;
+}
+
+interface ParliamentBillsResponse {
+  ok: boolean;
+  stages: BillStageId[];
+  factions: ParliamentFactionId[];
+  faction_roster: Record<ParliamentFactionId, Array<{ id: string; name: string }>>;
+  counts_by_stage: Record<BillStageId, number>;
+  total_bills: number;
+  bills: TrackedParliamentBill[];
+}
+
+interface ProposeAmendmentResponse {
+  ok: boolean;
+  bill: TrackedParliamentBill;
+  amendment: BillAmendmentItem;
+  previous_stage: BillStageId;
+  stage: BillStageId;
+  vote_projection: BillVoteProjection;
+  error?: string;
+}
+
+const EMPTY_STAGE_COUNTS: Record<BillStageId, number> = {
+  draft: 0,
+  committee: 0,
+  floor: 0,
+  enacted: 0,
+};
+
+function getStageTone(stage: BillStageId): CelestiaTone {
+  switch (stage) {
+    case "enacted":
+      return "ok";
+    case "floor":
+      return "gold";
+    case "committee":
+      return "iris";
+    default:
+      return "cyan";
+  }
+}
 
 const EFFECT_LABELS: Record<string, string> = {
   general_statute: "General Statute",
@@ -295,6 +396,19 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
   const [heatmapGranularity, setHeatmapGranularity] = useState<"faction" | "shade">("faction");
   const [selectedCell, setSelectedCell] = useState<{ rowId: string; columnId: string } | null>(null);
 
+  // Live Bill Tracker & Amendment Proposals state
+  const [trackedBills, setTrackedBills] = useState<TrackedParliamentBill[]>([]);
+  const [stageCounts, setStageCounts] = useState<Record<BillStageId, number>>(EMPTY_STAGE_COUNTS);
+  const [factionRoster, setFactionRoster] = useState<Record<ParliamentFactionId, Array<{ id: string; name: string }>> | null>(null);
+  const [selectedBillId, setSelectedBillId] = useState<string>("");
+  const [amendingFaction, setAmendingFaction] = useState<ParliamentFactionId | null>(null);
+  const [amendmentTitle, setAmendmentTitle] = useState("");
+  const [amendmentClause, setAmendmentClause] = useState("");
+  const [amendmentStance, setAmendmentStance] = useState<AmendmentStance>("compromise");
+  const [amendmentProposer, setAmendmentProposer] = useState("user");
+  const [amendmentError, setAmendmentError] = useState<string | null>(null);
+  const [amendmentNotice, setAmendmentNotice] = useState<string | null>(null);
+
   // New Regular Bill drawer
   const [billOpen, setBillOpen] = useState(false);
   const [sponsorId, setSponsorId] = useState<string>("reason");
@@ -328,10 +442,23 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
   const fetchParliament = useCallback(async (silent = false) => {
     if (!silent) setLoading(true);
     try {
-      const res = await api.shadesParliamentStatus();
-      if (res?.ok) {
-        setParliament(res);
+      const [parlRes, billsRes] = await Promise.allSettled([
+        api.shadesParliamentStatus(),
+        api.celestiaParliamentBills<ParliamentBillsResponse>(),
+      ]);
+      if (parlRes.status === "fulfilled" && parlRes.value?.ok) {
+        setParliament(parlRes.value);
         setBannerError(null);
+      } else if (parlRes.status === "rejected" && !silent) {
+        const err = parlRes.reason;
+        setBannerError(err instanceof Error ? err.message : "Failed loading Celestia Parliament");
+      }
+      if (billsRes.status === "fulfilled" && billsRes.value?.ok) {
+        const list = billsRes.value.bills ?? [];
+        setTrackedBills(list);
+        setStageCounts(billsRes.value.counts_by_stage ?? EMPTY_STAGE_COUNTS);
+        setFactionRoster(billsRes.value.faction_roster ?? null);
+        setSelectedBillId((prev) => (prev && list.some((b) => b.id === prev) ? prev : list[0]?.id ?? ""));
       }
     } catch (err) {
       if (!silent) {
@@ -484,7 +611,70 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
     ? "iris"
     : "gold";
 
-  const handleProposeBill = async () => {
+  const selectedTrackedBill = useMemo(
+    () => trackedBills.find((b) => b.id === selectedBillId) ?? trackedBills[0] ?? null,
+    [trackedBills, selectedBillId]
+  );
+
+  const openAmendmentForm = useCallback(
+    (faction: ParliamentFactionId) => {
+      setAmendingFaction(faction);
+      setAmendmentError(null);
+      setAmendmentNotice(null);
+      const rosterMembers = factionRoster?.[faction] ?? [];
+      setAmendmentProposer(rosterMembers[0]?.id ?? "user");
+    },
+    [factionRoster]
+  );
+
+  const handleSubmitAmendment = async () => {
+    if (!selectedTrackedBill || !amendingFaction) return;
+    const cleanClause = amendmentClause.trim();
+    if (!cleanClause) return;
+    setBusyId(`amend_${selectedTrackedBill.id}`);
+    setAmendmentError(null);
+    setAmendmentNotice(null);
+    try {
+      const res = await api.proposeParliamentAmendment<ProposeAmendmentResponse>({
+        bill_id: selectedTrackedBill.id,
+        faction: amendingFaction,
+        title: amendmentTitle.trim(),
+        clause: cleanClause,
+        proposer_id: amendmentProposer,
+        stance: amendmentStance,
+      });
+      setTrackedBills((prev) => {
+        const next = prev.map((b) => (b.id === res.bill.id ? res.bill : b));
+        const counts: Record<BillStageId, number> = { draft: 0, committee: 0, floor: 0, enacted: 0 };
+        for (const item of next) counts[item.stage] = (counts[item.stage] ?? 0) + 1;
+        setStageCounts(counts);
+        return next;
+      });
+      setSelectedBillId(res.bill.id);
+      setAmendmentNotice(
+        `Amendment recorded (${FACTION_META[amendingFaction].label}) · ${STAGE_LABELS[res.previous_stage]} → ${STAGE_LABELS[res.stage]} · Projected ${res.vote_projection.projected_ayes}/${res.vote_projection.eligible_voters} Aye`
+      );
+      setAmendmentTitle("");
+      setAmendmentClause("");
+      setAmendingFaction(null);
+      await Promise.all([fetchParliament(true), refreshShadesStatus?.(true)]);
+    } catch (err) {
+      setAmendmentError(err instanceof Error ? err.message : "Failed proposing amendment");
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleJumpToTracker = useCallback((billId: string) => {
+    setSelectedBillId(billId);
+    setAmendingFaction(null);
+    setAmendmentError(null);
+    setAmendmentNotice(null);
+    const el = document.getElementById("parliament-live-bill-tracker");
+    if (el) el.scrollIntoView({ behavior: "smooth", block: "start" });
+  }, []);
+
+  const handleProposeBill = async (autoVote = true) => {
     const cleanTitle = billTitle.trim();
     const cleanClause = billClause.trim();
     if (!cleanTitle || !cleanClause) return;
@@ -495,15 +685,16 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
       if (effectKind === "soft_cap_adjustment") {
         effect_params.daily_soft_cap_tokens = dailyCapParam;
       }
-      await api.proposeParliamentBill({
+      const res = await api.proposeParliamentBill({
         sponsor_id: sponsorId,
         title: cleanTitle,
         clause: cleanClause,
         effect_kind: effectKind,
         effect_params,
-        auto_vote: true,
-        auto_throne_review: autoThroneStamp,
+        auto_vote: autoVote,
+        auto_throne_review: autoVote ? autoThroneStamp : false,
       });
+      if (res?.bill?.id) setSelectedBillId(res.bill.id);
       setBillTitle("");
       setBillClause("");
       setBillOpen(false);
@@ -1211,20 +1402,36 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               <span>Have The Heavenly Principles immediately rule on Throne Stamp if floor vote passes (&ge;50%)</span>
             </label>
 
-            <button
-              type="button"
-              disabled={busyId === "propose_bill" || !billTitle.trim() || !billClause.trim()}
-              onClick={() => void handleProposeBill()}
-              className="px-3 py-1.5 rounded-[var(--cel-r-control)] border text-[12px] font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
-              style={{
-                backgroundColor: "var(--cel-cyan-soft)",
-                borderColor: "var(--cel-cyan-line)",
-                color: "var(--cel-cyan)",
-              }}
-            >
-              <Scale className="w-3.5 h-3.5" />
-              {busyId === "propose_bill" ? "Calling Floor Vote..." : "Call Floor Vote"}
-            </button>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              <button
+                type="button"
+                disabled={busyId === "propose_bill" || !billTitle.trim() || !billClause.trim()}
+                onClick={() => void handleProposeBill(false)}
+                className="px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[11.5px] font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--cel-deck)",
+                  borderColor: "var(--cel-hairline)",
+                  color: "var(--cel-text-2)",
+                }}
+              >
+                <FileText className="w-3.5 h-3.5" />
+                Save as Draft
+              </button>
+              <button
+                type="button"
+                disabled={busyId === "propose_bill" || !billTitle.trim() || !billClause.trim()}
+                onClick={() => void handleProposeBill(true)}
+                className="px-3 py-1.5 rounded-[var(--cel-r-control)] border text-[12px] font-medium inline-flex items-center gap-1.5 disabled:opacity-50"
+                style={{
+                  backgroundColor: "var(--cel-cyan-soft)",
+                  borderColor: "var(--cel-cyan-line)",
+                  color: "var(--cel-cyan)",
+                }}
+              >
+                <Scale className="w-3.5 h-3.5" />
+                {busyId === "propose_bill" ? "Calling Floor Vote..." : "Call Floor Vote"}
+              </button>
+            </div>
           </div>
         </section>
       )}
@@ -1679,6 +1886,419 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                 );
               })}
             </div>
+          )}
+        </section>
+      )}
+
+      {/* SECTION 0.25: LIVE BILL TRACKER & FACTION AMENDMENTS */}
+      {(sectionFilter === "all" || sectionFilter === "legislation") && (
+        <section
+          id="parliament-live-bill-tracker"
+          aria-label="Live Bill Tracker and Faction Amendments"
+          className="rounded-[var(--cel-r-card)] border p-3.5 space-y-3"
+          style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-cyan-line)" }}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <FileText className="w-4 h-4 shrink-0" style={{ color: "var(--cel-cyan)" }} />
+              <div className="min-w-0">
+                <h3 className="text-[12.5px] font-semibold uppercase tracking-[0.06em]" style={{ color: "var(--cel-text-1)" }}>
+                  Live Bill Tracker &amp; Faction Amendments
+                </h3>
+                <p className="text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
+                  Track bills across Draft &rarr; Committee &rarr; Floor &rarr; Enacted and propose faction amendments with live vote projections
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-1.5 flex-wrap">
+              {BILL_STAGES.map((st) => (
+                <StatusChip key={st} label={`${STAGE_LABELS[st]}: ${stageCounts[st] ?? 0}`} tone={getStageTone(st)} />
+              ))}
+            </div>
+          </div>
+
+          {trackedBills.length === 0 ? (
+            <div
+              className="rounded-[var(--cel-r-control)] border p-3 text-[12px]"
+              style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}
+            >
+              No tracked bills yet. Click <strong>Propose Bill</strong> to save a draft or call a floor vote.
+            </div>
+          ) : (
+            <>
+              <div className="flex flex-wrap gap-1.5">
+                {trackedBills.slice(0, 12).map((tb) => {
+                  const isSel = selectedTrackedBill?.id === tb.id;
+                  return (
+                    <button
+                      key={tb.id}
+                      type="button"
+                      onClick={() => {
+                        setSelectedBillId(tb.id);
+                        setAmendingFaction(null);
+                        setAmendmentError(null);
+                        setAmendmentNotice(null);
+                      }}
+                      className="px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-left transition hover:brightness-110 space-y-0.5 max-w-[240px]"
+                      style={{
+                        backgroundColor: isSel ? "var(--cel-elevated)" : "var(--cel-deck)",
+                        borderColor: isSel ? "var(--cel-cyan)" : "var(--cel-hairline)",
+                      }}
+                    >
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="font-mono text-[10px]" style={{ color: "var(--cel-text-3)" }}>
+                          [{tb.id}]
+                        </span>
+                        <StatusChip label={STAGE_LABELS[tb.stage]} tone={getStageTone(tb.stage)} />
+                        {tb.amendment_count > 0 && (
+                          <span className="font-mono text-[9.5px]" style={{ color: "var(--cel-iris)" }}>
+                            {tb.amendment_count} amd
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11.5px] font-medium truncate" style={{ color: "var(--cel-text-1)" }}>
+                        {tb.title}
+                      </div>
+                      <div className="font-mono text-[10px]" style={{ color: "var(--cel-text-3)" }}>
+                        Proj {tb.vote_projection.projected_ayes}/{tb.vote_projection.eligible_voters} Aye
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+
+              {selectedTrackedBill && (
+                <div
+                  className="rounded-[var(--cel-r-control)] border p-3 space-y-3"
+                  style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)" }}
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-2">
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className="font-mono text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
+                          [{selectedTrackedBill.id}]
+                        </span>
+                        <span className="text-[13px] font-semibold" style={{ color: "var(--cel-text-1)" }}>
+                          {selectedTrackedBill.title}
+                        </span>
+                        <StatusChip label={STAGE_LABELS[selectedTrackedBill.stage]} tone={getStageTone(selectedTrackedBill.stage)} />
+                        <StatusChip
+                          label={selectedTrackedBill.status.replace(/_/g, " ").toUpperCase()}
+                          tone={selectedTrackedBill.can_amend ? "cyan" : "ok"}
+                        />
+                      </div>
+                      <p className="text-[11.5px]" style={{ color: "var(--cel-text-2)" }}>
+                        {selectedTrackedBill.clause}
+                      </p>
+                    </div>
+                    <span className="font-mono text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
+                      Sponsor: {selectedTrackedBill.sponsor_name}
+                    </span>
+                  </div>
+
+                  {/* 4-Stage Bill Timeline */}
+                  <div className={`grid gap-2 ${isCompact ? "grid-cols-2" : "grid-cols-4"}`}>
+                    {selectedTrackedBill.stage_timeline.map((step, idx) => {
+                      const done = step.state === "completed";
+                      const active = step.state === "active";
+                      return (
+                        <div
+                          key={step.stage}
+                          className="rounded-[var(--cel-r-control)] border px-2.5 py-2 space-y-0.5"
+                          style={{
+                            backgroundColor: active ? "var(--cel-elevated)" : "var(--cel-surface)",
+                            borderColor: active
+                              ? "var(--cel-cyan)"
+                              : done
+                              ? "var(--cel-state-ok-line)"
+                              : "var(--cel-hairline)",
+                          }}
+                        >
+                          <div className="flex items-center justify-between gap-1 font-mono text-[10px] uppercase tracking-[0.05em]">
+                            <span style={{ color: active ? "var(--cel-cyan)" : done ? "var(--cel-state-ok)" : "var(--cel-text-3)" }}>
+                              {idx + 1}. {step.label}
+                            </span>
+                            {done && <CheckCircle2 className="w-3 h-3" style={{ color: "var(--cel-state-ok)" }} />}
+                            {active && <Clock className="w-3 h-3" style={{ color: "var(--cel-cyan)" }} />}
+                          </div>
+                          <div className="font-mono text-[9.5px] truncate" style={{ color: "var(--cel-text-3)" }}>
+                            {step.ts ? step.ts.replace("T", " ").slice(0, 16) : step.state}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Live Vote Projection Strip */}
+                  <div
+                    className="rounded-[var(--cel-r-control)] border px-3 py-2 space-y-1.5"
+                    style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 flex-wrap font-mono text-[11px] tabular-nums">
+                        <span style={{ color: "var(--cel-text-1)" }}>
+                          Projection:{" "}
+                          <strong>
+                            {selectedTrackedBill.vote_projection.projected_ayes}/
+                            {selectedTrackedBill.vote_projection.eligible_voters} Aye
+                          </strong>{" "}
+                          ({selectedTrackedBill.vote_projection.projected_aye_pct}%)
+                        </span>
+                        <StatusChip
+                          label={selectedTrackedBill.vote_projection.outlook.replace(/_/g, " ").toUpperCase()}
+                          tone={getOutlookTone(selectedTrackedBill.vote_projection.outlook)}
+                        />
+                        {selectedTrackedBill.vote_projection.vote_delta !== 0 && (
+                          <StatusChip
+                            label={`${formatSignedScore(selectedTrackedBill.vote_projection.vote_delta)} seat`}
+                            tone={selectedTrackedBill.vote_projection.vote_delta > 0 ? "ok" : "err"}
+                          />
+                        )}
+                        {selectedTrackedBill.vote_projection.net_score_delta !== 0 && (
+                          <span className="text-[10px]" style={{ color: "var(--cel-text-3)" }}>
+                            Swing {formatSignedScore(selectedTrackedBill.vote_projection.net_score_delta)} pts
+                          </span>
+                        )}
+                      </div>
+                      <span className="font-mono text-[10px]" style={{ color: "var(--cel-text-3)" }}>
+                        Req {selectedTrackedBill.vote_projection.required_ayes} floor ·{" "}
+                        {selectedTrackedBill.vote_projection.required_override_ayes} override
+                      </span>
+                    </div>
+                    <div className="relative h-2 rounded-full overflow-hidden" style={{ backgroundColor: "var(--cel-deck)" }}>
+                      <div
+                        className="h-full transition-all duration-300"
+                        style={{
+                          width: `${Math.max(2, Math.min(100, selectedTrackedBill.vote_projection.projected_aye_pct))}%`,
+                          backgroundColor: selectedTrackedBill.vote_projection.passes_floor
+                            ? "var(--cel-state-ok)"
+                            : "var(--cel-state-warn)",
+                        }}
+                      />
+                      <div
+                        className="absolute top-0 bottom-0 w-px"
+                        style={{ left: "50%", backgroundColor: "var(--cel-text-2)" }}
+                        title="50% Majority Threshold"
+                      />
+                    </div>
+                  </div>
+
+                  {amendmentNotice && (
+                    <div
+                      className="px-2.5 py-1.5 rounded border text-[11px]"
+                      style={{
+                        backgroundColor: "var(--cel-state-ok-soft)",
+                        borderColor: "var(--cel-state-ok-line)",
+                        color: "var(--cel-state-ok)",
+                      }}
+                    >
+                      {amendmentNotice}
+                    </div>
+                  )}
+                  {amendmentError && (
+                    <div
+                      className="px-2.5 py-1.5 rounded border text-[11px]"
+                      style={{
+                        backgroundColor: "var(--cel-state-err-soft)",
+                        borderColor: "var(--cel-state-err-line)",
+                        color: "var(--cel-state-err)",
+                      }}
+                    >
+                      {amendmentError}
+                    </div>
+                  )}
+
+                  {/* Per-Faction Amendment Cards */}
+                  <div className={`grid gap-2 ${isCompact ? "grid-cols-1" : "grid-cols-2"}`}>
+                    {FACTION_IDS.map((fid) => {
+                      const meta = FACTION_META[fid];
+                      const amdList = selectedTrackedBill.amendments_by_faction[fid] ?? [];
+                      const proj = selectedTrackedBill.vote_projection.by_faction[fid];
+                      const rosterNames = (factionRoster?.[fid] ?? []).map((m) => m.name).join(", ");
+                      const isOpen = amendingFaction === fid;
+                      return (
+                        <div
+                          key={fid}
+                          className="rounded-[var(--cel-r-control)] border p-2.5 space-y-2"
+                          style={{
+                            backgroundColor: "var(--cel-surface)",
+                            borderColor: isOpen ? "var(--cel-cyan)" : "var(--cel-hairline)",
+                          }}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span className="text-[11.5px] font-semibold" style={{ color: "var(--cel-text-1)" }}>
+                                  {meta.label}
+                                </span>
+                                {proj && (
+                                  <span className="font-mono text-[10px]" style={{ color: "var(--cel-text-3)" }}>
+                                    {proj.ayes}A/{proj.nays}N
+                                    {proj.score_delta !== 0 ? ` (${formatSignedScore(proj.score_delta)})` : ""}
+                                  </span>
+                                )}
+                              </div>
+                              {rosterNames && (
+                                <div className="text-[10px] truncate" style={{ color: "var(--cel-text-3)" }}>
+                                  {rosterNames}
+                                </div>
+                              )}
+                            </div>
+                            <button
+                              type="button"
+                              disabled={!selectedTrackedBill.can_amend || busyId !== null}
+                              onClick={() => openAmendmentForm(fid)}
+                              className="px-2 py-1 rounded-[var(--cel-r-control)] border text-[10.5px] font-medium inline-flex items-center gap-1 disabled:opacity-45"
+                              style={{
+                                backgroundColor: "var(--cel-cyan-soft)",
+                                borderColor: "var(--cel-cyan-line)",
+                                color: "var(--cel-cyan)",
+                              }}
+                            >
+                              <Plus className="w-3 h-3" />
+                              Propose Amendment
+                            </button>
+                          </div>
+
+                          {amdList.length === 0 ? (
+                            <p className="text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
+                              No {meta.label.toLowerCase()} amendments proposed yet.
+                            </p>
+                          ) : (
+                            <div className="space-y-1.5">
+                              {amdList.map((amd) => (
+                                <div
+                                  key={amd.id}
+                                  className="rounded border px-2 py-1.5 space-y-0.5 text-[11px]"
+                                  style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)" }}
+                                >
+                                  <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                                    <span className="font-medium truncate" style={{ color: "var(--cel-text-1)" }}>
+                                      {amd.title}
+                                    </span>
+                                    <div className="flex items-center gap-1">
+                                      <StatusChip label={amd.stance} tone="iris" />
+                                      <StatusChip
+                                        label={`${formatSignedScore(amd.vote_delta)} seat`}
+                                        tone={amd.vote_delta > 0 ? "ok" : amd.vote_delta < 0 ? "err" : "neutral"}
+                                      />
+                                    </div>
+                                  </div>
+                                  <p className="text-[10.5px]" style={{ color: "var(--cel-text-2)" }}>
+                                    {amd.clause}
+                                  </p>
+                                  <div className="font-mono text-[9.5px]" style={{ color: "var(--cel-text-3)" }}>
+                                    By {amd.proposer_name} · &rarr; {STAGE_LABELS[amd.stage_after]}
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {/* Inline Amendment Proposal Form */}
+                  {amendingFaction && selectedTrackedBill.can_amend && (
+                    <div
+                      className="rounded-[var(--cel-r-control)] border p-3 space-y-2.5"
+                      style={{ backgroundColor: "var(--cel-elevated)", borderColor: "var(--cel-cyan-line)" }}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12px] font-semibold" style={{ color: "var(--cel-cyan)" }}>
+                          Propose {FACTION_META[amendingFaction].label} Amendment on [{selectedTrackedBill.id}]
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setAmendingFaction(null)}
+                          className="text-[11px]"
+                          style={{ color: "var(--cel-text-3)" }}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                      <div className={`grid gap-2 ${isCompact ? "grid-cols-1" : "grid-cols-3"}`}>
+                        <label className="space-y-1 text-[10.5px]" style={{ color: "var(--cel-text-2)" }}>
+                          <span>Proposer</span>
+                          <select
+                            value={amendmentProposer}
+                            onChange={(e) => setAmendmentProposer(e.target.value)}
+                            className="w-full px-2 py-1 rounded border text-[11.5px]"
+                            style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
+                          >
+                            {CELESTIA_SHADE_IDS.map((sid) => (
+                              <option key={sid} value={sid}>
+                                {resolveEntityVisual(sid).name}
+                              </option>
+                            ))}
+                            <option value="user">The User</option>
+                          </select>
+                        </label>
+                        <label className="space-y-1 text-[10.5px]" style={{ color: "var(--cel-text-2)" }}>
+                          <span>Stance</span>
+                          <select
+                            value={amendmentStance}
+                            onChange={(e) => setAmendmentStance(e.target.value as AmendmentStance)}
+                            className="w-full px-2 py-1 rounded border text-[11.5px]"
+                            style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
+                          >
+                            <option value="compromise">Compromise (+Swing &amp; Faction)</option>
+                            <option value="strengthen">Strengthen (+Faction / -Opposing)</option>
+                            <option value="soften">Soften (+Loyalist &amp; Swing)</option>
+                          </select>
+                        </label>
+                        <label className="space-y-1 text-[10.5px]" style={{ color: "var(--cel-text-2)" }}>
+                          <span>Title (optional)</span>
+                          <input
+                            type="text"
+                            value={amendmentTitle}
+                            onChange={(e) => setAmendmentTitle(e.target.value)}
+                            placeholder="e.g., Sunset Review Clause"
+                            className="w-full px-2 py-1 rounded border text-[11.5px]"
+                            style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
+                          />
+                        </label>
+                      </div>
+                      <label className="block space-y-1 text-[10.5px]" style={{ color: "var(--cel-text-2)" }}>
+                        <span>Amendment Clause</span>
+                        <textarea
+                          rows={2}
+                          value={amendmentClause}
+                          onChange={(e) => setAmendmentClause(e.target.value)}
+                          placeholder="State the modification to attach to this bill..."
+                          className="w-full px-2 py-1.5 rounded border text-[11.5px]"
+                          style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
+                        />
+                      </label>
+                      <div className="flex justify-end gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setAmendingFaction(null)}
+                          className="px-2.5 py-1 rounded-[var(--cel-r-control)] border text-[11px]"
+                          style={{ borderColor: "var(--cel-hairline)", color: "var(--cel-text-2)" }}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          type="button"
+                          disabled={busyId !== null || !amendmentClause.trim()}
+                          onClick={() => void handleSubmitAmendment()}
+                          className="px-3 py-1 rounded-[var(--cel-r-control)] border text-[11.5px] font-medium disabled:opacity-50"
+                          style={{
+                            backgroundColor: "var(--cel-cyan-soft)",
+                            borderColor: "var(--cel-cyan-line)",
+                            color: "var(--cel-cyan)",
+                          }}
+                        >
+                          {busyId === `amend_${selectedTrackedBill.id}` ? "Submitting..." : "Submit Amendment"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </>
           )}
         </section>
       )}
@@ -2359,6 +2979,18 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                           tone={activeTally.passed_parliament ? "ok" : "warn"}
                         />
                         <StatusChip label={bill.status.replace(/_/g, " ").toUpperCase()} tone={statusTone} />
+                        <button
+                          type="button"
+                          onClick={() => handleJumpToTracker(bill.id)}
+                          className="px-2 py-0.5 rounded-[var(--cel-r-control)] border text-[10.5px] font-medium hover:brightness-110"
+                          style={{
+                            backgroundColor: "var(--cel-cyan-soft)",
+                            borderColor: "var(--cel-cyan-line)",
+                            color: "var(--cel-cyan)",
+                          }}
+                        >
+                          Track / Amend
+                        </button>
                       </div>
                     </div>
 

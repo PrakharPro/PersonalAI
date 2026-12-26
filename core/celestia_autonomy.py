@@ -6,6 +6,7 @@ from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 import json
 import logging
+import math
 import os
 from pathlib import Path
 import re
@@ -91,6 +92,103 @@ _POLITICAL_SIGNAL_KINDS: Final[frozenset[str]] = frozenset(
     }
 )
 _SOFT_CAP_ADVISORY_PREFIX: Final[str] = "Token Soft-Cap Advisory ->"
+
+PARLIAMENT_BILL_STAGES: Final[tuple[str, ...]] = ("draft", "committee", "floor", "enacted")
+PARLIAMENT_AMENDMENT_FACTIONS: Final[tuple[str, ...]] = ("loyalist", "swing", "opposition", "advisory")
+PARLIAMENT_AMENDMENT_STANCES: Final[tuple[str, ...]] = ("compromise", "strengthen", "soften")
+_BILL_ENACTED_STATUSES: Final[frozenset[str]] = frozenset(
+    {"enacted", "enacted_by_override", "enacted_over_figurehead"}
+)
+_BILL_REOPENABLE_STATUSES: Final[frozenset[str]] = frozenset(
+    {"vetoed_by_throne", "veto_sustained", "rejected_by_parliament"}
+)
+_STAGE_LABELS: Final[dict[str, str]] = {
+    "draft": "Draft",
+    "committee": "Committee",
+    "floor": "Floor",
+    "enacted": "Enacted",
+}
+
+
+def _classify_parliament_factions(
+    shades_snap: Mapping[str, Mapping[str, Any]],
+    advisory_shades: Sequence[str] = ("economy",),
+) -> dict[str, str]:
+    adv_set = {str(s).strip().lower() for s in advisory_shades}
+    out: dict[str, str] = {}
+    for sid in SHADE_IDS:
+        info = shades_snap.get(sid) or {}
+        status = str(info.get("status") or "active")
+        loyalty = int(info.get("loyalty", 80) if info.get("loyalty") is not None else 80)
+        resentment = int(info.get("resentment", 0) if info.get("resentment") is not None else 0)
+        if sid in adv_set:
+            out[sid] = "advisory"
+        elif status in ("censured", "stripped", "exiled") or resentment >= 50 or loyalty <= 45 or (loyalty - resentment) <= 10:
+            out[sid] = "opposition"
+        elif loyalty >= 80 and resentment <= 20:
+            out[sid] = "loyalist"
+        else:
+            out[sid] = "swing"
+    return out
+
+
+def _derive_bill_stage(bill: Mapping[str, Any]) -> str:
+    status = str(bill.get("status") or "").strip().lower()
+    if status in _BILL_ENACTED_STATUSES:
+        return "enacted"
+    if status == "awaiting_throne_stamp":
+        return "floor"
+    explicit = str(bill.get("stage") or "").strip().lower()
+    if explicit in ("draft", "committee", "floor"):
+        return explicit
+    if status in _BILL_REOPENABLE_STATUSES:
+        return "floor"
+    votes = bill.get("votes") if isinstance(bill.get("votes"), Mapping) else {}
+    adv_set = {str(s).strip().lower() for s in (bill.get("advisory_shades") or ("economy",))}
+    counted_votes = sum(1 for vid in votes if str(vid).strip().lower() not in adv_set)
+    if bill.get("amendments") or counted_votes > 1:
+        return "committee"
+    return "draft"
+
+
+def _compute_amendment_vote_bias(
+    amendments: Sequence[Mapping[str, Any]],
+    factions_by_shade: Mapping[str, str],
+) -> dict[str, int]:
+    acc: dict[str, int] = {sid: 0 for sid in SHADE_IDS}
+    for amd in amendments:
+        fac = str(amd.get("faction") or "").strip().lower()
+        stance = str(amd.get("stance") or "compromise").strip().lower()
+        if fac not in PARLIAMENT_AMENDMENT_FACTIONS:
+            continue
+        for sid in SHADE_IDS:
+            sf = factions_by_shade.get(sid, "swing")
+            delta = 0
+            if stance == "compromise":
+                if fac == "advisory":
+                    delta = 14 if sf == "advisory" else (10 if sf in ("loyalist", "swing") else 0)
+                elif sf == fac:
+                    delta = 16 if fac == "swing" else 14
+                elif sf == "swing":
+                    delta = 12
+            elif stance == "strengthen":
+                if fac == "advisory":
+                    delta = 12 if sf == "loyalist" else (-10 if sf == "opposition" else 0)
+                elif sf == fac:
+                    delta = 18
+                elif (fac == "loyalist" and sf == "opposition") or (fac == "opposition" and sf == "loyalist"):
+                    delta = -12
+            elif stance == "soften":
+                if sf == "loyalist":
+                    delta = 14
+                elif sf == "swing":
+                    delta = 12
+                elif sf == fac:
+                    delta = 12 if fac == "opposition" else 10
+                elif sf == "opposition":
+                    delta = -8
+            acc[sid] += delta
+    return {sid: max(-45, min(45, val)) for sid, val in acc.items()}
 
 
 def _now_iso() -> str:
@@ -930,6 +1028,286 @@ class CelestiaAutonomyEngine:
                 defeat_cooldown_s=2700.0,
                 enacted_effect_cooldown_s=2700.0,
             )
+
+    def _resolve_parliament(self) -> Any:
+        parl = getattr(self._hp, "_parliament", None)
+        if parl is None and self._hp is not None:
+            from core.celestia_parliament import CelestiaParliamentEngine
+
+            parl = CelestiaParliamentEngine(
+                self._hp,
+                state_path=self._state_dir / "celestia_parliament.json",
+                event_bus=self._bus,
+            )
+        return parl
+
+    def _project_bill_votes(
+        self,
+        parl: Any,
+        bill: Mapping[str, Any],
+        shades_snap: Mapping[str, Mapping[str, Any]],
+        factions_by_shade: Mapping[str, str],
+    ) -> dict[str, Any]:
+        """Project per-Shade and per-faction votes incorporating amendment biases (call outside parl._lock)."""
+        advisory_set = set(bill.get("advisory_shades") or parl._active_advisory_shades(shades_snap))
+        eligible = [
+            sid
+            for sid in (bill.get("eligible_shades") or parl._active_voting_shades(shades_snap))
+            if sid not in advisory_set
+        ]
+        eligible_count = max(1, len(eligible))
+        required_ayes = math.ceil(eligible_count * 0.5)
+        is_charter = bool(bill.get("is_crown_charter"))
+        required_override = int(
+            (bill.get("tally") or {}).get("required_override_ayes")
+            or (eligible_count if is_charter else math.ceil(eligible_count * (2.0 / 3.0)))
+        )
+        bias = _compute_amendment_vote_bias(bill.get("amendments") or (), factions_by_shade)
+        cast_votes = bill.get("override_votes") or bill.get("votes") or {}
+
+        by_shade: dict[str, dict[str, Any]] = {}
+        by_faction: dict[str, dict[str, Any]] = {
+            fid: {"members": [], "ayes": 0, "nays": 0, "score_delta": 0}
+            for fid in PARLIAMENT_AMENDMENT_FACTIONS
+        }
+        base_ayes = 0
+        projected_ayes = 0
+        projected_nays = 0
+        ordered_sids = list(eligible) + [s for s in sorted(advisory_set) if s not in eligible]
+        for sid in ordered_sids:
+            raw_score, _, _ = parl._score_shade_vote(
+                sid,
+                sponsor_id=str(bill.get("sponsor_id") or "reason"),
+                title=str(bill.get("title") or ""),
+                clause=str(bill.get("clause") or ""),
+                effect_kind=str(bill.get("effect_kind") or "general_statute"),
+                effect_params=bill.get("effect_params") if isinstance(bill.get("effect_params"), Mapping) else {},
+                shades_snapshot=shades_snap,
+            )
+            cast_rec = cast_votes.get(sid)
+            cast_vote = str(cast_rec.get("vote") or "").strip().lower() if isinstance(cast_rec, Mapping) else ""
+            if cast_vote == "aye" and raw_score < 5:
+                base_score = 10
+            elif cast_vote == "nay" and raw_score >= 5:
+                base_score = -6
+            else:
+                base_score = int(raw_score)
+            delta = int(bias.get(sid, 0))
+            proj_score = base_score + delta
+            base_vote = "aye" if base_score >= 5 else "nay"
+            proj_vote = "aye" if proj_score >= 5 else "nay"
+            fac = factions_by_shade.get(sid, "advisory" if sid in advisory_set else "swing")
+            is_adv = sid in advisory_set
+            by_shade[sid] = {
+                "shade_id": sid,
+                "name": str((shades_snap.get(sid) or {}).get("name") or sid),
+                "faction": fac,
+                "advisory": is_adv,
+                "base_score": base_score,
+                "delta": delta,
+                "projected_score": proj_score,
+                "base_vote": base_vote,
+                "projected_vote": proj_vote,
+                "cast_vote": cast_vote or None,
+            }
+            bucket = by_faction[fac]
+            bucket["members"].append(sid)
+            bucket["score_delta"] += delta
+            if proj_vote == "aye":
+                bucket["ayes"] += 1
+            else:
+                bucket["nays"] += 1
+            if not is_adv:
+                if base_vote == "aye":
+                    base_ayes += 1
+                if proj_vote == "aye":
+                    projected_ayes += 1
+                else:
+                    projected_nays += 1
+
+        passes_floor = projected_ayes >= required_ayes
+        override_viable = projected_ayes >= required_override
+        status_low = str(bill.get("status") or "").strip().lower()
+        if (is_charter or status_low in ("vetoed_by_throne", "veto_sustained")) and override_viable:
+            outlook = "override_viable"
+        elif passes_floor:
+            outlook = "passing"
+        elif projected_ayes == required_ayes - 1:
+            outlook = "one_vote_short"
+        else:
+            outlook = "failing"
+        return {
+            "eligible_voters": eligible_count,
+            "required_ayes": required_ayes,
+            "required_override_ayes": required_override,
+            "base_ayes": base_ayes,
+            "projected_ayes": projected_ayes,
+            "projected_nays": projected_nays,
+            "projected_aye_pct": int(round(100.0 * projected_ayes / eligible_count)),
+            "vote_delta": projected_ayes - base_ayes,
+            "net_score_delta": sum(int(bias.get(s, 0)) for s in eligible),
+            "passes_floor": passes_floor,
+            "override_viable": override_viable,
+            "outlook": outlook,
+            "by_faction": by_faction,
+            "by_shade": by_shade,
+        }
+
+    def _format_bill_tracker_entry(
+        self,
+        parl: Any,
+        bill: Mapping[str, Any],
+        shades_snap: Mapping[str, Mapping[str, Any]],
+        factions_by_shade: Mapping[str, str],
+        projection: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        stage = _derive_bill_stage(bill)
+        stage_index = PARLIAMENT_BILL_STAGES.index(stage)
+        hist_ts: dict[str, str] = {}
+        for h in (bill.get("stage_history") or []):
+            if isinstance(h, Mapping) and h.get("stage") and h.get("ts"):
+                hist_ts[str(h["stage"])] = str(h["ts"])
+        timeline: list[dict[str, Any]] = []
+        for idx, st in enumerate(PARLIAMENT_BILL_STAGES):
+            state = "completed" if (idx < stage_index or (stage == "enacted" and idx == stage_index)) else ("active" if idx == stage_index else "upcoming")
+            ts_val: str | None = hist_ts.get(st)
+            if not ts_val:
+                if st == "draft":
+                    ts_val = str(bill.get("ts_created") or "") or None
+                elif st == "enacted" and stage == "enacted":
+                    ts_val = str(bill.get("throne_ts") or bill.get("ts_updated") or "") or None
+                elif st == stage:
+                    ts_val = str(bill.get("ts_updated") or "") or None
+            timeline.append({"stage": st, "label": _STAGE_LABELS[st], "state": state, "ts": ts_val})
+        amendments = [dict(a) for a in (bill.get("amendments") or []) if isinstance(a, Mapping)]
+        by_fac: dict[str, list[dict[str, Any]]] = {fid: [] for fid in PARLIAMENT_AMENDMENT_FACTIONS}
+        for amd in amendments:
+            fid = str(amd.get("faction") or "").strip().lower()
+            if fid in by_fac:
+                by_fac[fid].append(amd)
+        eff_proj = projection if projection is not None else self._project_bill_votes(parl, bill, shades_snap, factions_by_shade)
+        out = dict(bill)
+        out["stage"] = stage
+        out["stage_index"] = stage_index
+        out["stage_timeline"] = timeline
+        out["can_amend"] = stage != "enacted"
+        out["amendments"] = amendments
+        out["amendment_count"] = len(amendments)
+        out["amendments_by_faction"] = by_fac
+        out["vote_projection"] = eff_proj
+        return out
+
+    def get_parliament_bills(
+        self,
+        *,
+        stage: str | None = None,
+        active_only: bool = False,
+        limit: int = 40,
+    ) -> dict[str, Any]:
+        """Return live tracked Parliament bills with stage timelines, faction amendments, and vote projections."""
+        clean_stage = str(stage or "").strip().lower() or None
+        if clean_stage is not None and clean_stage not in PARLIAMENT_BILL_STAGES:
+            raise ValueError(f"Invalid stage {stage!r}; expected one of {', '.join(PARLIAMENT_BILL_STAGES)}.")
+        parl = self._resolve_parliament()
+        if parl is None:
+            raise RuntimeError("CelestiaParliamentEngine unavailable")
+        shades_snap = parl._snapshot_shades()
+        adv_shades = parl._active_advisory_shades(shades_snap)
+        factions_by_shade = _classify_parliament_factions(shades_snap, adv_shades)
+        faction_roster: dict[str, list[dict[str, str]]] = {fid: [] for fid in PARLIAMENT_AMENDMENT_FACTIONS}
+        for sid in SHADE_IDS:
+            faction_roster[factions_by_shade.get(sid, "swing")].append(
+                {"id": sid, "name": str((shades_snap.get(sid) or {}).get("name") or sid)}
+            )
+        with parl._lock:
+            bills_raw = json.loads(json.dumps(list(reversed(parl._bills))))
+        enriched = [self._format_bill_tracker_entry(parl, b, shades_snap, factions_by_shade) for b in bills_raw]
+        counts_by_stage = {st: 0 for st in PARLIAMENT_BILL_STAGES}
+        for entry in enriched:
+            counts_by_stage[entry["stage"]] = counts_by_stage.get(entry["stage"], 0) + 1
+        filtered = [
+            e
+            for e in enriched
+            if (clean_stage is None or e["stage"] == clean_stage) and (not active_only or e["stage"] != "enacted")
+        ]
+        filtered.sort(key=lambda e: 0 if e["stage"] != "enacted" else 1)
+        eff_limit = max(1, min(80, int(limit or 40)))
+        return {
+            "ok": True,
+            "stages": list(PARLIAMENT_BILL_STAGES),
+            "factions": list(PARLIAMENT_AMENDMENT_FACTIONS),
+            "faction_roster": faction_roster,
+            "counts_by_stage": counts_by_stage,
+            "total_bills": len(filtered),
+            "bills": filtered[:eff_limit],
+        }
+
+    def _resolve_amendment_proposer(self, proposer_id: str) -> tuple[str, str]:
+        raw_prop = str(proposer_id or "user").strip().lower()
+        if raw_prop in ("user", "human"):
+            return ("user", "The User")
+        if raw_prop in ("heavenly_principles", "hp", "throne", "sovereign"):
+            return ("heavenly_principles", "The Heavenly Principles")
+        canon_prop = self._hp.resolve_shade_alias(raw_prop)
+        if not canon_prop:
+            raise ValueError(f"Unknown proposer_id: {proposer_id!r}.")
+        sh_p = self._hp.get_shade(canon_prop)
+        if str(sh_p.get("status") or "") == "exiled":
+            raise ValueError(f"Exiled Shade cannot propose amendments: {sh_p.get('name') or canon_prop}.")
+        return (canon_prop, str(sh_p.get("name") or canon_prop))
+
+    def propose_amendment(
+        self, bill_id: str, *, faction: str, clause: str,
+        title: str = "", proposer_id: str = "user", stance: str = "compromise",
+    ) -> dict[str, Any]:
+        """Attach a faction amendment to an active bill, advance/reopen its stage, and recompute vote projections."""
+        bid, fac, eff_stance = str(bill_id or "").strip(), str(faction or "").strip().lower(), str(stance or "compromise").strip().lower()
+        clean_clause = " ".join(str(clause or "").split()).strip()[:400]
+        if not bid or not clean_clause:
+            raise ValueError("bill_id and clause are required.")
+        if fac not in PARLIAMENT_AMENDMENT_FACTIONS:
+            raise ValueError(f"Invalid faction {faction!r}; expected one of {', '.join(PARLIAMENT_AMENDMENT_FACTIONS)}.")
+        if eff_stance not in PARLIAMENT_AMENDMENT_STANCES:
+            raise ValueError(f"Invalid stance {stance!r}; expected one of {', '.join(PARLIAMENT_AMENDMENT_STANCES)}.")
+        canon_prop, prop_name = self._resolve_amendment_proposer(proposer_id)
+        parl = self._resolve_parliament()
+        if parl is None:
+            raise RuntimeError("CelestiaParliamentEngine unavailable")
+        shades_snap = parl._snapshot_shades()
+        factions_by_shade = _classify_parliament_factions(shades_snap, parl._active_advisory_shades(shades_snap))
+        with parl._lock:
+            bill = next((b for b in parl._bills if b.get("id") == bid), None)
+            if bill is None:
+                raise LookupError(f"Bill '{bid}' not found.")
+            cur_stage = _derive_bill_stage(bill)
+            if cur_stage == "enacted":
+                raise ValueError(f"Cannot amend enacted bill '{bid}'.")
+            bill_snap = json.loads(json.dumps(bill))
+        prev_proj = self._project_bill_votes(parl, bill_snap, shades_snap, factions_by_shade)
+        reopen = cur_stage == "floor" and str(bill_snap.get("status") or "").lower() in _BILL_REOPENABLE_STATUSES
+        next_stage = "committee" if (cur_stage == "draft" or reopen) else "floor"
+        clean_title = " ".join(str(title or "").split()).strip()[:100] or f"{fac.title()} {eff_stance.title()} Amendment"
+        amendment: dict[str, Any] = {
+            "id": f"amd_{uuid.uuid4().hex[:8]}", "bill_id": bid, "faction": fac, "proposer_id": canon_prop,
+            "proposer_name": prop_name, "title": clean_title, "clause": clean_clause, "stance": eff_stance,
+            "stage_after": next_stage, "ts": _now_iso(),
+        }
+        bill_snap.setdefault("amendments", []).append(dict(amendment))
+        after_proj = self._project_bill_votes(parl, bill_snap, shades_snap, factions_by_shade)
+        amendment.update(vote_delta=int(after_proj["projected_ayes"]) - int(prev_proj["projected_ayes"]), projected_ayes_after=int(after_proj["projected_ayes"]))
+        with parl._lock:
+            bill = next((b for b in parl._bills if b.get("id") == bid), None)
+            if bill is None:
+                raise LookupError(f"Bill '{bid}' not found.")
+            if _derive_bill_stage(bill) == "enacted":
+                raise ValueError(f"Cannot amend enacted bill '{bid}'.")
+            bill["amendments"], bill["stage"], bill["ts_updated"] = (list(bill.get("amendments") or []) + [amendment])[-40:], next_stage, amendment["ts"]
+            bill.setdefault("stage_history", []).append({"stage": next_stage, "ts": amendment["ts"], "amendment_id": amendment["id"]})
+            parl._persist_locked()
+            final_snap = json.loads(json.dumps(bill))
+        enriched = self._format_bill_tracker_entry(parl, final_snap, shades_snap, factions_by_shade, projection=after_proj)
+        _emit_bus(self._bus or getattr(parl, "_event_bus", None), "celestia.parliament.amendment_proposed", {"bill_id": bid, "amendment": dict(amendment), "stage": next_stage})
+        return {"ok": True, "bill": enriched, "amendment": dict(amendment), "previous_stage": cur_stage, "stage": next_stage, "vote_projection": after_proj}
 
     def _persist_config(self) -> None:
         try:

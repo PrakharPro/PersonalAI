@@ -1331,6 +1331,33 @@ export const api = {
       body: JSON.stringify(body),
       ...opts,
     }),
+  celestiaParliamentBills: <T = unknown>(
+    params?: { stage?: string; active_only?: boolean; limit?: number },
+    opts?: ReqOpts
+  ) => {
+    const q = new URLSearchParams();
+    if (params?.stage) q.set("stage", params.stage);
+    if (params?.active_only) q.set("active_only", "true");
+    if (typeof params?.limit === "number") q.set("limit", String(params.limit));
+    const qs = q.toString();
+    return req<T>(`/api/celestia/parliament/bills${qs ? `?${qs}` : ""}`, opts);
+  },
+  proposeParliamentAmendment: <T = unknown>(
+    body: {
+      bill_id: string;
+      faction: string;
+      clause: string;
+      title?: string;
+      proposer_id?: string;
+      stance?: string;
+    },
+    opts?: ReqOpts
+  ) =>
+    req<T>("/api/celestia/parliament/amendments", {
+      method: "POST",
+      body: JSON.stringify(body),
+      ...opts,
+    }),
   celestiaAutonomyStatus: (opts?: ReqOpts) =>
     req<{ ok: boolean; status: import("./types").CelestiaAutonomyStatus }>("/api/celestia/autonomy/status", opts),
   celestiaAutonomyConfig: (
