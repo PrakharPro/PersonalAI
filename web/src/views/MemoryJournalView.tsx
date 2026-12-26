@@ -289,6 +289,222 @@ export function replayDrawerReducer(
 }
 // --- PURE REPLAY HELPERS END ---
 
+// --- PURE MEMORY JUMP HELPERS START ---
+export const MEMORY_JOURNAL_JUMP_EVENT = "kiri:memory-journal-jump";
+export const MEMORY_JOURNAL_JUMP_STORAGE_KEY = "kiri_pending_memory_journal_jump";
+export const MEMORY_JOURNAL_JUMP_STATE_KEY = "memoryJournalJump";
+
+export type MemoryJournalJumpTab = "facts" | "activity" | "graph";
+
+export interface MemoryJournalJumpPayload {
+  entryId: number | null;
+  activityId?: number | null;
+  tab: MemoryJournalJumpTab;
+  query?: string;
+  category?: string;
+  snippet?: string;
+  source: string;
+  ts: number;
+}
+
+export interface JumpedMemoryFallback {
+  id: number;
+  category: string;
+  content: string;
+}
+
+export interface MemoryJumpSelectionResult<T> {
+  matched: T | null;
+  fallbackMemory: JumpedMemoryFallback | null;
+  shouldResetFilters: boolean;
+  scrollKey: string | null;
+}
+
+export function parsePositiveJumpId(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+export function normalizeMemoryJumpTab(raw: unknown): MemoryJournalJumpTab {
+  const val = String(raw || "").trim().toLowerCase();
+  if (val === "activity") return "activity";
+  if (val === "graph") return "graph";
+  return "facts";
+}
+
+export function parseMemoryJournalJumpPayload(raw: unknown): MemoryJournalJumpPayload | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const obj = raw as Record<string, unknown>;
+  const entryId = parsePositiveJumpId(obj.entryId ?? obj.memoryId ?? obj.memory_id ?? obj.entry_id);
+  const activityId = parsePositiveJumpId(obj.activityId ?? obj.activity_id);
+  const tab = normalizeMemoryJumpTab(obj.tab ?? obj.memory_tab);
+  const query = typeof obj.query === "string" && obj.query.trim() ? obj.query.trim() : undefined;
+  const category = typeof obj.category === "string" && obj.category.trim() ? obj.category.trim() : undefined;
+  const snippet = typeof obj.snippet === "string" && obj.snippet.trim() ? obj.snippet.trim() : undefined;
+  const source = typeof obj.source === "string" && obj.source.trim() ? obj.source.trim() : "unknown";
+  const rawTs = Number(obj.ts);
+  const ts = Number.isFinite(rawTs) && rawTs > 0 ? rawTs : Date.now();
+  if (entryId === null && activityId === null && !query && tab === "facts") {
+    return null;
+  }
+  return {
+    entryId,
+    activityId: activityId ?? undefined,
+    tab,
+    query,
+    category,
+    snippet,
+    source,
+    ts,
+  };
+}
+
+export function readPendingMemoryJournalJump(
+  search: string,
+  historyState: unknown,
+  storageRaw?: string | null
+): MemoryJournalJumpPayload | null {
+  let stateCandidate: MemoryJournalJumpPayload | null = null;
+  if (historyState && typeof historyState === "object" && !Array.isArray(historyState)) {
+    const hs = historyState as Record<string, unknown>;
+    if (MEMORY_JOURNAL_JUMP_STATE_KEY in hs) {
+      stateCandidate = parseMemoryJournalJumpPayload(hs[MEMORY_JOURNAL_JUMP_STATE_KEY]);
+    } else if ("entryId" in hs || "memory_id" in hs) {
+      stateCandidate = parseMemoryJournalJumpPayload(hs);
+    }
+  }
+
+  const params = new URLSearchParams(search || "");
+  const urlEntryId = parsePositiveJumpId(params.get("memory_id") ?? params.get("entry_id"));
+  const urlActivityId = parsePositiveJumpId(params.get("activity_id"));
+  const rawUrlTab = params.get("memory_tab") ?? params.get("tab");
+  const urlQuery = String(params.get("memory_query") || "").trim() || undefined;
+
+  if (urlEntryId !== null || urlActivityId !== null || rawUrlTab || urlQuery) {
+    const tab: MemoryJournalJumpTab = rawUrlTab
+      ? normalizeMemoryJumpTab(rawUrlTab)
+      : urlEntryId !== null
+        ? "facts"
+        : urlActivityId !== null
+          ? "activity"
+          : "facts";
+    const matchesState =
+      stateCandidate !== null &&
+      ((urlEntryId !== null && stateCandidate.entryId === urlEntryId) ||
+        (urlActivityId !== null && stateCandidate.activityId === urlActivityId) ||
+        (urlEntryId === null && urlActivityId === null && stateCandidate.tab === tab));
+    return parseMemoryJournalJumpPayload({
+      entryId: urlEntryId,
+      activityId: urlActivityId,
+      tab,
+      query: urlQuery ?? (matchesState ? stateCandidate?.query : undefined),
+      category: matchesState ? stateCandidate?.category : undefined,
+      snippet: matchesState ? stateCandidate?.snippet : undefined,
+      source: matchesState ? stateCandidate?.source : "url",
+      ts: matchesState ? stateCandidate?.ts : Date.now(),
+    });
+  }
+
+  if (stateCandidate !== null) return stateCandidate;
+
+  if (typeof storageRaw === "string" && storageRaw.trim()) {
+    try {
+      const parsed: unknown = JSON.parse(storageRaw);
+      return parseMemoryJournalJumpPayload(parsed);
+    } catch {
+      return null;
+    }
+  }
+
+  return null;
+}
+
+export function stripMemoryJournalJumpParams(currentHref: string): string {
+  const url = new URL(currentHref || "/", "http://127.0.0.1");
+  url.searchParams.delete("memory_id");
+  url.searchParams.delete("entry_id");
+  url.searchParams.delete("activity_id");
+  url.searchParams.delete("memory_tab");
+  url.searchParams.delete("memory_query");
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+export function stripMemoryJournalJumpHistoryState(currentState: unknown): unknown {
+  if (!currentState || typeof currentState !== "object" || Array.isArray(currentState)) {
+    return currentState;
+  }
+  const obj = currentState as Record<string, unknown>;
+  if (!(MEMORY_JOURNAL_JUMP_STATE_KEY in obj)) {
+    return currentState;
+  }
+  const next: Record<string, unknown> = { ...obj };
+  delete next[MEMORY_JOURNAL_JUMP_STATE_KEY];
+  return Object.keys(next).length > 0 ? next : null;
+}
+
+export function selectJumpedMemoryEntry<T extends { id: number; category?: string; content: string }>(
+  memories: ReadonlyArray<T>,
+  jump: MemoryJournalJumpPayload
+): MemoryJumpSelectionResult<T> {
+  if (jump.tab === "facts") {
+    if (jump.entryId !== null) {
+      const matched = memories.find((m) => Number(m.id) === jump.entryId) ?? null;
+      if (matched) {
+        return {
+          matched,
+          fallbackMemory: null,
+          shouldResetFilters: true,
+          scrollKey: "memory:" + String(matched.id),
+        };
+      }
+      return {
+        matched: null,
+        fallbackMemory: {
+          id: jump.entryId,
+          category: jump.category || "facts",
+          content: jump.snippet || "Memory #" + String(jump.entryId),
+        },
+        shouldResetFilters: true,
+        scrollKey: null,
+      };
+    }
+    if (jump.query) {
+      const needle = jump.query.trim().toLowerCase();
+      const matched = needle
+        ? memories.find((m) => String(m.content || "").toLowerCase().includes(needle)) ?? null
+        : null;
+      return {
+        matched,
+        fallbackMemory: null,
+        shouldResetFilters: true,
+        scrollKey: matched ? "memory:" + String(matched.id) : null,
+      };
+    }
+    return { matched: null, fallbackMemory: null, shouldResetFilters: false, scrollKey: null };
+  }
+  if (jump.tab === "activity") {
+    return {
+      matched: null,
+      fallbackMemory: null,
+      shouldResetFilters: false,
+      scrollKey:
+        jump.activityId !== undefined && jump.activityId !== null
+          ? "activity:" + String(jump.activityId)
+          : null,
+    };
+  }
+  return { matched: null, fallbackMemory: null, shouldResetFilters: false, scrollKey: null };
+}
+// --- PURE MEMORY JUMP HELPERS END ---
+
 type MemoryTab = "facts" | "loops" | "diary" | "activity" | "knowledge" | "graph" | "recall";
 
 const CATEGORIES = ["facts", "preferences", "goals", "projects", "decisions", "workflows", "habits", "entities"];
@@ -736,6 +952,11 @@ export function MemoryJournalView() {
   const [activity, setActivity] = useState<Array<Record<string, unknown>>>([]);
   const [drawer, dispatchDrawer] = useReducer(replayDrawerReducer, INITIAL_REPLAY_DRAWER_STATE);
   const replayAbortRef = useRef<AbortController | null>(null);
+  const [loadedQuery, setLoadedQuery] = useState<string | null>(null);
+  const [pendingJump, setPendingJump] = useState<MemoryJournalJumpPayload | null>(null);
+  const [highlightedEntryKey, setHighlightedEntryKey] = useState<string | null>(null);
+  const entryRowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const pendingScrollKeyRef = useRef<string | null>(null);
 
   const [newContent, setNewContent] = useState("");
   const [newCategory, setNewCategory] = useState("facts");
@@ -820,11 +1041,15 @@ export function MemoryJournalView() {
   };
 
   const load = async (q = "") => {
-    const res = await api.getMemory(q);
-    setMemories(res.memories || []);
-    setOpenLoops(res.open_loops || []);
-    setDiary(res.diary || []);
-    setActivity(res.activity || []);
+    try {
+      const res = await api.getMemory(q);
+      setMemories(res.memories || []);
+      setOpenLoops(res.open_loops || []);
+      setDiary(res.diary || []);
+      setActivity(res.activity || []);
+    } finally {
+      setLoadedQuery(q);
+    }
   };
 
   useEffect(() => {
@@ -890,6 +1115,87 @@ export function MemoryJournalView() {
     };
   }, []);
 
+  const clearStoredPendingJump = useCallback(() => {
+    try {
+      window.history.replaceState(
+        stripMemoryJournalJumpHistoryState(window.history.state),
+        "",
+        stripMemoryJournalJumpParams(window.location.href)
+      );
+    } catch {
+      // ignore history API errors in restricted environments
+    }
+    try {
+      window.sessionStorage.removeItem(MEMORY_JOURNAL_JUMP_STORAGE_KEY);
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
+
+  const activateJump = useCallback(
+    (payload: MemoryJournalJumpPayload) => {
+      clearStoredPendingJump();
+      setTab(payload.tab);
+      if (payload.tab === "facts") {
+        setCategoryFilter("all");
+        setDateFilter("all");
+        if (payload.entryId !== null) {
+          setQuery("");
+        } else if (payload.query) {
+          setQuery(payload.query);
+        }
+      }
+      setPendingJump(payload);
+    },
+    [clearStoredPendingJump]
+  );
+
+  useEffect(() => {
+    let storageRaw: string | null = null;
+    try {
+      storageRaw = window.sessionStorage.getItem(MEMORY_JOURNAL_JUMP_STORAGE_KEY);
+    } catch {
+      storageRaw = null;
+    }
+    const initial = readPendingMemoryJournalJump(window.location.search, window.history.state, storageRaw);
+    if (initial) {
+      activateJump(initial);
+    }
+    const onJumpEvent = (ev: Event) => {
+      const payload = parseMemoryJournalJumpPayload((ev as CustomEvent).detail);
+      if (payload) {
+        activateJump(payload);
+      }
+    };
+    window.addEventListener(MEMORY_JOURNAL_JUMP_EVENT, onJumpEvent);
+    return () => window.removeEventListener(MEMORY_JOURNAL_JUMP_EVENT, onJumpEvent);
+  }, [activateJump]);
+
+  useEffect(() => {
+    if (!pendingJump) return;
+    if (pendingJump.tab === "graph") {
+      setPendingJump(null);
+      return;
+    }
+    if (loadedQuery !== query) return;
+    const selection = selectJumpedMemoryEntry(memories, pendingJump);
+    if (selection.shouldResetFilters) {
+      setCategoryFilter("all");
+      setDateFilter("all");
+    }
+    if (pendingJump.tab === "facts") {
+      const target = selection.matched ?? selection.fallbackMemory;
+      if (target) {
+        void openReplay(target);
+      }
+    }
+    if (selection.scrollKey) {
+      pendingScrollKeyRef.current = selection.scrollKey;
+      setHighlightedEntryKey(selection.scrollKey);
+    }
+    setPendingJump(null);
+  }, [pendingJump, loadedQuery, query, memories, openReplay]);
+
   const categoriesPresent = useMemo(
     () => Array.from(new Set(memories.map((m) => m.category || "facts"))),
     [memories]
@@ -912,6 +1218,23 @@ export function MemoryJournalView() {
     if (!drawer.open || !drawer.memory) return -1;
     return visibleMemories.findIndex((m) => m.id === drawer.memory?.id);
   }, [drawer.open, drawer.memory, visibleMemories]);
+
+  useEffect(() => {
+    const key = pendingScrollKeyRef.current;
+    if (!key) return;
+    const el = entryRowRefs.current.get(key);
+    if (!el) return;
+    pendingScrollKeyRef.current = null;
+    window.requestAnimationFrame(() => {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+  }, [highlightedEntryKey, tab, visibleMemories, activity]);
+
+  useEffect(() => {
+    if (!highlightedEntryKey) return;
+    const t = window.setTimeout(() => setHighlightedEntryKey(null), 3500);
+    return () => window.clearTimeout(t);
+  }, [highlightedEntryKey]);
 
   const addFact = async () => {
     if (!newContent.trim()) return;
@@ -1094,18 +1417,28 @@ export function MemoryJournalView() {
                   const isEditing = editingId === m.id;
                   const isSelected = drawer.open && drawer.memory?.id === m.id;
                   const memDateKey = toMemoryDateKey(m.created_at);
+                  const rowKey = "memory:" + String(m.id);
+                  const isJumped = highlightedEntryKey === rowKey;
                   return (
                     <div
                       key={m.id}
+                      data-memory-entry-id={m.id}
+                      data-jumped={isJumped ? "true" : undefined}
+                      ref={(el) => {
+                        if (el) entryRowRefs.current.set(rowKey, el);
+                        else entryRowRefs.current.delete(rowKey);
+                      }}
                       onClick={() => {
                         if (!isEditing) void openReplay(m);
                       }}
                       className={`p-3 rounded-xl glass-card flex items-center justify-between gap-3 cursor-pointer transition hover:border-[var(--accent)]/40 ${
-                        isSelected
-                          ? "border-[var(--accent)] ring-1 ring-[var(--accent)]/30"
-                          : isPinned
-                            ? "border-[var(--accent)]/40"
-                            : ""
+                        isJumped
+                          ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/50 bg-[var(--accent-soft)]/25"
+                          : isSelected
+                            ? "border-[var(--accent)] ring-1 ring-[var(--accent)]/30"
+                            : isPinned
+                              ? "border-[var(--accent)]/40"
+                              : ""
                       }`}
                     >
                       <div className="flex-1 min-w-0 flex items-center gap-2.5">
@@ -1429,8 +1762,25 @@ export function MemoryJournalView() {
                 const targetIds = Array.isArray(a.target_ids) ? a.target_ids : [];
                 const canRestore =
                   String(a.action_type || "").includes("forget") && targetIds.length > 0 && typeof targetIds[0] === "number";
+                const actId = a.id !== undefined && a.id !== null ? String(a.id) : "";
+                const actRowKey = actId ? "activity:" + actId : "";
+                const isJumped = Boolean(actRowKey && highlightedEntryKey === actRowKey);
                 return (
-                  <div key={String(a.id || i)} className="px-3 py-2 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] flex items-center justify-between gap-2 font-mono text-[11px]">
+                  <div
+                    key={String(a.id || i)}
+                    data-memory-activity-id={actId || undefined}
+                    data-jumped={isJumped ? "true" : undefined}
+                    ref={(el) => {
+                      if (!actRowKey) return;
+                      if (el) entryRowRefs.current.set(actRowKey, el);
+                      else entryRowRefs.current.delete(actRowKey);
+                    }}
+                    className={`px-3 py-2 rounded-lg bg-[var(--bg-panel)] border flex items-center justify-between gap-2 font-mono text-[11px] transition ${
+                      isJumped
+                        ? "border-[var(--accent)] ring-2 ring-[var(--accent)]/50 bg-[var(--accent-soft)]/25"
+                        : "border-[var(--border-subtle)]"
+                    }`}
+                  >
                     <div className="truncate">
                       <span className="text-[var(--accent)] mr-2">[{String(a.action_type || "")}]</span>
                       <span className="text-[var(--text-primary)]">{String(a.summary || "")}</span>

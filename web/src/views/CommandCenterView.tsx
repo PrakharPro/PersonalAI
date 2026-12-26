@@ -108,6 +108,331 @@ interface ActivitySnapshotPayload {
   rag_traces?: RAGTraceItem[];
 }
 
+// --- PURE MEMORY JUMP HELPERS START ---
+export const MEMORY_JOURNAL_JUMP_EVENT = "kiri:memory-journal-jump";
+export const MEMORY_JOURNAL_JUMP_STORAGE_KEY = "kiri_pending_memory_journal_jump";
+export const MEMORY_JOURNAL_JUMP_STATE_KEY = "memoryJournalJump";
+
+export type MemoryJournalJumpTab = "facts" | "activity" | "graph";
+
+export interface MemoryJournalJumpPayload {
+  entryId: number | null;
+  activityId?: number | null;
+  tab: MemoryJournalJumpTab;
+  query?: string;
+  category?: string;
+  snippet?: string;
+  source: string;
+  ts: number;
+}
+
+export interface MemoryJumpChunkInput {
+  id?: unknown;
+  source_type?: string;
+  label?: string;
+  file_path?: string;
+  memory_id?: unknown;
+  category?: string;
+  snippet?: string;
+  content?: string;
+}
+
+export interface MemoryJumpActivityInput {
+  id?: string;
+  category?: string;
+  topic?: string;
+  title?: string;
+  summary?: string;
+  details?: Record<string, unknown>;
+}
+
+export function parsePositiveMemoryId(raw: unknown): number | null {
+  if (typeof raw === "number") {
+    return Number.isSafeInteger(raw) && raw > 0 ? raw : null;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!/^\d+$/.test(trimmed)) return null;
+    const n = Number(trimmed);
+    return Number.isSafeInteger(n) && n > 0 ? n : null;
+  }
+  return null;
+}
+
+export function extractMemoryIdFromText(text: unknown): number | null {
+  const match = /\b(?:memory[_\s-]*id|id)\s*[:=]\s*(\d+)\b|#(\d+)\b/i.exec(String(text ?? ""));
+  if (!match) return null;
+  return parsePositiveMemoryId(match[1] ?? match[2]);
+}
+
+export function parseJsonObject(raw: unknown): Record<string, unknown> | null {
+  if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+    return raw as Record<string, unknown>;
+  }
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed.startsWith("{")) return null;
+    try {
+      const parsed: unknown = JSON.parse(trimmed);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+export function extractMemoryIdFromRecord(
+  obj: Record<string, unknown> | null | undefined,
+  options?: { allowBareId?: boolean }
+): number | null {
+  if (!obj) return null;
+  const direct = parsePositiveMemoryId(obj.memory_id) ?? parsePositiveMemoryId(obj.entry_id);
+  if (direct !== null) return direct;
+  if (Array.isArray(obj.target_ids)) {
+    for (const tid of obj.target_ids) {
+      const parsed = parsePositiveMemoryId(tid);
+      if (parsed !== null) return parsed;
+    }
+  }
+  const nestedMem = parseJsonObject(obj.memory);
+  if (nestedMem) {
+    const mid = parsePositiveMemoryId(nestedMem.id) ?? parsePositiveMemoryId(nestedMem.memory_id);
+    if (mid !== null) return mid;
+  }
+  if (Array.isArray(obj.memories) && obj.memories.length > 0) {
+    const first = parseJsonObject(obj.memories[0]);
+    if (first) {
+      const mid = parsePositiveMemoryId(first.id) ?? parsePositiveMemoryId(first.memory_id);
+      if (mid !== null) return mid;
+    }
+  }
+  if (options?.allowBareId !== false) {
+    return parsePositiveMemoryId(obj.id);
+  }
+  return null;
+}
+
+export function buildMemoryJournalJumpFromChunk(
+  chunk: MemoryJumpChunkInput | null | undefined,
+  now: number = Date.now()
+): MemoryJournalJumpPayload | null {
+  if (!chunk) return null;
+  const isMemType = String(chunk.source_type || "").toLowerCase() === "memory";
+  const filePath = String(chunk.file_path || "").trim();
+  const entryId =
+    parsePositiveMemoryId(chunk.memory_id) ??
+    (isMemType ? parsePositiveMemoryId(chunk.id) : null) ??
+    (isMemType ? extractMemoryIdFromText(chunk.label) : null);
+  if (entryId === null && (!isMemType || Boolean(filePath))) return null;
+  const snippet = String(chunk.snippet || chunk.content || chunk.label || "").trim().slice(0, 200);
+  const category = String(chunk.category || "").trim() || undefined;
+  return {
+    entryId,
+    tab: "facts",
+    category,
+    snippet: snippet || undefined,
+    query: entryId === null && snippet ? snippet.slice(0, 120) : undefined,
+    source: "command_center_rag_chunk",
+    ts: Number.isFinite(now) ? now : Date.now(),
+  };
+}
+
+export function buildMemoryJournalJumpFromCitation(
+  citation: MemoryJumpChunkInput | null | undefined,
+  replayMem?: Record<string, unknown> | null,
+  now: number = Date.now()
+): MemoryJournalJumpPayload | null {
+  if (!citation && !replayMem) return null;
+  const isMemType = String(citation?.source_type || "").toLowerCase() === "memory";
+  const entryId =
+    parsePositiveMemoryId(replayMem?.id) ??
+    parsePositiveMemoryId(citation?.memory_id) ??
+    (isMemType ? extractMemoryIdFromText(citation?.label) : null);
+  if (!isMemType && entryId === null) return null;
+  const category = String(replayMem?.category || citation?.category || "").trim() || undefined;
+  const snippet =
+    String(replayMem?.content || citation?.snippet || citation?.content || citation?.label || "")
+      .trim()
+      .slice(0, 200) || undefined;
+  return {
+    entryId,
+    tab: "facts",
+    category,
+    snippet,
+    query: entryId === null && snippet ? snippet.slice(0, 120) : undefined,
+    source: "command_center_citation",
+    ts: Number.isFinite(now) ? now : Date.now(),
+  };
+}
+
+export function buildMemoryJournalJumpFromActivity(
+  ev: MemoryJumpActivityInput | null | undefined,
+  now: number = Date.now()
+): MemoryJournalJumpPayload | null {
+  if (!ev) return null;
+  const details =
+    ev.details && typeof ev.details === "object" && !Array.isArray(ev.details)
+      ? (ev.details as Record<string, unknown>)
+      : {};
+  const topic = String(ev.topic || "").trim().toLowerCase();
+  const category = String(ev.category || "").trim().toLowerCase();
+  const ts = Number.isFinite(now) ? now : Date.now();
+
+  if (topic === "memory.activity") {
+    const entryId =
+      extractMemoryIdFromRecord(details, { allowBareId: false }) ??
+      extractMemoryIdFromText(ev.summary) ??
+      extractMemoryIdFromText(ev.title);
+    const activityId =
+      parsePositiveMemoryId(details.id) ??
+      (() => {
+        const m = /^mem:act:(\d+)$/.exec(String(ev.id || ""));
+        return m ? parsePositiveMemoryId(m[1]) : null;
+      })();
+    const snippet = String(details.summary || ev.summary || ev.title || "").trim().slice(0, 200) || undefined;
+    if (entryId !== null) {
+      return {
+        entryId,
+        activityId,
+        tab: "facts",
+        snippet,
+        source: "command_center_activity",
+        ts,
+      };
+    }
+    return {
+      entryId: null,
+      activityId,
+      tab: "activity",
+      query: snippet ? snippet.slice(0, 120) : undefined,
+      snippet,
+      source: "command_center_activity",
+      ts,
+    };
+  }
+
+  if (topic.startsWith("experience.")) {
+    const q = String(details.error_signature || details.title || ev.title || "").trim().slice(0, 120) || undefined;
+    const snippet = String(details.winning_fix || ev.summary || ev.title || "").trim().slice(0, 200) || undefined;
+    return {
+      entryId: null,
+      tab: "graph",
+      query: q,
+      snippet,
+      source: "command_center_experience",
+      ts,
+    };
+  }
+
+  if (topic.startsWith("memory.")) {
+    const entryId =
+      extractMemoryIdFromRecord(details, { allowBareId: true }) ??
+      (() => {
+        const m = /^mem:(?:rec|memory\.[^:]+):(\d+)$/.exec(String(ev.id || ""));
+        return m ? parsePositiveMemoryId(m[1]) : null;
+      })() ??
+      extractMemoryIdFromText(ev.summary) ??
+      extractMemoryIdFromText(ev.title);
+    const memCategory =
+      typeof details.category === "string" && details.category.trim() ? details.category.trim() : undefined;
+    const snippet = String(details.content || ev.summary || ev.title || "").trim().slice(0, 200) || undefined;
+    return {
+      entryId,
+      tab: "facts",
+      category: memCategory,
+      snippet,
+      query: entryId === null && snippet ? snippet.slice(0, 120) : undefined,
+      source: "command_center_activity",
+      ts,
+    };
+  }
+
+  if (category === "memory") {
+    const entryId =
+      extractMemoryIdFromRecord(details, { allowBareId: false }) ??
+      extractMemoryIdFromRecord(parseJsonObject(details.output_preview), { allowBareId: true }) ??
+      extractMemoryIdFromRecord(parseJsonObject(details.args_preview), { allowBareId: true }) ??
+      extractMemoryIdFromText(ev.summary) ??
+      extractMemoryIdFromText(ev.title);
+    const toolName = String(details.tool_name || "").trim().toLowerCase();
+    const tab: MemoryJournalJumpTab = toolName === "experience_record" && entryId === null ? "graph" : "facts";
+    const snippet = String(details.summary || ev.summary || ev.title || "").trim().slice(0, 200) || undefined;
+    return {
+      entryId,
+      tab,
+      snippet,
+      query: entryId === null && snippet ? snippet.slice(0, 120) : undefined,
+      source: "command_center_activity",
+      ts,
+    };
+  }
+
+  if (category === "self_rag") {
+    const lists: unknown[] = [];
+    if (Array.isArray(details.citations)) lists.push(...details.citations);
+    if (Array.isArray(details.chunks)) lists.push(...details.chunks);
+    for (const item of lists) {
+      const obj = parseJsonObject(item);
+      if (!obj) continue;
+      const hit = buildMemoryJournalJumpFromChunk(obj as MemoryJumpChunkInput, ts);
+      if (hit) {
+        return { ...hit, source: "command_center_activity_rag" };
+      }
+    }
+    return null;
+  }
+
+  const fallbackMemId = parsePositiveMemoryId(details.memory_id);
+  if (fallbackMemId !== null) {
+    return {
+      entryId: fallbackMemId,
+      tab: "facts",
+      snippet: String(ev.summary || ev.title || "").trim().slice(0, 200) || undefined,
+      source: "command_center_activity",
+      ts,
+    };
+  }
+  return null;
+}
+
+export function buildMemoryJournalJumpUrl(currentHref: string, payload: MemoryJournalJumpPayload): string {
+  const url = new URL(currentHref || "/", "http://127.0.0.1");
+  url.searchParams.set("route", "memory");
+  url.searchParams.delete("entry_id");
+  url.searchParams.delete("memory_id");
+  url.searchParams.delete("activity_id");
+  url.searchParams.delete("memory_tab");
+  url.searchParams.delete("memory_query");
+  if (payload.entryId !== null) {
+    url.searchParams.set("memory_id", String(payload.entryId));
+  } else if (payload.activityId !== undefined && payload.activityId !== null) {
+    url.searchParams.set("activity_id", String(payload.activityId));
+  }
+  if (payload.tab && payload.tab !== "facts") {
+    url.searchParams.set("memory_tab", payload.tab);
+  }
+  if (payload.entryId === null && payload.query) {
+    url.searchParams.set("memory_query", payload.query);
+  }
+  return `${url.pathname}${url.search}${url.hash}`;
+}
+
+export function buildMemoryJournalJumpHistoryState(
+  currentState: unknown,
+  payload: MemoryJournalJumpPayload
+): Record<string, unknown> {
+  const base =
+    currentState && typeof currentState === "object" && !Array.isArray(currentState)
+      ? { ...(currentState as Record<string, unknown>) }
+      : {};
+  base[MEMORY_JOURNAL_JUMP_STATE_KEY] = payload;
+  return base;
+}
+// --- PURE MEMORY JUMP HELPERS END ---
+
 const RAG_STAGE_ORDER = ["retrieval_start", "chunks_fetched", "citation_ready"] as const;
 
 function formatSimilarityScore(score: unknown): { numeric: string; pct: number; badgeCls: string; barCls: string } | null {
@@ -265,7 +590,7 @@ interface RAGTracePanelProps {
   onOpenCitation: (citation: RAGCitationItem) => void;
   onCloseCitation: () => void;
   onOpenFileInCanvas: (citation: RAGCitationItem, content: string | null, relPath: string) => void;
-  onOpenMemoryJournal: () => void;
+  onOpenMemoryJournal: (payload: MemoryJournalJumpPayload | null) => void;
 }
 
 function RAGTracePanel({
@@ -484,12 +809,20 @@ function RAGTracePanel({
                                 : `Memory [${ch.category || "memory"}]`
                               : `${String(ch.file_path || "source").split(/[\\/]/).pop()}:${ch.start_line ?? 1}-${ch.end_line ?? ch.start_line ?? 1}`);
                           const snippet = String(ch.snippet || ch.content || "").slice(0, 260);
+                          const memJump = buildMemoryJournalJumpFromChunk(ch);
                           return (
-                            <button
+                            <div
                               key={`${tr.trace_id}:ch:${chIdx}`}
-                              type="button"
+                              role="button"
+                              tabIndex={0}
                               onClick={() => onOpenCitation(deriveCitationFromChunk(ch, chIdx + 1))}
-                              className="w-full p-2.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-amber-400/50 text-left transition space-y-1.5"
+                              onKeyDown={(e) => {
+                                if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                                  e.preventDefault();
+                                  onOpenCitation(deriveCitationFromChunk(ch, chIdx + 1));
+                                }
+                              }}
+                              className="w-full p-2.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-amber-400/50 text-left transition space-y-1.5 cursor-pointer"
                             >
                               <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[10px]">
                                 <span
@@ -504,26 +837,42 @@ function RAGTracePanel({
                                     {ch.symbol ? ` (${ch.symbol})` : ""}
                                   </span>
                                 </span>
-                                {scoreInfo && (
-                                  <span className="inline-flex items-center gap-2 shrink-0">
-                                    <span className="w-16 h-1.5 rounded-full bg-white/10 overflow-hidden">
-                                      <span
-                                        className={`block h-full rounded-full ${scoreInfo.barCls}`}
-                                        style={{ width: `${scoreInfo.pct}%` }}
-                                      />
+                                <div className="inline-flex items-center gap-2 shrink-0">
+                                  {memJump && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        onOpenMemoryJournal(memJump);
+                                      }}
+                                      className="px-2 py-0.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-emerald-200 text-[10px] font-sans font-medium inline-flex items-center gap-1 shrink-0 transition"
+                                      title="Open in Memory Journal"
+                                    >
+                                      <ExternalLink className="w-2.5 h-2.5" />
+                                      Open in Memory Journal
+                                    </button>
+                                  )}
+                                  {scoreInfo && (
+                                    <span className="inline-flex items-center gap-2 shrink-0">
+                                      <span className="w-16 h-1.5 rounded-full bg-white/10 overflow-hidden">
+                                        <span
+                                          className={`block h-full rounded-full ${scoreInfo.barCls}`}
+                                          style={{ width: `${scoreInfo.pct}%` }}
+                                        />
+                                      </span>
+                                      <span className={`px-1.5 py-0 rounded border text-[9.5px] ${scoreInfo.badgeCls}`}>
+                                        {scoreInfo.numeric} • {scoreInfo.pct}%
+                                      </span>
                                     </span>
-                                    <span className={`px-1.5 py-0 rounded border text-[9.5px] ${scoreInfo.badgeCls}`}>
-                                      {scoreInfo.numeric} • {scoreInfo.pct}%
-                                    </span>
-                                  </span>
-                                )}
+                                  )}
+                                </div>
                               </div>
                               {snippet && (
                                 <pre className="text-[10px] font-mono text-[var(--text-secondary)] whitespace-pre-wrap break-words max-h-16 overflow-hidden">
                                   {snippet}
                                 </pre>
                               )}
-                            </button>
+                            </div>
                           );
                         })}
                       </div>
@@ -562,11 +911,15 @@ function RAGTracePanel({
                   {activeCitation.citation.source_type === "memory" ? (
                     <button
                       type="button"
-                      onClick={onOpenMemoryJournal}
+                      onClick={() =>
+                        onOpenMemoryJournal(
+                          buildMemoryJournalJumpFromCitation(activeCitation.citation, replayMem)
+                        )
+                      }
                       className="px-2 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-emerald-200 text-[10.5px] font-medium inline-flex items-center gap-1"
                     >
                       <ExternalLink className="w-3 h-3" />
-                      Open Memory Journal
+                      Open in Memory Journal
                     </button>
                   ) : (
                     <button
@@ -952,6 +1305,34 @@ export function CommandCenterView() {
     [openArtifact, setNav]
   );
 
+  const jumpToMemoryJournal = useCallback(
+    (payload: MemoryJournalJumpPayload | null) => {
+      if (!payload) {
+        setNav("memory");
+        return;
+      }
+      try {
+        window.history.replaceState(
+          buildMemoryJournalJumpHistoryState(window.history.state, payload),
+          "",
+          buildMemoryJournalJumpUrl(window.location.href, payload)
+        );
+      } catch {
+        // ignore history API errors in restricted environments
+      }
+      try {
+        window.sessionStorage.setItem(MEMORY_JOURNAL_JUMP_STORAGE_KEY, JSON.stringify(payload));
+      } catch {
+        // ignore storage quota errors
+      }
+      window.dispatchEvent(
+        new CustomEvent<MemoryJournalJumpPayload>(MEMORY_JOURNAL_JUMP_EVENT, { detail: payload })
+      );
+      setNav("memory");
+    },
+    [setNav]
+  );
+
   const activeMissions = (data?.missions || []).filter((m) => String(m.status).toLowerCase() === "active").length;
   const forgedCount = (data?.forged_tools || []).length;
   const fixesCount = Number(data?.experience_stats?.total_fixes ?? 0);
@@ -1299,7 +1680,7 @@ export function CommandCenterView() {
           onOpenCitation={(cit) => void handleOpenCitation(cit)}
           onCloseCitation={() => setActiveCitation(null)}
           onOpenFileInCanvas={handleOpenFileInCanvas}
-          onOpenMemoryJournal={() => setNav("memory")}
+          onOpenMemoryJournal={jumpToMemoryJournal}
         />
 
         {/* Live Self-RAG & Activity Feed (Event-Driven SSE) */}
@@ -1405,12 +1786,20 @@ export function CommandCenterView() {
                       : ev.status === "running" || ev.status === "pending"
                       ? "bg-amber-400"
                       : "bg-emerald-400";
+                  const memJump = buildMemoryJournalJumpFromActivity(ev);
                   return (
-                    <button
+                    <div
                       key={ev.id}
-                      type="button"
+                      role="button"
+                      tabIndex={0}
                       onClick={() => setSelectedActivityId(ev.id)}
-                      className={`w-full p-2.5 rounded-xl border text-left transition space-y-1 ${
+                      onKeyDown={(e) => {
+                        if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                          e.preventDefault();
+                          setSelectedActivityId(ev.id);
+                        }
+                      }}
+                      className={`w-full p-2.5 rounded-xl border text-left transition space-y-1 cursor-pointer ${
                         active
                           ? "bg-[var(--accent-soft)]/50 border-[var(--accent)]/60"
                           : "bg-[var(--bg-base)] border-[var(--border-subtle)] hover:border-[var(--accent)]/40"
@@ -1428,8 +1817,24 @@ export function CommandCenterView() {
                           {formatActivityTime(ev.ts)}
                         </span>
                       </div>
-                      <div className="text-[11px] text-[var(--text-secondary)] truncate">{ev.summary}</div>
-                    </button>
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="text-[11px] text-[var(--text-secondary)] truncate min-w-0">{ev.summary}</div>
+                        {memJump && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              jumpToMemoryJournal(memJump);
+                            }}
+                            className="px-2 py-0.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-emerald-200 text-[10px] font-medium inline-flex items-center gap-1 shrink-0 transition"
+                            title="Open in Memory Journal"
+                          >
+                            <ExternalLink className="w-2.5 h-2.5" />
+                            Open in Memory Journal
+                          </button>
+                        )}
+                      </div>
+                    </div>
                   );
                 })
               )}
@@ -1461,14 +1866,29 @@ export function CommandCenterView() {
                         {selectedActivity.title}
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => setSelectedActivityId(null)}
-                      title="Close detail"
-                      className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] shrink-0"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {buildMemoryJournalJumpFromActivity(selectedActivity) && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            jumpToMemoryJournal(buildMemoryJournalJumpFromActivity(selectedActivity))
+                          }
+                          className="px-2 py-0.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-emerald-200 text-[10px] font-medium inline-flex items-center gap-1 shrink-0 transition"
+                          title="Open in Memory Journal"
+                        >
+                          <ExternalLink className="w-2.5 h-2.5" />
+                          Open in Memory Journal
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => setSelectedActivityId(null)}
+                        title="Close detail"
+                        className="p-1 rounded hover:bg-[var(--bg-hover)] text-[var(--text-muted)] shrink-0"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
                   </div>
 
                   <div className="text-[10px] font-mono text-[var(--text-muted)] flex flex-wrap gap-x-2 gap-y-0.5">
@@ -1495,28 +1915,52 @@ export function CommandCenterView() {
                         const sym = String(ch.symbol || "");
                         const score = typeof ch.score === "number" ? ch.score.toFixed(3) : "";
                         const snippet = String(ch.snippet || ch.content || "").slice(0, 260);
+                        const chunkJump = buildMemoryJournalJumpFromChunk(ch as RAGTraceChunk);
                         return (
-                          <button
+                          <div
                             key={`${fp}:${String(sl)}:${idx}`}
-                            type="button"
+                            role="button"
+                            tabIndex={0}
                             onClick={() =>
                               void handleOpenCitation(deriveCitationFromChunk(ch as RAGTraceChunk, idx + 1))
                             }
-                            className="w-full p-2 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-amber-400/50 text-left transition space-y-1"
+                            onKeyDown={(e) => {
+                              if (e.target === e.currentTarget && (e.key === "Enter" || e.key === " ")) {
+                                e.preventDefault();
+                                void handleOpenCitation(deriveCitationFromChunk(ch as RAGTraceChunk, idx + 1));
+                              }
+                            }}
+                            className="w-full p-2 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-amber-400/50 text-left transition space-y-1 cursor-pointer"
                           >
                             <div className="flex items-center justify-between gap-2 font-mono text-[9.5px]">
                               <span className="text-amber-200 truncate" title={fp}>
                                 {fp.split(/[\\/]/).pop() || fp}:{String(sl)}-{String(el)}
                                 {sym ? ` (${sym})` : ""}
                               </span>
-                              {score && <span className="text-[var(--text-muted)] shrink-0">{score}</span>}
+                              <div className="inline-flex items-center gap-1.5 shrink-0">
+                                {chunkJump && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      jumpToMemoryJournal(chunkJump);
+                                    }}
+                                    className="px-2 py-0.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-emerald-200 text-[10px] font-sans font-medium inline-flex items-center gap-1 shrink-0 transition"
+                                    title="Open in Memory Journal"
+                                  >
+                                    <ExternalLink className="w-2.5 h-2.5" />
+                                    Open in Memory Journal
+                                  </button>
+                                )}
+                                {score && <span className="text-[var(--text-muted)] shrink-0">{score}</span>}
+                              </div>
                             </div>
                             {snippet && (
                               <pre className="text-[9.5px] font-mono text-[var(--text-secondary)] whitespace-pre-wrap break-words max-h-20 overflow-hidden">
                                 {snippet}
                               </pre>
                             )}
-                          </button>
+                          </div>
                         );
                       })}
                     </div>
@@ -2092,10 +2536,30 @@ export function CommandCenterView() {
                   {recentFixes.slice(0, 4).map((fix) => (
                     <div
                       key={fix.id}
-                      className="p-2.5 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] space-y-0.5"
+                      className="p-2.5 rounded-lg bg-[var(--bg-base)] border border-[var(--border-subtle)] space-y-1"
                     >
-                      <div className="font-mono text-[10.5px] text-[var(--warn)] truncate">
-                        {fix.error_signature}
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="font-mono text-[10.5px] text-[var(--warn)] truncate min-w-0">
+                          {fix.error_signature}
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            jumpToMemoryJournal({
+                              entryId: null,
+                              tab: "graph",
+                              query: fix.error_signature,
+                              snippet: fix.winning_fix,
+                              source: "command_center_fix",
+                              ts: Date.now(),
+                            })
+                          }
+                          className="px-2 py-0.5 rounded-md bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/30 text-emerald-200 text-[10px] font-medium inline-flex items-center gap-1 shrink-0 transition"
+                          title="Open in Memory Journal"
+                        >
+                          <ExternalLink className="w-2.5 h-2.5" />
+                          Open in Memory Journal
+                        </button>
                       </div>
                       <div className="text-[11px] text-[var(--text-secondary)] line-clamp-2">
                         {fix.winning_fix}
