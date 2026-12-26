@@ -15,6 +15,7 @@ from typing import Any
 import uuid
 
 from core.bus import Event, Priority
+from core.security import arena_secret_redactor
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_arena")
@@ -215,7 +216,10 @@ class SimulationArena:
             self._runs = []
 
     def _persist(self) -> None:
-        compact = [{k: v for k, v in r.items() if k != "html_report"} for r in self._runs[-self._max_history :]]
+        compact = [
+            arena_secret_redactor.redact_trace({k: v for k, v in r.items() if k != "html_report"})
+            for r in self._runs[-self._max_history :]
+        ]
         _write_json_atomic(self._arena_path, compact)
 
     @staticmethod
