@@ -21,6 +21,7 @@ from core.cognition import compute_escalator, failure_autopsy
 from core.cognition.belief_ledger_synapse import BeliefLedgerSynapse
 from core.reasoner import failure_aware_reasoner
 from core.recall import DEFAULT_RECALL_DB_PATH, TemporalRecallEngine
+from core.synapses import claim_verifier_celestia_reasoner_synapse
 from core.synapses.celestia_reasoner_cognition_synapse import CelestiaReasonerCognitionSynapse
 from core.synapses.claim_verifier_reasoner_synapse import verify_reasoner_claims
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
@@ -366,21 +367,40 @@ class CelestiaReasoner:
         if tool_errors:
             pending_errors.extend(tool_errors)
         ws_root = Path(workspace_path) if workspace_path else PROJECT_ROOT
-        cognition = self._cognition_synapse.maybe_escalate_and_verify(
+        eff_escalator = escalator if escalator is not None else self._escalator
+        eff_streak = max(int(error_streak or 0), len(pending_errors))
+        claim_gate = claim_verifier_celestia_reasoner_synapse.gate_compute_plan(
             problem=str(problem or ""),
             draft_text=draft_text,
+            repo_root=ws_root,
             task_kind=task_kind,
-            error_streak=max(int(error_streak or 0), len(pending_errors)),
+            error_streak=eff_streak,
             failure_rate=failure_rate,
             failure_samples=failure_samples,
             explicit_gear=compute_gear,
             route_recommendation=route_recommendation,
+            escalator=eff_escalator,
+        )
+        gated_route_rec = (
+            claim_gate.route_override
+            if claim_gate.route_override is not None
+            else route_recommendation
+        )
+        cognition = self._cognition_synapse.maybe_escalate_and_verify(
+            problem=str(problem or ""),
+            draft_text=draft_text,
+            task_kind=task_kind,
+            error_streak=eff_streak,
+            failure_rate=failure_rate,
+            failure_samples=failure_samples,
+            explicit_gear=compute_gear,
+            route_recommendation=gated_route_rec,
             repo_root=ws_root,
-            escalator=escalator if escalator is not None else self._escalator,
+            escalator=eff_escalator,
             record_voi=record_voi,
         )
-        eff_route_rec = route_recommendation
-        if compute_gear is None and route_recommendation is None and str(problem or "").strip():
+        eff_route_rec = gated_route_rec
+        if compute_gear is None and gated_route_rec is None and str(problem or "").strip():
             eff_route_rec = {
                 "compute_escalation": {
                     "gear": cognition.gear,
@@ -437,6 +457,11 @@ class CelestiaReasoner:
         plan["claim_findings"] = [f.to_dict() for f in claim_audit.findings]
         plan["falsified_claims"] = [f.to_dict() for f in claim_audit.falsified]
         plan["claim_audit"] = claim_audit.to_dict()
+        plan["claim_gate"] = claim_gate.to_dict()
+        if not claim_gate.passed:
+            plan["claim_verification_passed"] = False
+            if not plan.get("claim_summary") or plan["claim_summary"] == "Skipped claim verification.":
+                plan["claim_summary"] = claim_gate.summary
         if not claim_audit.passed:
             plan["claim_verification_passed"] = False
             if not plan.get("claim_summary") or plan["claim_summary"] == "Skipped claim verification.":
