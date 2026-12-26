@@ -17,7 +17,7 @@ import uuid
 
 from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
-from core.cognition import compute_escalator, failure_autopsy
+from core.cognition import compute_escalator, failure_autopsy, reasoner_claim_guard
 from core.cognition.belief_ledger_synapse import BeliefLedgerSynapse
 from core.reasoner import failure_aware_reasoner
 from core.recall import DEFAULT_RECALL_DB_PATH, TemporalRecallEngine
@@ -766,6 +766,31 @@ class CelestiaReasoner:
             if (not claim_ver_passed or claim_ver.draft_mutated)
             else best_node["proposal"]
         )
+        claim_guard = reasoner_claim_guard.verify_and_annotate_reply(
+            final_proposal,
+            repo_root=eff_ws or PROJECT_ROOT,
+            problem=clean_problem,
+            task_kind="coding",
+        )
+        if claim_guard.mutated:
+            final_proposal = claim_guard.reply
+        claim_ver_passed = claim_ver_passed and claim_guard.passed
+        claim_guard_payload = claim_guard.to_dict()
+        self._emit(
+            eff_bus,
+            "celestia.tree.claim_guard",
+            {
+                "run_id": eff_run_id,
+                "thread_id": str(thread_id or "default"),
+                "claim_guard": claim_guard_payload,
+                "falsified_count": claim_guard.falsified_count,
+                "verified_count": claim_guard.verified_count,
+                "passed": claim_guard.passed,
+                "mutated": claim_guard.mutated,
+                "reply": final_proposal,
+            },
+            priority=Priority.HIGH if not claim_guard.passed else Priority.NORMAL,
+        )
         confidence = max(10, min(100, int(round(best_node["score"]))))
         synthesis_md = (
             f"### Winning Branch: {best_node['title']} (`{best_node['id']}`, score {best_node['score']}/100)\n\n"
@@ -791,6 +816,7 @@ class CelestiaReasoner:
             "title": f"Celestia Reasoning Tree: {clean_problem[:56]}",
             "content": html_report,
             "language": "html",
+            "claim_guard": claim_guard_payload,
         }
         if callable(on_artifact):
             try:
@@ -809,6 +835,7 @@ class CelestiaReasoner:
             or (best_node["verification_ok"] is True and baseline["verification_ok"] is not True)
             or (best_node["score"] > baseline["score"] + 1.0)
             or claim_ver.draft_mutated
+            or claim_guard.mutated
         )
         if eff_escalator is not None or eff_gear in ("verify", "branch_and_critic") or route_recommendation is not None:
             compute_escalator.record_voi_outcome(
@@ -867,6 +894,7 @@ class CelestiaReasoner:
             "claim_verification_passed": claim_ver_passed,
             "adjusted_draft": final_proposal,
             "claim_verification": claim_ver.to_dict(),
+            "claim_guard": claim_guard_payload,
         }
         self._runs.append(result)
         self._runs = self._runs[-self._max_history :]
