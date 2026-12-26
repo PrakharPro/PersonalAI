@@ -25,6 +25,7 @@ from typing import Any, Final
 import uuid
 
 from core.bus import Event, Priority
+from core.synapses.steward_miniapps_synapse import StewardMiniAppsSynapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools import skill_evolution
 from core.tools.workspace import hidden_window_creationflags
@@ -711,6 +712,7 @@ def _default_stats(date_str: str) -> dict[str, Any]:
         "bytes_reclaimed": 0,
         "processes_reaped": 0,
         "dev_ports_flagged": 0,
+        "diagnostic_miniapps_spawned": 0,
         "workspace_auto_syncs": 0,
         "ghost_shifts_run": 0,
         "shadow_patches_verified": 0,
@@ -2236,6 +2238,8 @@ class StewardEngine:
         user_twin: Any = None,
         skill_manager: Any = None,
         automation_engine: Any = None,
+        app_studio: Any = None,
+        diagnostic_synapse: StewardMiniAppsSynapse | None = None,
         enabled: bool = True,
         cadence_s: float = 300.0,
         max_rpm: int = 12,
@@ -2293,6 +2297,8 @@ class StewardEngine:
         self._user_twin = user_twin
         self._skill_manager = skill_manager
         self._automation_engine = automation_engine
+        self._app_studio = app_studio
+        self._diagnostic_synapse = diagnostic_synapse
 
         self._clock = clock
         self._now_dt_provider = now_dt_provider
@@ -2686,6 +2692,58 @@ class StewardEngine:
         self._emit("steward.proposal.created", prop)
         return prop, True
 
+    def _get_diagnostic_synapse(self) -> StewardMiniAppsSynapse:
+        if self._diagnostic_synapse is None:
+            self._diagnostic_synapse = StewardMiniAppsSynapse(
+                app_studio=self._resolve(self._app_studio, "app_studio"),
+                clock=self._clock,
+                drama_tier_resolver=resolve_ronova_drama_tier,
+            )
+        return self._diagnostic_synapse
+
+    def _bridge_diagnostic_miniapp(
+        self, *, friction_kind: str, target_key: str, title: str, summary: str,
+        proposal: dict[str, Any] | None = None, pid: int = 0, port: int = 0,
+        process_name: str = "", ram_percent: float = 0.0,
+        metadata: Mapping[str, Any] | None = None, force: bool = False,
+    ) -> dict[str, Any] | None:
+        try:
+            syn = self._get_diagnostic_synapse()
+            cfg_lvl = _normalize_ronova_drama_level(str(self._config.get("ronova_drama_level") or "auto"), allow_auto=True)
+            prop_id = str((proposal or {}).get("id") or "")
+            res = syn.record_and_maybe_spawn(
+                friction_kind=friction_kind, target_key=target_key, title=title, summary=summary,
+                proposal_id=prop_id, pid=pid, port=port, process_name=process_name, ram_percent=ram_percent,
+                vagus_regime=self.current_vagus_regime(), error_streak=self.recent_error_streak(),
+                drama_override="" if cfg_lvl == "auto" else cfg_lvl, metadata=metadata, force=force,
+            )
+            if not res.get("spawned"):
+                return res
+            diag_ref = syn.build_proposal_attachment(res)
+            if isinstance(proposal, dict):
+                proposal.setdefault("payload", {})["diagnostic_miniapp"] = diag_ref
+                proposal["diagnostic_miniapp_url"] = diag_ref["url"]
+            with self._lock:
+                if prop_id:
+                    for ex in self._proposals:
+                        if ex.get("id") == prop_id:
+                            ex.setdefault("payload", {})["diagnostic_miniapp"] = diag_ref
+                            ex["diagnostic_miniapp_url"] = diag_ref["url"]
+                            break
+                self._stats["diagnostic_miniapps_spawned"] = int(self._stats.get("diagnostic_miniapps_spawned", 0)) + 1
+            self._persist()
+            self._emit("steward.diagnostic_miniapp.spawned", {**diag_ref, "proposal_id": prop_id, "title": title, "friction_kind": friction_kind, "target_key": target_key})
+            return res
+        except Exception:
+            logger.debug("Steward diagnostic Mini-App bridge failed", exc_info=True)
+            return None
+
+    def _handle_friction_diagnostic_event(self, ev: Event) -> dict[str, Any] | None:
+        if not bool(self._config.get("enabled", True)):
+            return None
+        params = self._get_diagnostic_synapse().parse_friction_event(str(ev.topic or ""), ev.payload if isinstance(ev.payload, Mapping) else {})
+        return self._bridge_diagnostic_miniapp(**params)
+
     # ------------------------------------------------------------------
     # Lifecycle & EventBus wiring
     # ------------------------------------------------------------------
@@ -2702,6 +2760,10 @@ class StewardEngine:
                 self._bus.subscribe("chat.turn.error", self._handle_error_event, priority=Priority.LOW, name="steward.chat_err"),
                 self._bus.subscribe("indexer.progress", self._handle_indexer_progress_event, priority=Priority.LOW, name="steward.indexer_progress"),
                 self._bus.subscribe("chat.tool_trace", self._handle_tool_trace_event, priority=Priority.LOW, name="steward.tool_trace"),
+                self._bus.subscribe("steward.friction.detected", self._handle_friction_diagnostic_event, priority=Priority.LOW, name="steward.friction_diag"),
+                self._bus.subscribe("steward.process.reaped", self._handle_friction_diagnostic_event, priority=Priority.LOW, name="steward.reaped_diag"),
+                self._bus.subscribe("steward.dev_port.collision", self._handle_friction_diagnostic_event, priority=Priority.LOW, name="steward.port_diag"),
+                self._bus.subscribe("steward.visual.diagnosis", self._handle_friction_diagnostic_event, priority=Priority.LOW, name="steward.visual_diag"),
             ]
         self._stop_event.clear()
         if self._task is None or self._task.done():
@@ -3252,6 +3314,7 @@ class StewardEngine:
         hogs: list[dict[str, Any]] = []
         reaped: list[dict[str, Any]] = []
         proposals: list[dict[str, Any]] = []
+        diagnostic_miniapps: list[dict[str, Any]] = []
 
         for proc in procs:
             pid = int(proc.get("pid") or 0)
@@ -3303,6 +3366,13 @@ class StewardEngine:
                         ronova_context={"ram_percent": ram_pct, "target_label": f"{name} (PID {pid})"},
                     )
                     proposals.append(prop)
+                    diag = self._bridge_diagnostic_miniapp(
+                        friction_kind="reap_orphan", target_key=f"{name_low}:{pid}",
+                        title=f"Orphan Process Diagnostics ({name})", summary=f"Headless worker PID {pid} ({rss_mb:.0f} MB) with dead parent {ppid}.",
+                        proposal=prop, pid=pid, process_name=name, ram_percent=ram_pct,
+                    )
+                    if diag and diag.get("spawned"):
+                        diagnostic_miniapps.append(diag)
                 continue
 
             # Foreground / heavy memory hogs: NEVER auto-kill! Always stage Ring-1 proposal.
@@ -3319,6 +3389,13 @@ class StewardEngine:
                     ronova_context={"ram_percent": ram_pct, "bytes_reclaimed": int(rss_mb * 1024 * 1024), "target_label": f"{name} (PID {pid})"},
                 )
                 proposals.append(prop)
+                diag = self._bridge_diagnostic_miniapp(
+                    friction_kind="reap_process", target_key=f"{name_low}:{pid}",
+                    title=f"High-RAM Diagnostics ({name})", summary=f"RAM at {ram_pct:.0f}%; {name} PID {pid} using {rss_mb / 1024:.1f} GB.",
+                    proposal=prop, pid=pid, process_name=name, ram_percent=ram_pct,
+                )
+                if diag and diag.get("spawned"):
+                    diagnostic_miniapps.append(diag)
 
         # Dev Port-Collision & Orphan Dev-Server Medic
         port_issues: list[dict[str, Any]] = []
@@ -3358,8 +3435,15 @@ class StewardEngine:
                         ronova_context={"ram_percent": ram_pct, "target_label": f":{l_port}"},
                     )
                     proposals.append(prop)
+                    diag = self._bridge_diagnostic_miniapp(
+                        friction_kind="reap_process", target_key=f"dev_port:{l_port}",
+                        title=f"Dev Port :{l_port} Rescue Console", summary=f"Orphaned listener {l_name or 'dev_server'} (PID {l_pid}) holding localhost:{l_port}.",
+                        proposal=prop, pid=l_pid, port=l_port, process_name=l_name or "python.exe", ram_percent=ram_pct,
+                    )
+                    if diag and diag.get("spawned"):
+                        diagnostic_miniapps.append(diag)
 
-        return {"ok": True, "orphans": orphans, "hogs": hogs, "reaped": reaped, "port_issues": port_issues, "proposals": proposals}
+        return {"ok": True, "orphans": orphans, "hogs": hogs, "reaped": reaped, "port_issues": port_issues, "proposals": proposals, "diagnostic_miniapps": diagnostic_miniapps}
 
     def _discover_known_workspaces(self) -> list[Path]:
         if self._explicit_workspaces is not None:
@@ -4484,7 +4568,12 @@ class StewardEngine:
             flow_depth=0.30,
             ronova_context={"target_label": cap_proc or ws.name},
         )
-        out = {"ok": True, "diagnosis": diagnosis, "model": vis_res.get("model"), "proposal": prop}
+        diag = self._bridge_diagnostic_miniapp(
+            friction_kind="visual_diagnosis", target_key=f"visual:{ws.name}",
+            title=f"Visual Diagnosis Console ({cap_proc or ws.name})", summary=diagnosis[:240],
+            proposal=prop, process_name=cap_proc, metadata={"workspace": str(ws)},
+        )
+        out = {"ok": True, "diagnosis": diagnosis, "model": vis_res.get("model"), "proposal": prop, "diagnostic_miniapp": diag}
         self._emit("steward.visual_diagnosis.ready", out)
         return out
 
@@ -4613,6 +4702,12 @@ class StewardEngine:
             source="struggle_signal",
             force=force,
         )
+        diag = self._bridge_diagnostic_miniapp(
+            friction_kind="visual_diagnosis", target_key=f"error_streak:{ws.name}",
+            title=f"Recurring Error Diagnostics ({ws.name})", summary=short_err,
+            proposal=solve_res.get("proposal") if isinstance(solve_res.get("proposal"), dict) else None,
+            metadata={"workspace": str(ws), "recent_errors": recent_errs}, force=True,
+        )
         return {
             "ok": bool(solve_res.get("ok", True)),
             "triggered": True,
@@ -4624,6 +4719,7 @@ class StewardEngine:
             "proposal": solve_res.get("proposal"),
             "solve_result": solve_res,
             "checkpoint": cp_res,
+            "diagnostic_miniapp": diag,
         }
 
     def on_window_changed(self, payload: Mapping[str, Any]) -> dict[str, Any]:
