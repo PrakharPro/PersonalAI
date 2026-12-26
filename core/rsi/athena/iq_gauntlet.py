@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from core.rsi.athena.codebase_map import detect_echo_only_templates_in_source, detect_hollow_stub_module
+from core.rsi.athena.darwin_bench import run_darwin_bench
 from core.rsi.athena.synaptogenesis import scan_organ_synaptogenesis
 
 _INSTRUMENT_AND_SENSE_PATHS: tuple[str, ...] = (
@@ -109,17 +110,19 @@ def evaluate_red_queen_gauntlet(
         else scan_organ_synaptogenesis(root, claimed_text=claimed_text)
     )
     density = float(syn.get("synapse_density_pct") or 0.0)
+    active_synapses = int(syn.get("active_synapses_count") or 0)
     total_organs = int(syn.get("total_organs") or 0)
     new_organs = int(syn.get("new_organs_count") or 0)
+    avg_organ_degree = round((2.0 * active_synapses) / max(1, total_organs), 2)
     claimed_low = str(claimed_text or "").lower()
 
     core_dir = root / "core"
     is_synthetic = core_dir.is_dir() and len(list(core_dir.glob("*.py"))) < 10
 
-    # Probe 1: Cross-lobe connectivity density (escalates Tier 1: 15% -> Tier 2: 30% -> Tier 3: 50%)
-    p1_tier1 = density >= 15.0
-    p1_tier2 = density >= 30.0
-    p1_tier3 = density >= 50.0
+    # Probe 1: O(N) Average Organ Degree (with legacy synapse_density fallback for synthetic tests)
+    p1_tier1 = (avg_organ_degree >= 1.0) or (density >= 15.0)
+    p1_tier2 = (avg_organ_degree >= 1.5) or (density >= 30.0)
+    p1_tier3 = (avg_organ_degree >= 2.2) or (density >= 50.0)
 
     # Probe 2: Autonomous tool & mini-app genesis (MUST pass anti-echo check on forged tool templates!)
     p2_wired = _file_references_any(
@@ -194,7 +197,10 @@ def evaluate_red_queen_gauntlet(
             "id": "cross_lobe_connectivity",
             "tier": 1 if not p1_tier1 else (2 if not p1_tier2 else 3),
             "passed": p1_tier1,
-            "detail": f"synapse_density={density:.1f}% (T1>=15%, T2>=30%, T3>=50%, new_organs={new_organs})",
+            "detail": (
+                f"avg_organ_degree={avg_organ_degree:.2f} (T1>=1.0, T2>=1.5, T3>=2.2), "
+                f"synapse_density={density:.1f}%, new_organs={new_organs}"
+            ),
             "files_in_scope": ["core/foresight.py", "core/indexer.py", "core/synapses/foresight_indexer_synapse.py"],
             "challenge_title": "IQ Gauntlet: Cross-Lobe Foresight-to-RAG Pre-Warming Synapse",
             "challenge_arch": "Create a lean synapse module pre-warming predicted RAG chunks via core/indexer.py from core/foresight.py signals.",
@@ -260,6 +266,37 @@ def evaluate_red_queen_gauntlet(
             }
         )
 
+    darwin_bench: dict[str, Any] | None = None
+    darwin_failing_blueprints: list[dict[str, Any]] = []
+    if not is_synthetic:
+        try:
+            darwin_bench = run_darwin_bench(root)
+        except Exception as exc:
+            darwin_bench = {
+                "darwin_bench_score": 0.0,
+                "passed_count": 0,
+                "total_challenges": 0,
+                "challenges": [],
+                "failing_blueprints": [],
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        d_score = float(darwin_bench.get("darwin_bench_score") or 0.0)
+        d_passed = int(darwin_bench.get("passed_count") or 0)
+        d_total = int(darwin_bench.get("total_challenges") or 0)
+        darwin_failing_blueprints = list(darwin_bench.get("failing_blueprints") or ())
+        p7_tier = 1 if d_score < 70.0 else (2 if d_score < 85.0 else 3)
+        probes.append(
+            {
+                "id": "darwin_bench_live_fire",
+                "tier": p7_tier,
+                "passed": d_score >= 85.0,
+                "detail": f"darwin_bench={d_passed}/{d_total} ({d_score:.1f}%, T1>=70%, T2>=85%, T3=100%)",
+                "files_in_scope": ["core/rsi/athena/darwin_bench.py", "tests/test_darwin_bench_and_reliability.py"],
+                "challenge_title": "Darwin-Bench: Repair Failing Live-Fire Cognitive Organ",
+                "challenge_arch": "Fix the failing behavioral organ challenge reported by run_darwin_bench().",
+            }
+        )
+
     passed_count = sum(1 for p in probes if p["passed"])
     if passed_count < 3:
         unlocked_tier = 1
@@ -268,11 +305,34 @@ def evaluate_red_queen_gauntlet(
     else:
         unlocked_tier = 3
 
-    organ_bonus = min(10.0, new_organs * 1.5)
-    gauntlet_score = round(min(100.0, (passed_count / len(probes)) * 70.0 + min(20.0, density * 0.5) + organ_bonus), 1)
+    if not is_synthetic and darwin_bench is not None:
+        d_score_eff = float(darwin_bench.get("darwin_bench_score") or 0.0)
+        gauntlet_score = round(
+            min(
+                100.0,
+                (passed_count / len(probes)) * 60.0
+                + (d_score_eff * 0.25)
+                + min(15.0, avg_organ_degree * 7.5 + min(5.0, new_organs * 0.5)),
+            ),
+            1,
+        )
+    else:
+        organ_bonus = min(10.0, new_organs * 1.5)
+        gauntlet_score = round(
+            min(100.0, (passed_count / len(probes)) * 70.0 + min(20.0, density * 0.5) + organ_bonus),
+            1,
+        )
 
     frontier_challenges: list[dict[str, Any]] = []
+    for bp in darwin_failing_blueprints:
+        pid = str(bp.get("probe_id") or "")
+        ttl = str(bp.get("title") or "")
+        if pid.lower() in claimed_low or ttl.lower() in claimed_low:
+            continue
+        frontier_challenges.append(bp)
     for p in probes:
+        if p["id"] == "darwin_bench_live_fire":
+            continue
         if p["passed"] and not (p["id"] == "cross_lobe_connectivity" and not p1_tier3):
             continue
         if p["id"] in claimed_low or str(p["challenge_title"]).lower() in claimed_low:
@@ -301,10 +361,16 @@ def evaluate_red_queen_gauntlet(
         "unlocked_tier": unlocked_tier,
         "passed_count": passed_count,
         "total_probes": len(probes),
+        "avg_organ_degree": avg_organ_degree,
         "synapse_density_pct": density,
-        "active_synapses_count": int(syn.get("active_synapses_count") or 0),
+        "active_synapses_count": active_synapses,
         "total_organs": total_organs,
         "new_organs_count": new_organs,
+        "darwin_bench_score": float(darwin_bench.get("darwin_bench_score") or 0.0) if darwin_bench is not None else None,
+        "darwin_passed": int(darwin_bench.get("passed_count") or 0) if darwin_bench is not None else 0,
+        "darwin_total": int(darwin_bench.get("total_challenges") or 0) if darwin_bench is not None else 0,
+        "darwin_failing_blueprints": darwin_failing_blueprints,
+        "darwin_bench": darwin_bench,
         "probe_results": [
             {"id": p["id"], "tier": p["tier"], "passed": bool(p["passed"]), "detail": p["detail"]}
             for p in probes
@@ -320,7 +386,11 @@ def append_fitness_snapshot(history_path: Path, snapshot: Mapping[str, Any]) -> 
     record = {
         "ts": _utc_now_iso(),
         "gauntlet_score": float(snapshot.get("gauntlet_score") or 0.0),
+        "avg_organ_degree": float(snapshot.get("avg_organ_degree") or 0.0),
         "synapse_density_pct": float(snapshot.get("synapse_density_pct") or 0.0),
+        "darwin_bench_score": snapshot.get("darwin_bench_score"),
+        "darwin_passed": int(snapshot.get("darwin_passed") or 0),
+        "darwin_total": int(snapshot.get("darwin_total") or 0),
         "unlocked_tier": int(snapshot.get("unlocked_tier") or 1),
         "passed_count": int(snapshot.get("passed_count") or 0),
         "total_probes": int(snapshot.get("total_probes") or 0),

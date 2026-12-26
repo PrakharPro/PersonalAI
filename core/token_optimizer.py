@@ -13,13 +13,13 @@ from typing import Any, Final
 import uuid
 
 from core.bus import Event, Priority
+from core.cognition import synthesis_executor
 from core.router_intel import estimate_cost_usd
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.token_optimizer")
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
-__path__ = [str(Path(__file__).resolve().with_suffix(""))]
 DEFAULT_TOKEN_OPTIMIZER_PATH = PROJECT_ROOT / "data" / "token_optimizer.json"
 
 INTERNAL_DIRECTIVE_PREFIXES: Final[tuple[str, ...]] = (
@@ -634,8 +634,6 @@ class TokenOptimizer:
         )
         result: dict[str, Any] = {**routing, "effective_tier": effective_tier, "synthesis": None}
         if source_code and self.enabled:
-            from core.token_optimizer import synthesis_executor
-
             result["synthesis"] = synthesis_executor.synthesize_and_verify_variants(
                 source_code,
                 entry_func=entry_func,

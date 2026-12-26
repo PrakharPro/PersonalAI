@@ -65,6 +65,11 @@ data/backups/
 data/browser_profile/
 data/checkpoints/
 data/replay_*.json
+data/*.sqlite3
+data/*.sqlite3-wal
+data/*.sqlite3-shm
+data/*.sqlite3-journal
+data/launcher_crash.log
 
 
 

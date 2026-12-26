@@ -881,6 +881,30 @@ async def run_backend(
             )
             if hasattr(memory_store, "recover_interrupted_rsi_runs"):
                 await asyncio.to_thread(memory_store.recover_interrupted_rsi_runs)
+            try:
+                from core.rsi.deployer import sweep_orphaned_worktrees
+
+                active_wt_paths: list[str] = []
+                if hasattr(memory_store, "list_rsi_runs"):
+                    recent_rsi = await asyncio.to_thread(memory_store.list_rsi_runs, limit=50)
+                    for r_row in (recent_rsi or ()):
+                        if str(r_row.get("status") or "") in (
+                            "diagnosing",
+                            "planning",
+                            "building",
+                            "verifying",
+                            "ready_to_merge",
+                        ):
+                            wt_p = str(r_row.get("worktree_path") or "").strip()
+                            if wt_p:
+                                active_wt_paths.append(wt_p)
+                await asyncio.to_thread(
+                    sweep_orphaned_worktrees,
+                    PROJECT_ROOT,
+                    active_worktree_paths=active_wt_paths,
+                )
+            except Exception:
+                logger.warning("Non-fatal error sweeping orphaned RSI worktrees on startup", exc_info=True)
             contract_max_h = max(0.0, float(memory_cfg.get("contract_resume_max_hours", 6.0)))
             snapshot = await asyncio.to_thread(memory_store.load_runtime_state)
             rehydrate_res = state.apply_runtime_snapshot(
@@ -1130,52 +1154,43 @@ async def run_backend(
                 if callable(suppress_fn):
                     suppress_fn(True)
 
-        await bus.publish(Event(topic="system.stopping", source="main", priority=Priority.HIGH))
-        voice_engine.set_enabled(False)
-        stop_gui_kill_hotkey()
-        await get_background_process_manager().shutdown_all()
-        await team_coordinator.shutdown()
-        await subagent_manager.shutdown()
+        async def _safe_stop_async(label: str, coro: Any) -> None:
+            try:
+                await coro
+            except Exception:
+                logger.warning("Non-fatal shutdown error in %s", label, exc_info=True)
+
+        def _safe_stop_sync(label: str, fn: Callable[[], Any]) -> None:
+            try:
+                fn()
+            except Exception:
+                logger.warning("Non-fatal shutdown error in %s", label, exc_info=True)
+
+        await _safe_stop_async("bus.publish(system.stopping)", bus.publish(Event(topic="system.stopping", source="main", priority=Priority.HIGH)))
+        _safe_stop_sync("voice_engine.set_enabled", lambda: voice_engine.set_enabled(False))
+        _safe_stop_sync("stop_gui_kill_hotkey", stop_gui_kill_hotkey)
+        await _safe_stop_async("background_process_manager.shutdown_all", get_background_process_manager().shutdown_all())
+        await _safe_stop_async("team_coordinator.shutdown", team_coordinator.shutdown())
+        await _safe_stop_async("subagent_manager.shutdown", subagent_manager.shutdown())
         if workbench_server is not None:
-            await workbench_server.stop()
-        try:
-            await asyncio.to_thread(knowledge_indexer.close)
-        except Exception:
-            logger.warning("Failed closing KnowledgeIndexer on shutdown", exc_info=True)
+            await _safe_stop_async("workbench_server.stop", workbench_server.stop())
+        await _safe_stop_async("knowledge_indexer.close", asyncio.to_thread(knowledge_indexer.close))
         if automation_engine is not None:
-            await automation_engine.stop()
-        await steward_engine.stop()
-        await celestia_autonomy.stop()
-        await ouroboros_engine.stop()
-        await immune_system.stop()
-        await mission_engine.stop()
-        await remote_bridge.stop()
-        try:
-            await asyncio.to_thread(mission_engine.close)
-        except Exception:
-            logger.warning("Failed closing MissionEngine on shutdown", exc_info=True)
-        try:
-            await asyncio.to_thread(experience_engine.close)
-        except Exception:
-            logger.warning("Failed closing ExperienceEngine on shutdown", exc_info=True)
-        try:
-            await asyncio.to_thread(recall_engine.close)
-        except Exception:
-            logger.warning("Failed closing TemporalRecallEngine on shutdown", exc_info=True)
-        try:
-            await asyncio.to_thread(telemetry_engine.close)
-        except Exception:
-            logger.warning("Failed closing RoutingTelemetryEngine on shutdown", exc_info=True)
-        try:
-            await asyncio.to_thread(foresight_engine.close)
-        except Exception:
-            logger.warning("Failed closing ForesightEngine on shutdown", exc_info=True)
-        try:
-            await asyncio.to_thread(prompt_evolver.close)
-        except Exception:
-            logger.warning("Failed closing PromptEvolverEngine on shutdown", exc_info=True)
+            await _safe_stop_async("automation_engine.stop", automation_engine.stop())
+        await _safe_stop_async("steward_engine.stop", steward_engine.stop())
+        await _safe_stop_async("celestia_autonomy.stop", celestia_autonomy.stop())
+        await _safe_stop_async("ouroboros_engine.stop", ouroboros_engine.stop())
+        await _safe_stop_async("immune_system.stop", immune_system.stop())
+        await _safe_stop_async("mission_engine.stop", mission_engine.stop())
+        await _safe_stop_async("remote_bridge.stop", remote_bridge.stop())
+        await _safe_stop_async("mission_engine.close", asyncio.to_thread(mission_engine.close))
+        await _safe_stop_async("experience_engine.close", asyncio.to_thread(experience_engine.close))
+        await _safe_stop_async("recall_engine.close", asyncio.to_thread(recall_engine.close))
+        await _safe_stop_async("telemetry_engine.close", asyncio.to_thread(telemetry_engine.close))
+        await _safe_stop_async("foresight_engine.close", asyncio.to_thread(foresight_engine.close))
+        await _safe_stop_async("prompt_evolver.close", asyncio.to_thread(prompt_evolver.close))
         if scheduler is not None:
-            await scheduler.stop()
+            await _safe_stop_async("scheduler.stop", scheduler.stop())
         try:
             from core.tools.browser_playwright import get_playwright_controller
 
@@ -1183,31 +1198,28 @@ async def run_backend(
         except Exception:
             pass
         if worker is not None:
-            await worker.stop()
+            await _safe_stop_async("worker.stop", worker.stop())
         if project_orchestrator is not None:
-            await project_orchestrator.stop()
+            await _safe_stop_async("project_orchestrator.stop", project_orchestrator.stop())
         if architect_conveyor is not None:
-            await architect_conveyor.stop()
+            await _safe_stop_async("architect_conveyor.stop", architect_conveyor.stop())
         if autonomous_rsi_daemon is not None:
-            await autonomous_rsi_daemon.stop()
+            await _safe_stop_async("autonomous_rsi_daemon.stop", autonomous_rsi_daemon.stop())
         if rsi_merge_queue is not None:
-            await rsi_merge_queue.stop()
+            await _safe_stop_async("rsi_merge_queue.stop", rsi_merge_queue.stop())
         if rsi_orchestrator is not None:
-            await rsi_orchestrator.stop()
-        await loader.stop_all()
-        await gate.stop()
-        state.detach()
-        await bus.shutdown(timeout=2.0)
-        await mcp_manager.close()
+            await _safe_stop_async("rsi_orchestrator.stop", rsi_orchestrator.stop())
+        await _safe_stop_async("loader.stop_all", loader.stop_all())
+        await _safe_stop_async("gate.stop", gate.stop())
+        _safe_stop_sync("state.detach", state.detach)
+        await _safe_stop_async("bus.shutdown", bus.shutdown(timeout=2.0))
+        await _safe_stop_async("mcp_manager.close", mcp_manager.close())
         if brain is not None:
-            await brain.close()
+            await _safe_stop_async("brain.close", brain.close())
         if memory_store is not None:
             if hasattr(memory_store, "save_affect_state"):
-                try:
-                    await asyncio.to_thread(memory_store.save_affect_state, state.affect_engine)
-                except Exception:
-                    logger.warning("Failed persisting affect_state on shutdown", exc_info=True)
-            await asyncio.to_thread(memory_store.close)
+                await _safe_stop_async("memory_store.save_affect_state", asyncio.to_thread(memory_store.save_affect_state, state.affect_engine))
+            await _safe_stop_async("memory_store.close", asyncio.to_thread(memory_store.close))
         if boot_push_task is not None and not boot_push_task.done():
             boot_push_task.cancel()
             try:

@@ -3,8 +3,13 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from core.cognition.synthesis_executor import synthesize_and_verify_variants
 from core.token_optimizer import TokenOptimizer
-from core.token_optimizer.synthesis_executor import synthesize_and_verify_variants
+from core.token_optimizer import synthesis_executor as token_opt_synthesis_executor
+
+
+def test_token_optimizer_reexports_synthesis_executor() -> None:
+    assert token_opt_synthesis_executor.synthesize_and_verify_variants is synthesize_and_verify_variants
 
 
 VERBOSE_SOURCE = '''

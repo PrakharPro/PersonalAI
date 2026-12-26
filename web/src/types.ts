@@ -1166,7 +1166,11 @@ export interface AthenaStatusSnapshot extends Partial<ArchitectConveyorStatus> {
   avg_pr_review_score?: number | null;
   evolution_fitness?: {
     gauntlet_score: number;
+    avg_organ_degree?: number;
     synapse_density_pct: number;
+    darwin_bench_score?: number | null;
+    darwin_passed?: number;
+    darwin_total?: number;
     unlocked_tier: number;
     passed_count?: number;
     total_probes?: number;

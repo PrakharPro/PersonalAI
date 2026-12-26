@@ -219,6 +219,13 @@ export function AthenaChancelleryPanel({
               size="sm"
             />
           )}
+          {athena?.evolution_fitness && (athena.evolution_fitness.darwin_total ?? 0) > 0 && (
+            <StatusChip
+              label={`DARWIN ${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} (${Math.round(athena.evolution_fitness.darwin_bench_score ?? 0)}%) · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`}
+              tone={(athena.evolution_fitness.darwin_bench_score ?? 0) >= 85 ? "cyan" : "warn"}
+              size="sm"
+            />
+          )}
         </div>
       </div>
 

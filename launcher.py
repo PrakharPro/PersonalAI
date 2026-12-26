@@ -271,6 +271,7 @@ class UpgradeSupervisor:
             if rollback_log_path is not None
             else (self.repo_root / "data" / "rsi_last_rollback.json")
         )
+        self.crash_log_path: Path = self.repo_root / "data" / "launcher_crash.log"
         self._explicit_verify_timeout_s: float | None = (
             max(0.5, float(verify_timeout_s)) if verify_timeout_s is not None else None
         )
@@ -291,6 +292,36 @@ class UpgradeSupervisor:
         self._backend_proc: subprocess.Popen[Any] | None = None
         self.rollback_count = 0
         self.restart_count = 0
+
+    def _append_crash_log(
+        self,
+        *,
+        rc: int,
+        stderr_tail: str,
+        reason: str,
+        upgrade_state: dict[str, Any] | None = None,
+    ) -> None:
+        """Persist unexpected backend exit diagnostics even under pythonw.exe (no stderr)."""
+        try:
+            self.crash_log_path.parent.mkdir(parents=True, exist_ok=True)
+            if self.crash_log_path.is_file() and self.crash_log_path.stat().st_size > 256 * 1024:
+                raw = self.crash_log_path.read_bytes()
+                self.crash_log_path.write_bytes(raw[-(128 * 1024):])
+            state_json = (
+                json.dumps(upgrade_state, ensure_ascii=True, sort_keys=True)
+                if upgrade_state is not None
+                else "null"
+            )
+            body = (stderr_tail or "").strip() or "(empty stderr)"
+            entry = (
+                f"=== {_utc_now_iso()} | rc={int(rc)} | reason={reason} ===\n"
+                f"upgrade_state: {state_json}\n"
+                f"{body}\n\n"
+            )
+            with self.crash_log_path.open("a", encoding="utf-8") as fh:
+                fh.write(entry)
+        except OSError:
+            pass
 
     def _build_child_env(self) -> dict[str, str]:
         env = dict(os.environ)
@@ -558,19 +589,46 @@ class UpgradeSupervisor:
                     )
                     continue
 
+                exited_upgrade = read_json_dict(self.upgrade_state_path)
+                if (
+                    pending_upgrade is None
+                    and exited_upgrade is not None
+                    and not bool(exited_upgrade.get("verified", False))
+                    and rc != 0
+                ):
+                    self._append_crash_log(
+                        rc=int(rc),
+                        stderr_tail=stderr_tail,
+                        reason="teardown_exception_during_staged_hotswap",
+                        upgrade_state=exited_upgrade,
+                    )
+                    logger.warning(
+                        "Backend exited with code %d after staging an unverified upgrade; "
+                        "continuing into hot-swap respawn for verification/rollback",
+                        rc,
+                    )
+                    self.restart_count += 1
+                    continue
+
                 if pending_upgrade is not None:
-                    cur_state = read_json_dict(self.upgrade_state_path)
+                    cur_state = exited_upgrade
                     still_unverified = cur_state is not None and not bool(cur_state.get("verified", False))
                     if timed_out_unverified or (still_unverified and rc != 0):
-                        if consecutive_rollbacks >= 1:
-                            logger.error("Rollback boot also failed (rc=%d); aborting supervisor", rc)
-                            self._clear_upgrade_state()
-                            return rc if rc != 0 else 1
                         reason = (
                             f"New backend did not verify startup within {self.verify_timeout_s:.1f}s"
                             if timed_out_unverified
                             else f"New backend exited with code {rc} before startup verification"
                         )
+                        self._append_crash_log(
+                            rc=int(rc),
+                            stderr_tail=stderr_tail,
+                            reason=reason,
+                            upgrade_state=cur_state or pending_upgrade,
+                        )
+                        if consecutive_rollbacks >= 1:
+                            logger.error("Rollback boot also failed (rc=%d); aborting supervisor", rc)
+                            self._clear_upgrade_state()
+                            return rc if rc != 0 else 1
                         if self._perform_rollback(
                             cur_state or pending_upgrade,
                             reason=reason,
@@ -579,6 +637,14 @@ class UpgradeSupervisor:
                             consecutive_rollbacks += 1
                             continue
                         return rc if rc != 0 else 1
+
+                if rc != 0:
+                    self._append_crash_log(
+                        rc=int(rc),
+                        stderr_tail=stderr_tail,
+                        reason="unexpected_backend_exit",
+                        upgrade_state=exited_upgrade,
+                    )
 
                 return int(rc)
             return 0

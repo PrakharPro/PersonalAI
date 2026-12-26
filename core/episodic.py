@@ -15,7 +15,8 @@ from typing import Any, Final
 
 from core.affect import KiriAffectEngine
 from core.brain import BrainContext
-from core.episodic.rem_recall_surface import (
+from core import rem_recall_surface
+from core.rem_recall_surface import (
     OPEN_LOOP_COOLDOWN_S,
     OPEN_LOOP_MAX_AGE_DAYS,
     OPEN_LOOP_MAX_SURFACES,

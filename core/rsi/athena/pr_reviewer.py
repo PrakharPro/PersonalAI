@@ -482,6 +482,60 @@ def inspect_diff_engineering_gates(
                     f"Implement real computational/branching/organ-integration logic in '{rel}' instead of pass/literal echo stubs."
                 )
 
+    # Gate 6: Module-vs-package name collision guard
+    collision_violations: list[str] = []
+    _dunder_path_assign_re = re.compile(r"(?m)^\s*__path__\s*=")
+    for rel in sorted(non_test_deltas.keys()):
+        if not rel.endswith(".py"):
+            continue
+        file_path = wt / rel
+        if not file_path.is_file():
+            continue
+        rel_p = Path(rel)
+        # Case A: <pkg>/<submod>.py collides with existing <pkg>.py
+        for anc in rel_p.parents:
+            anc_posix = anc.as_posix()
+            if not anc_posix or anc_posix == ".":
+                continue
+            shadow_mod = wt / f"{anc_posix}.py"
+            if shadow_mod.is_file():
+                msg = (
+                    f"Module-vs-package collision: '{rel}' collides with existing sibling module '{anc_posix}.py'."
+                )
+                collision_violations.append(msg)
+                violations.append(msg)
+                repair_hints.append(
+                    f"Relocate '{rel}' to a non-colliding package (e.g. core/cognition/, core/tools/, core/synapses/) "
+                    f"or a flat sibling module instead of shadowing '{anc_posix}.py'."
+                )
+        # Case B: <pkg>.py collides with existing <pkg>/*.py package directory
+        if rel_p.name != "__init__.py":
+            sibling_dir = wt / rel_p.with_suffix("")
+            if sibling_dir.is_dir() and any(p.suffix == ".py" for p in sibling_dir.rglob("*.py")):
+                pkg_posix = rel_p.with_suffix("").as_posix()
+                msg = (
+                    f"Module-vs-package collision: '{rel}' collides with existing package directory '{pkg_posix}/'."
+                )
+                collision_violations.append(msg)
+                violations.append(msg)
+                repair_hints.append(
+                    f"Do not create '{rel}' alongside package directory '{pkg_posix}/'; use a non-colliding module name "
+                    "or place the new module under core/cognition/, core/tools/, or core/synapses/."
+                )
+            # Case C: Reject new __path__ = [...] collision hacks in non-__init__.py modules
+            post_txt = prod_corpus.get(rel, "")
+            pre_loc = int(non_test_deltas[rel]["pre_loc"])
+            pre_txt = _git_file_text(wt, base_ref, rel) if pre_loc > 0 else ""
+            if post_txt and _dunder_path_assign_re.search(post_txt) and not _dunder_path_assign_re.search(pre_txt):
+                msg = (
+                    f"Module-vs-package collision hack: '{rel}' assigns '__path__' inside a non-__init__.py module."
+                )
+                collision_violations.append(msg)
+                violations.append(msg)
+                repair_hints.append(
+                    f"Remove '__path__' assignment from '{rel}' and place submodules inside a non-colliding package directory."
+                )
+
     return {
         "passed": len(violations) == 0,
         "net_non_test_loc": net_non_test_loc,
@@ -490,6 +544,7 @@ def inspect_diff_engineering_gates(
         "per_file_deltas": deltas,
         "island_symbols": island_symbols,
         "stub_violations": stub_violations,
+        "collision_violations": collision_violations,
         "violations": tuple(violations),
         "repair_hints": tuple(repair_hints),
     }

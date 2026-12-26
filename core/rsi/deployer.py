@@ -11,7 +11,8 @@ import shutil
 import subprocess
 import sys
 import threading
-from typing import Any
+import time
+from typing import Any, Sequence
 
 from core.bus import Event, EventBus, Priority
 from core.rsi.config import (
@@ -315,17 +316,22 @@ def remove_worktree_and_branch(
         if worktree_path:
             wt = Path(worktree_path).resolve()
             if wt.exists():
-                # Unlink junction/symlink or prune heavy node_modules first so Windows git remove never stalls 30s+
-                _unlink_worktree_node_modules(wt)
-                try:
-                    proc = run_git_sync(root, ["worktree", "remove", "--force", str(wt)], timeout_s=60.0)
-                    removed_ok = proc.returncode == 0
-                except subprocess.TimeoutExpired:
-                    logger.warning("git worktree remove --force timed out for %s; falling back to rmtree + prune", wt)
-                    removed_ok = False
-                if not removed_ok and wt.exists():
+                for attempt in range(3):
+                    # Unlink junction/symlink or prune heavy node_modules first so Windows git remove never stalls 30s+
                     _unlink_worktree_node_modules(wt)
-                    shutil.rmtree(wt, ignore_errors=True)
+                    try:
+                        proc = run_git_sync(root, ["worktree", "remove", "--force", str(wt)], timeout_s=60.0)
+                        removed_ok = proc.returncode == 0
+                    except subprocess.TimeoutExpired:
+                        logger.warning("git worktree remove --force timed out for %s; falling back to rmtree + prune", wt)
+                        removed_ok = False
+                    if not removed_ok and wt.exists():
+                        _unlink_worktree_node_modules(wt)
+                        shutil.rmtree(wt, ignore_errors=True)
+                    if not wt.exists():
+                        break
+                    if attempt < 2:
+                        time.sleep(0.3)
             try:
                 run_git_sync(root, ["worktree", "prune"], timeout_s=30.0)
             except subprocess.TimeoutExpired:
@@ -338,6 +344,58 @@ def remove_worktree_and_branch(
                     run_git_sync(root, ["branch", "-D", clean_branch], timeout_s=30.0)
                 except subprocess.TimeoutExpired:
                     logger.warning("git branch -D %s timed out during cleanup", clean_branch)
+
+
+def sweep_orphaned_worktrees(
+    repo_root: Path,
+    *,
+    active_worktree_paths: Sequence[str | Path] = (),
+) -> dict[str, Any]:
+    """Safely remove orphaned `.rsi_worktrees/*` folders not owned by active/ready_to_merge runs."""
+    root = assert_git_repo_root(repo_root)
+    wt_root = root.parent / ".rsi_worktrees"
+    active_norm = {
+        os.path.normcase(str(Path(p).resolve()))
+        for p in active_worktree_paths
+        if str(p or "").strip()
+    }
+    removed: list[str] = []
+    skipped_active: list[str] = []
+    if not wt_root.is_dir():
+        return {"ok": True, "removed": removed, "skipped_active": skipped_active}
+
+    for child in sorted(wt_root.iterdir()):
+        if not child.is_dir():
+            continue
+        child_norm = os.path.normcase(str(child.resolve()))
+        if child_norm in active_norm:
+            skipped_active.append(str(child))
+            continue
+        _unlink_worktree_node_modules(child)
+        nm = child / "web" / "node_modules"
+        if nm.exists():
+            try:
+                st = os.lstat(nm)
+                attrs = getattr(st, "st_file_attributes", 0)
+                if attrs & 0x400:
+                    logger.warning("Skipping orphaned worktree %s because node_modules reparse point remains", child)
+                    skipped_active.append(str(child))
+                    continue
+            except OSError:
+                pass
+        remove_worktree_and_branch(
+            root,
+            worktree_path=child,
+            branch_name=None,
+            delete_branch=False,
+        )
+        removed.append(str(child))
+
+    try:
+        run_git_sync(root, ["worktree", "prune"], timeout_s=30.0)
+    except subprocess.TimeoutExpired:
+        logger.warning("git worktree prune timed out after orphan sweep")
+    return {"ok": True, "removed": removed, "skipped_active": skipped_active}
 
 
 def _validate_diff_rel_path(rel_path: str) -> str:

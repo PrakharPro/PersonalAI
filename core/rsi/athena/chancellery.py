@@ -478,7 +478,11 @@ class AthenaChancelleryDaemon:
         self._health_cache = rep
         self._fitness_cache = {
             "gauntlet_score": fit["gauntlet_score"],
+            "avg_organ_degree": fit.get("avg_organ_degree", 0.0),
             "synapse_density_pct": fit["synapse_density_pct"],
+            "darwin_bench_score": fit.get("darwin_bench_score"),
+            "darwin_passed": fit.get("darwin_passed", 0),
+            "darwin_total": fit.get("darwin_total", 0),
             "unlocked_tier": fit["unlocked_tier"],
             "passed_count": fit.get("passed_count", 0),
             "total_probes": fit.get("total_probes", 0),
@@ -502,7 +506,11 @@ class AthenaChancelleryDaemon:
                 self._health_cache = rep
                 self._fitness_cache = {
                     "gauntlet_score": fit["gauntlet_score"],
+                    "avg_organ_degree": fit.get("avg_organ_degree", 0.0),
                     "synapse_density_pct": fit["synapse_density_pct"],
+                    "darwin_bench_score": fit.get("darwin_bench_score"),
+                    "darwin_passed": fit.get("darwin_passed", 0),
+                    "darwin_total": fit.get("darwin_total", 0),
                     "unlocked_tier": fit["unlocked_tier"],
                     "passed_count": fit.get("passed_count", 0),
                     "total_probes": fit.get("total_probes", 0),
@@ -1313,7 +1321,11 @@ class AthenaChancelleryDaemon:
                     fit = await asyncio.to_thread(evaluate_red_queen_gauntlet, self.repo_root, synaptogenesis_report=syn)
                     self._fitness_cache = {
                         "gauntlet_score": fit["gauntlet_score"],
+                        "avg_organ_degree": fit.get("avg_organ_degree", 0.0),
                         "synapse_density_pct": fit["synapse_density_pct"],
+                        "darwin_bench_score": fit.get("darwin_bench_score"),
+                        "darwin_passed": fit.get("darwin_passed", 0),
+                        "darwin_total": fit.get("darwin_total", 0),
                         "unlocked_tier": fit["unlocked_tier"],
                         "passed_count": fit.get("passed_count", 0),
                         "total_probes": fit.get("total_probes", 0),

@@ -369,6 +369,14 @@ def synthesize_evergreen_blueprints(
         existing_titles_low.add(title.lower())
         return True
 
+    # Source 0: P10 Darwin-Bench live-fire cognitive organ repair blueprints
+    gauntlet_p0 = packet.get("iq_gauntlet") if isinstance(packet.get("iq_gauntlet"), Mapping) else {}
+    for d_bp in (gauntlet_p0.get("darwin_failing_blueprints") or ()):
+        if len(results) >= target_n:
+            break
+        if isinstance(d_bp, Mapping):
+            _try_accept(dict(d_bp))
+
     # Source 1: Noosphere cognitive-intelligence catalysts (45% primary priority!)
     noosphere = packet.get("noosphere_frontiers") if isinstance(packet.get("noosphere_frontiers"), Mapping) else {}
     for cog_bp in (noosphere.get("cognitive_catalysts") or ()):

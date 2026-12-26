@@ -1469,13 +1469,18 @@ class RSIOrchestrator:
                     if row is not None:
                         is_user_cancel = handle.cancel_requested or self._cancel_requested_run_id == run_id
                         eff_db_status = "cancelled" if is_user_cancel else "failed"
+                        eff_stage = str(row.get("status") or "diagnosis")
                         try:
                             await asyncio.shield(
                                 self._finalize_failed_run(
                                     run_id=run_id,
                                     title=init_title,
-                                    stage="diagnosis",
+                                    stage=eff_stage,
                                     err_msg="CancelledError: RSI run cancelled before completion.",
+                                    wt_path=Path(row["worktree_path"]) if row.get("worktree_path") else None,
+                                    branch_name=row.get("branch_name"),
+                                    conv_id=row.get("agy_conversation_id"),
+                                    transcript=row.get("transcript") or None,
                                     proposal_override={**init_proposal, "status": eff_db_status},
                                     notify=False,
                                     status=eff_db_status,

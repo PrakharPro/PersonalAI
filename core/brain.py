@@ -25,7 +25,7 @@ import urllib.parse
 
 import httpx
 
-from core.episodic import rem_recall_surface
+from core import rem_recall_surface
 from core.memory_eviction_hook import invalidate_on_recall
 from core.rag import live_cache_hook, live_recall_hook
 from core.synapses import brain_cognition_recall_synapse
