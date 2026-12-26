@@ -47,6 +47,7 @@ import {
   type CelestiaTone,
 } from "../CelestiaPrimitives";
 import { CELESTIA_SHADE_IDS, type CelestiaModuleSlotProps } from "../types";
+import { AthenaPrimeMinisterCard } from "../chancellery/AthenaPrimeMinisterCard";
 import {
   buildEdictImpactLineage,
   computeDecreeImpact,
@@ -1670,7 +1671,9 @@ export function ThroneWorkspace({
       className="flex-1 min-h-0 overflow-y-auto space-y-3"
       style={{ padding: "var(--cel-pad-pane)" }}
     >
-      {/* 1. Sovereign Command Console */}
+      {/* 1. Sovereign Command Console (President / Throne) + Co-Equal Prime Minister (Athena) */}
+      <AthenaPrimeMinisterCard compact={isCompact} />
+
       <section
         className="cel-panel overflow-visible"
         style={{ borderTop: "2px solid var(--cel-gold-line)" }}

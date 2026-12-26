@@ -294,6 +294,7 @@ class RSIOrchestrator:
         deployer: Any = None,
         merge_queue: Any = None,
         scout: RSIScout | None = None,
+        pr_reviewer: Any = None,
         session_factory: Callable[..., AgyStreamSession] | None = None,
         now_utc_provider: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
     ) -> None:
@@ -312,6 +313,7 @@ class RSIOrchestrator:
         )
         self.deployer = deployer
         self.merge_queue = merge_queue
+        self.pr_reviewer = pr_reviewer
         self._session_factory = session_factory or self._default_session_factory
         self.scout = scout or RSIScout(
             repo_root=self.repo_root,
@@ -1935,12 +1937,44 @@ class RSIOrchestrator:
                     else self.verifier.verify
                 )
                 last_report = await verify_fn(wt_path, base_ref=base_sha)
+                last_pr_verdict: Any = None
+
+                async def _maybe_run_athena_pr_review() -> Any:
+                    if self.pr_reviewer is None or not getattr(getattr(self.pr_reviewer, "config", None), "enabled", True):
+                        return None
+                    self._set_run_stage(run_id, "pr_review")
+                    self._emit_rsi_event(
+                        "rsi.run.progress",
+                        {
+                            "run_id": run_id,
+                            "slug": rsi_slug,
+                            "title": proposal.title,
+                            "status": "verifying",
+                            "phase": "pr_review",
+                            "summary": f"Athena reviewing PR diff for {proposal.title}",
+                            "campaign_id": campaign_id,
+                            "thread_id": eff_tid,
+                        },
+                    )
+                    return await self.pr_reviewer.review_worktree(
+                        wt_path,
+                        base_ref=base_sha,
+                        run_id=run_id,
+                        proposal=proposal,
+                    )
+
+                if last_report.all_passed:
+                    last_pr_verdict = await _maybe_run_athena_pr_review()
 
                 raw_repair_turns = int(self.config.max_repair_turns)
                 eff_max_repair_turns = 2 if raw_repair_turns < 0 else min(4, max(0, raw_repair_turns))
                 repair_attempts = 0
-                while not last_report.all_passed and repair_attempts < eff_max_repair_turns:
+                while (
+                    not last_report.all_passed
+                    or (last_pr_verdict is not None and not getattr(last_pr_verdict, "approved", True))
+                ) and repair_attempts < eff_max_repair_turns:
                     repair_attempts += 1
+                    is_pr_repair = bool(last_report.all_passed and last_pr_verdict is not None and not getattr(last_pr_verdict, "approved", True))
                     self._set_run_stage(run_id, f"repair_{repair_attempts}")
                     self._emit_rsi_event(
                         "rsi.run.progress",
@@ -1950,12 +1984,21 @@ class RSIOrchestrator:
                             "title": proposal.title,
                             "status": "building",
                             "phase": f"repair_{repair_attempts}",
-                            "summary": f"Self-repair attempt {repair_attempts}/{eff_max_repair_turns} for {proposal.title}",
+                            "summary": (
+                                f"Athena PR review repair {repair_attempts}/{eff_max_repair_turns} for {proposal.title}"
+                                if is_pr_repair
+                                else f"Self-repair attempt {repair_attempts}/{eff_max_repair_turns} for {proposal.title}"
+                            ),
                             "campaign_id": campaign_id,
                             "thread_id": eff_tid,
                         },
                     )
-                    repair_prompt = _build_repair_prompt(last_report)
+                    if is_pr_repair:
+                        from core.rsi.athena.pr_reviewer import build_athena_review_repair_prompt
+
+                        repair_prompt = build_athena_review_repair_prompt(last_pr_verdict)
+                    else:
+                        repair_prompt = _build_repair_prompt(last_report)
                     self._append_transcript(transcript, "system", f"repair_request_{repair_attempts}", repair_prompt)
                     try:
                         if active_session is None or not getattr(active_session, "is_running", True):
@@ -1988,6 +2031,7 @@ class RSIOrchestrator:
                         else:
                             raise
                     last_report = await verify_fn(wt_path, base_ref=base_sha)
+                    last_pr_verdict = await _maybe_run_athena_pr_review() if last_report.all_passed else None
 
                 if active_session is not None:
                     await _close_sess(active_session, force=False)
@@ -1997,6 +2041,11 @@ class RSIOrchestrator:
 
                 if not last_report.all_passed:
                     raise RuntimeError(f"Verification failed: {last_report.summary}")
+                if last_pr_verdict is not None and not getattr(last_pr_verdict, "approved", True):
+                    raise RuntimeError(
+                        f"Athena PR Review rejected ({getattr(last_pr_verdict, 'overall_score', 0.0):.1f}/10): "
+                        f"{getattr(last_pr_verdict, 'summary', 'REQUEST_CHANGES')}"
+                    )
 
                 await self._emit_live_worktree_diff(
                     run_id=run_id,
@@ -2018,6 +2067,9 @@ class RSIOrchestrator:
                     base_sha=base_sha,
                 )
                 final_stat = diff_stat or last_report.diff_stat
+                verif_payload = last_report.to_dict()
+                if last_pr_verdict is not None and hasattr(last_pr_verdict, "to_dict"):
+                    verif_payload["athena_review"] = last_pr_verdict.to_dict()
                 updated = await asyncio.to_thread(
                     self.memory.update_rsi_run,
                     run_id,
@@ -2025,7 +2077,7 @@ class RSIOrchestrator:
                     agy_conversation_id=conv_id,
                     transcript=transcript,
                     diff_stat=final_stat,
-                    verification=last_report.to_dict(),
+                    verification=verif_payload,
                     builder_backend=builder_backend,
                     error=None,
                     now=self._now_utc(),

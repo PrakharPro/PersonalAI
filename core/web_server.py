@@ -7595,7 +7595,11 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         except Exception:
             pass
 
-        conveyor_inst = getattr(wctx.state, "architect_conveyor", None) if wctx.state is not None else None
+        conveyor_inst = (
+            getattr(wctx.state, "athena_chancellery", None) or getattr(wctx.state, "architect_conveyor", None)
+            if wctx.state is not None
+            else None
+        )
         conveyor_st = (
             await asyncio.to_thread(conveyor_inst.get_status)
             if (conveyor_inst is not None and hasattr(conveyor_inst, "get_status"))
@@ -7614,6 +7618,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             "rag_chunks": rag_chunks,
             "rag_files": rag_files,
             "conveyor": conveyor_st,
+            "athena": conveyor_st,
         }
 
         return JSONResponse(
@@ -8378,10 +8383,19 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         return JSONResponse(_to_jsonable(res), status_code=status_code)
 
     async def api_shades_invoke(request: Request) -> JSONResponse:
+        shade_id = str(request.path_params.get("shade_id") or "").strip()
+        from core.rsi.athena.routes import handle_athena_chamber_invoke, is_athena_entity_id
+
+        if is_athena_entity_id(shade_id):
+            return await handle_athena_chamber_invoke(
+                wctx,
+                request,
+                jobs=_get_celestia_jobs(wctx),
+                to_jsonable=_to_jsonable,
+            )
         hp = _get_heavenly_principles(wctx)
         if hp is None:
             return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
-        shade_id = str(request.path_params.get("shade_id") or "").strip()
         body = await _json_body(request)
         task = str(body.get("task") or "").strip()
         if not task:
@@ -8507,10 +8521,14 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             return JSONResponse({"ok": False, "error": str(exc)}, status_code=500)
 
     async def api_shades_conversation(request: Request) -> JSONResponse:
+        entity_id = str(request.path_params.get("shade_id") or "").strip()
+        from core.rsi.athena.routes import handle_athena_chamber_conversation, is_athena_entity_id
+
+        if is_athena_entity_id(entity_id):
+            return await handle_athena_chamber_conversation(wctx, request)
         hp = _get_heavenly_principles(wctx)
         if hp is None:
             return JSONResponse({"ok": False, "error": "HeavenlyPrinciples unavailable"}, status_code=503)
-        entity_id = str(request.path_params.get("shade_id") or "").strip()
         try:
             if request.method == "DELETE":
                 hp.clear_chamber_conversation(entity_id)
@@ -9659,6 +9677,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/rsi/conveyor/refill", api_rsi_conveyor_refill, methods=["POST"]),
         Route("/api/rsi/conveyor/drain", api_rsi_conveyor_drain, methods=["POST"]),
         Route("/api/rsi/conveyor/items/{item_id}", api_rsi_conveyor_item, methods=["POST"]),
+        *__import__("core.rsi.athena.routes", fromlist=["build_athena_routes"]).build_athena_routes(
+            wctx, to_jsonable=_to_jsonable
+        ),
         Route("/api/projects/runs/{run_id}/logs", api_project_run_logs, methods=["GET"]),
         Route("/api/projects/runs/{run_id}/diff", api_project_run_diff, methods=["GET"]),
         Route("/api/rsi/runs/{run_id}/diff", api_rsi_run_diff, methods=["GET"]),

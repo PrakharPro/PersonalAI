@@ -1,0 +1,586 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from datetime import datetime, timezone
+import json
+import logging
+from pathlib import Path
+from typing import Any
+import uuid
+
+from core.rsi.analyzer import RSIProposal, validate_proposal_safety
+from core.rsi.athena.codebase_map import (
+    classify_engineering_track,
+    compute_track_quotas,
+    scan_codebase_health,
+)
+from core.rsi.capability_scorecard import evaluate_proposal_impact
+from core.rsi.config import extract_json_dict, run_git_sync, sanitize_rsi_text
+from core.rsi.conveyor import (
+    _NEAR_DUP_JACCARD_THRESHOLD,
+    _SAME_UI_RESOLVED_JACCARD_THRESHOLD,
+    _blueprint_fingerprint,
+    _classify_blueprint_domain,
+    _primary_ui_tsx_files,
+    detect_hallucinated_or_oversized_ui_spec,
+    find_invalid_test_paths,
+    is_invisible_bureaucracy_blueprint,
+    title_similarity_jaccard,
+)
+
+logger = logging.getLogger("desktop_friend.rsi.athena.summit")
+
+CABINET_ATTENDEES: tuple[dict[str, str], ...] = (
+    {"id": "heavenly_principles", "name": "The Heavenly Principles", "role": "President · Sovereign Meta-Governor"},
+    {"id": "reason", "name": "Logos", "role": "Shade of Reason · Deep Reasoning & Architecture"},
+    {"id": "space", "name": "Asmoday", "role": "Shade of Space · Workspace, UI & Execution"},
+    {"id": "time", "name": "Istaroth", "role": "Shade of Time · Memory, RAG & Checkpoints"},
+    {"id": "life", "name": "Naberius", "role": "Shade of Life · Tools, Skills & Evolution"},
+    {"id": "death", "name": "Ronova", "role": "Shade of Death · Security, Arena & Resilience"},
+    {"id": "economy", "name": "Gremory", "role": "Shade of Economy · Tokens, Caching & Speed"},
+)
+
+_SUMMIT_SYSTEM_PROMPT = (
+    "You are orchestrating an **Upgrade Cabinet Summit of Celestia**, convened and chaired by "
+    "**Athena, Prime Minister of Celestia** (Sovereign Strategist & Master Architect — constitutionally independent "
+    "of BOTH The Heavenly Principles and the Six Shades).\n\n"
+    "SUMMIT PROCEDURE:\n"
+    "1. **Cabinet Pitches:** All 7 attendees (The Heavenly Principles + Logos, Asmoday, Istaroth, Naberius, Ronova, Gremory) "
+    "each pitch ONE concrete, grounded upgrade idea from their domain (plus the User's pitch if provided in context).\n"
+    "2. **Athena's Ruthless Triage & Verdict:** Athena evaluates every pitch against:\n"
+    "   - Active `user_executive_directives` (TOP PRIORITY!),\n"
+    "   - The `codebase_health` report (monolith files >= 2,000 LOC, zero-caller island symbols, shortcut/route collisions),\n"
+    "   - The 50/25/25 `track_quotas` (`feature` 50%, `wiring_polish` 25%, `monolith_split` 25%),\n"
+    "   - Strict engineering craft: NO bloating >2,000-line files by >250 LOC (extract clean sub-modules!), NO island code, "
+    "NO duplicate global shortcuts like `Ctrl+K`, NO invisible backend bureaucracy, NO `.ts`/`.tsx` test files under `tests/` "
+    "(ONLY `tests/test_*.py`!), and NO near-duplicates of `already_resolved_titles` or `existing_pile`.\n"
+    "3. **Decision Distribution:** Mark up to `requested_slots` genuinely high-value, file-disjoint pitches as `APPROVED` "
+    "(each with a complete, ready-to-build `blueprint`), and honestly mark weaker, bloated, redundant, or self-serving "
+    "pitches as `DEFERRED` or `REJECTED` with Athena's sharp architectural reasoning!\n\n"
+    "Respond with ONLY a single raw JSON object (no markdown fences):\n"
+    "{\n"
+    '  "opening_statement": "Athena\'s concise 1-2 sentence opening gavel addressing the Cabinet.",\n'
+    '  "pitches": [\n'
+    "    {\n"
+    '      "speaker_id": "time",\n'
+    '      "speaker_name": "Istaroth",\n'
+    '      "pitch_dialogue": "1-2 sentences in character pitching a concrete upgrade grounded in real files.",\n'
+    '      "track": "wiring_polish",\n'
+    '      "verdict": "APPROVED",\n'
+    '      "athena_response": "Athena\'s sharp 1-2 sentence cross-examination and verdict rationale.",\n'
+    '      "score": 8.8,\n'
+    '      "blueprint": {\n'
+    '        "slug": "wire-hybrid-rag-cache-live-chat",\n'
+    '        "track": "wiring_polish",\n'
+    '        "domain": "kiri_core",\n'
+    '        "priority": 9,\n'
+    '        "title": "Wire Hybrid RAG Context Cache into Live Chat Recall",\n'
+    '        "problem_statement": "HybridContextCache.retrieve_context in core/brain.py has zero production callers.",\n'
+    '        "user_value": "Faster live chat retrieval with visible cache-hit latency savings.",\n'
+    '        "proposed_architecture": "Wire retrieve_context() into live recall path via a lean helper module + deterministic pytest.",\n'
+    '        "files_in_scope": ["core/brain.py", "tests/test_live_rag_cache_wiring.py"],\n'
+    '        "acceptance_criteria": ["Live chat retrieval calls retrieve_context()", "Deterministic pytest passes"],\n'
+    '        "touches_overlay": false\n'
+    "      }\n"
+    "    }\n"
+    "  ],\n"
+    '  "closing_decree": "Athena\'s crisp 1-2 sentence closing summary of approved work and rejected fluff."\n'
+    "}"
+)
+
+
+def _utc_now_iso(now_utc: datetime | None = None) -> str:
+    dt = now_utc or datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+class UpgradeCabinetSummitRunner:
+    """Convenes Celestia Upgrade Cabinet Summits chaired by Athena with persistent transcripts & triage."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        memory: Any,
+        brain: Any = None,
+        simulation_arena: Any = None,
+        celestia_autonomy: Any = None,
+        summits_path: Path | None = None,
+        summit_runner: Callable[..., Any] | None = None,
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.memory = memory
+        self.brain = brain
+        self.simulation_arena = simulation_arena
+        self.celestia_autonomy = celestia_autonomy
+        self.summits_path = summits_path or (self.repo_root / "data" / "athena_summits.jsonl")
+        self._summit_runner = summit_runner
+
+    def list_summits(self, *, limit: int = 12) -> list[dict[str, Any]]:
+        if not self.summits_path.is_file():
+            return []
+        rows: list[dict[str, Any]] = []
+        try:
+            for line in self.summits_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        rows.append(obj)
+                except json.JSONDecodeError:
+                    continue
+        except OSError:
+            return []
+        rows.reverse()
+        return rows[: max(1, min(50, int(limit)))]
+
+    def _append_summit(self, record: dict[str, Any]) -> None:
+        self.summits_path.parent.mkdir(parents=True, exist_ok=True)
+        with self.summits_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def _current_head_sha(self) -> str:
+        try:
+            proc = run_git_sync(self.repo_root, ["rev-parse", "HEAD"], timeout_s=8.0)
+            if proc.returncode == 0:
+                return (proc.stdout or "").strip()
+        except Exception:
+            pass
+        return ""
+
+    def revalidate_pile_against_head(self, *, now_utc: datetime | None = None) -> dict[str, Any]:
+        """Auto-prune invalid .tsx test specs, hallucinated creates, resolved duplicates, and excess blocked items."""
+        if self.memory is None or not hasattr(self.memory, "list_rsi_backlog"):
+            return {"pruned": 0, "checked": 0}
+        open_items = list(self.memory.list_rsi_backlog(status="open", limit=40) or [])
+        resolved_items = list(self.memory.list_rsi_backlog(status="resolved", limit=40) or [])
+        blocked_items = list(self.memory.list_rsi_backlog(status="blocked", limit=20) or [])
+        merged_runs = (
+            list(self.memory.list_rsi_runs(status="merged", limit=25) or [])
+            if hasattr(self.memory, "list_rsi_runs")
+            else []
+        )
+
+        merged_slugs = {str(r.get("slug") or "").strip().lower() for r in merged_runs if str(r.get("slug") or "").strip()}
+        resolved_titles = [
+            *(str(r.get("title") or "").strip() for r in merged_runs if str(r.get("title") or "").strip()),
+            *(str(it.get("title") or "").strip() for it in resolved_items if str(it.get("title") or "").strip()),
+        ]
+        resolved_titles_low = {t.lower() for t in resolved_titles}
+        resolved_test_files = {
+            str(f).replace("\\", "/").strip().lower()
+            for it in resolved_items
+            for f in (it.get("suggested_files") or ())
+            if str(f).replace("\\", "/").strip().lower().startswith("tests/test_")
+        }
+        resolved_ui_entries = [
+            (str(it.get("title") or "").strip(), _primary_ui_tsx_files(it.get("suggested_files") or ()))
+            for it in resolved_items
+            if _primary_ui_tsx_files(it.get("suggested_files") or ())
+        ]
+
+        pruned = 0
+        for it in open_items:
+            bid = int(it["id"])
+            ev = dict(it.get("evidence") or {}) if isinstance(it.get("evidence"), Mapping) else {}
+            bp = ev.get("blueprint") if isinstance(ev.get("blueprint"), Mapping) else {}
+            bp_slug = str(bp.get("slug") or "").strip().lower()
+            it_title = str(it.get("title") or "").strip()
+            files = [str(f).replace("\\", "/").strip() for f in (it.get("suggested_files") or ()) if str(f).strip()]
+            item_test_files = {f.lower() for f in files if f.lower().startswith("tests/test_")}
+            item_ui_tsx = _primary_ui_tsx_files(files)
+
+            bad_tests = bool(find_invalid_test_paths(files))
+            is_near_merged = any(title_similarity_jaccard(it_title, mt) >= _NEAR_DUP_JACCARD_THRESHOLD for mt in resolved_titles)
+            is_same_ui_dup = bool(
+                item_ui_tsx
+                and any(
+                    (item_ui_tsx & r_tsx) and title_similarity_jaccard(it_title, r_title) >= _SAME_UI_RESOLVED_JACCARD_THRESHOLD
+                    for r_title, r_tsx in resolved_ui_entries
+                )
+            )
+            if (
+                bad_tests
+                or (bp_slug and bp_slug in merged_slugs)
+                or (it_title.lower() in resolved_titles_low)
+                or is_near_merged
+                or is_same_ui_dup
+                or bool(item_test_files & resolved_test_files)
+            ):
+                self.memory.update_rsi_backlog_item(bid, status="dismissed", now=now_utc)
+                pruned += 1
+                continue
+            src_files = [f for f in files if not f.lower().startswith("tests/")]
+            if src_files and all(not (self.repo_root / f).exists() for f in src_files):
+                self.memory.update_rsi_backlog_item(bid, status="dismissed", now=now_utc)
+                pruned += 1
+                continue
+
+        if len(blocked_items) > 3:
+            ordered = sorted(blocked_items, key=lambda x: str(x.get("updated_at") or ""))
+            for old_b in ordered[: len(blocked_items) - 3]:
+                self.memory.update_rsi_backlog_item(int(old_b["id"]), status="dismissed", now=now_utc)
+                pruned += 1
+
+        return {"pruned": pruned, "checked": len(open_items)}
+
+    async def convene_summit(
+        self,
+        *,
+        high_watermark: int = 8,
+        max_new_per_summit: int = 4,
+        track_weights: Mapping[str, float] | None = None,
+        directives: Sequence[Mapping[str, Any]] = (),
+        recent_pr_reviews: Sequence[Mapping[str, Any]] = (),
+        user_pitch: str = "",
+        trigger: str = "manual",
+        now_utc: datetime | None = None,
+    ) -> dict[str, Any]:
+        """Convene an Upgrade Cabinet Summit with all 6 Shades + The Throne, chaired by Athena."""
+        if self.memory is None or not hasattr(self.memory, "list_rsi_backlog"):
+            return {"ok": False, "stocked": 0, "error": "MemoryStore unavailable"}
+
+        reval = await asyncio.to_thread(self.revalidate_pile_against_head, now_utc=now_utc)
+        open_items = list(await asyncio.to_thread(self.memory.list_rsi_backlog, status="open", limit=40) or [])
+        in_prog_items = list(await asyncio.to_thread(self.memory.list_rsi_backlog, status="in_progress", limit=20) or [])
+        blocked_items = list(await asyncio.to_thread(self.memory.list_rsi_backlog, status="blocked", limit=20) or [])
+        resolved_items = list(await asyncio.to_thread(self.memory.list_rsi_backlog, status="resolved", limit=40) or [])
+        recent_merged = (
+            list(await asyncio.to_thread(self.memory.list_rsi_runs, status="merged", limit=15) or [])
+            if hasattr(self.memory, "list_rsi_runs")
+            else []
+        )
+
+        eff_high = max(1, min(20, int(high_watermark)))
+        active_items = [*open_items, *in_prog_items]
+        slots_needed = max(0, eff_high - len(active_items))
+        if slots_needed <= 0 and not user_pitch.strip():
+            return {
+                "ok": True,
+                "skipped": True,
+                "reason": "pile_at_watermark",
+                "stocked": 0,
+                "open_count": len(open_items),
+                "in_progress_count": len(in_prog_items),
+                "revalidated": reval,
+            }
+
+        batch_target = min(max(1, slots_needed), max(1, int(max_new_per_summit)))
+        health_map = await asyncio.to_thread(scan_codebase_health, self.repo_root, max_monoliths=10, max_islands=12)
+        track_quotas = compute_track_quotas(active_items, slots_to_fill=batch_target, weights=track_weights)
+
+        arena_vulns: list[dict[str, Any]] = []
+        if self.simulation_arena is not None and hasattr(self.simulation_arena, "list_runs"):
+            try:
+                for ar in (self.simulation_arena.list_runs(limit=5) or []):
+                    if str(ar.get("verdict") or "").upper() == "VULNERABLE" or ar.get("probe_passed") is False:
+                        arena_vulns.append({"target": ar.get("target"), "verdict": ar.get("verdict")})
+            except Exception:
+                pass
+
+        blackboard_items: list[str] = []
+        bb = getattr(self.celestia_autonomy, "blackboard", None)
+        if bb is not None and hasattr(bb, "list_items"):
+            try:
+                for b in (bb.list_items(status="open", limit=6) or []):
+                    blackboard_items.append(f"[{b.get('id')}] ({b.get('kind')}) {str(b.get('title') or '')[:100]}")
+            except Exception:
+                pass
+
+        context_payload = {
+            "chair": "Athena — Prime Minister of Celestia",
+            "attendees": list(CABINET_ATTENDEES),
+            "requested_slots": batch_target,
+            "track_quotas": track_quotas,
+            "user_executive_directives": [str(d.get("text") or "") for d in directives if str(d.get("text") or "").strip()][:8],
+            "user_pitch": sanitize_rsi_text(user_pitch, max_len=600) if user_pitch.strip() else "",
+            "codebase_health": {
+                "health_score": health_map.get("health_score"),
+                "top_monoliths": health_map.get("monoliths", [])[:8],
+                "island_candidates": health_map.get("island_candidates", [])[:10],
+                "shortcut_collisions": health_map.get("shortcut_collisions", [])[:6],
+                "route_collisions": health_map.get("route_collisions", [])[:6],
+            },
+            "recent_pr_review_lessons": [
+                {
+                    "title": r.get("title"),
+                    "decision": r.get("decision"),
+                    "overall_score": r.get("overall_score"),
+                    "blocking_issues": list(r.get("blocking_issues") or [])[:2],
+                }
+                for r in list(recent_pr_reviews)[:5]
+            ],
+            "existing_pile_do_not_duplicate": [
+                {"id": it.get("id"), "status": it.get("status"), "title": it.get("title"), "files": list(it.get("suggested_files") or [])[:4]}
+                for it in (*active_items, *blocked_items)[:20]
+            ],
+            "already_resolved_titles": [
+                *(str(it.get("title") or "") for it in resolved_items[:20]),
+                *(str(r.get("title") or "") for r in recent_merged[:10]),
+            ][:25],
+            "arena_vulnerable_targets": arena_vulns[:4],
+            "blackboard_open_items": blackboard_items[:6],
+        }
+
+        raw_summit: dict[str, Any] | None = None
+        last_err = ""
+        if callable(self._summit_runner):
+            try:
+                res = self._summit_runner(context=context_payload, prompt=_SUMMIT_SYSTEM_PROMPT)
+                if asyncio.iscoroutine(res):
+                    res = await res
+                if isinstance(res, Mapping):
+                    raw_summit = dict(res)
+                elif isinstance(res, str):
+                    raw_summit = extract_json_dict(res)
+            except Exception as exc:
+                last_err = str(exc)
+        elif self.brain is not None:
+            json_caller = getattr(self.brain, "call_structured_json", None) or getattr(self.brain, "call_deepseek_json", None)
+            if callable(json_caller):
+                try:
+                    resp = await json_caller(
+                        [
+                            {"role": "system", "content": _SUMMIT_SYSTEM_PROMPT},
+                            {"role": "user", "content": json.dumps(context_payload, ensure_ascii=True)},
+                        ],
+                        timeout_s=95.0,
+                    )
+                    if isinstance(resp, Mapping) and isinstance(resp.get("data"), Mapping):
+                        raw_summit = dict(resp["data"])
+                except Exception as exc:
+                    last_err = f"Summit LLM call failed ({type(exc).__name__}: {exc})"
+                    logger.warning("Athena Upgrade Cabinet Summit failed: %s", last_err)
+
+        if not isinstance(raw_summit, Mapping):
+            return {
+                "ok": False,
+                "stocked": 0,
+                "error": last_err or "Upgrade Cabinet Summit returned no valid structured transcript.",
+                "revalidated": reval,
+            }
+
+        raw_pitches = raw_summit.get("pitches")
+        if not isinstance(raw_pitches, list):
+            raw_pitches = []
+
+        existing_fps = {str(it.get("fingerprint") or "") for it in (*active_items, *blocked_items)}
+        existing_titles = {str(it.get("title") or "").strip().lower() for it in (*active_items, *blocked_items)}
+        known_titles: list[str] = [
+            *(str(it.get("title") or "") for it in (*active_items, *blocked_items, *resolved_items)),
+            *(str(r.get("title") or "") for r in recent_merged),
+        ]
+        known_tests = {
+            str(f).replace("\\", "/").strip().lower()
+            for it in (*active_items, *blocked_items, *resolved_items)
+            for f in (it.get("suggested_files") or ())
+            if str(f).replace("\\", "/").strip().lower().startswith("tests/test_")
+        }
+        resolved_ui_entries = [
+            (str(it.get("title") or "").strip(), _primary_ui_tsx_files(it.get("suggested_files") or ()))
+            for it in resolved_items
+            if _primary_ui_tsx_files(it.get("suggested_files") or ())
+        ]
+        head_sha = await asyncio.to_thread(self._current_head_sha)
+
+        recorded_pitches: list[dict[str, Any]] = []
+        stocked_items: list[dict[str, Any]] = []
+        rejected_reasons: list[str] = []
+        summit_id = f"summit_{uuid.uuid4().hex[:8]}"
+
+        for raw_p in raw_pitches:
+            if not isinstance(raw_p, Mapping):
+                continue
+            speaker_id = str(raw_p.get("speaker_id") or "unknown").strip().lower()
+            speaker_name = str(raw_p.get("speaker_name") or speaker_id).strip()
+            pitch_dialogue = sanitize_rsi_text(raw_p.get("pitch_dialogue") or "", max_len=420, single_line=True)
+            athena_resp = sanitize_rsi_text(raw_p.get("athena_response") or "", max_len=420, single_line=True)
+            raw_verdict = str(raw_p.get("verdict") or "DEFERRED").strip().upper()
+            if raw_verdict not in ("APPROVED", "DEFERRED", "REJECTED"):
+                raw_verdict = "DEFERRED"
+            try:
+                pitch_score = max(0.0, min(10.0, float(raw_p.get("score", 7.0))))
+            except (TypeError, ValueError):
+                pitch_score = 7.0
+
+            raw_bp = raw_p.get("blueprint") if isinstance(raw_p.get("blueprint"), Mapping) else None
+            track = classify_engineering_track(
+                title=str((raw_bp or {}).get("title") or pitch_dialogue),
+                problem_statement=str((raw_bp or {}).get("problem_statement") or ""),
+                proposed_architecture=str((raw_bp or {}).get("proposed_architecture") or ""),
+                files_in_scope=(raw_bp or {}).get("files_in_scope") or (),
+                explicit_track=str(raw_p.get("track") or (raw_bp or {}).get("track") or ""),
+            )
+
+            final_verdict = raw_verdict
+            queued_backlog_id: int | None = None
+            gate_note = ""
+
+            if raw_verdict == "APPROVED" and raw_bp is not None and len(stocked_items) < max(1, slots_needed):
+                try:
+                    prop = RSIProposal.from_mapping(raw_bp, fallback_problem=str(raw_bp.get("title") or pitch_dialogue))
+                except Exception as exc:
+                    prop = None
+                    gate_note = f"invalid_schema:{exc}"
+
+                if prop is not None:
+                    safe_ok, safe_reason = validate_proposal_safety(prop)
+                    bad_tests = find_invalid_test_paths(prop.files_in_scope)
+                    non_test_files = [f for f in prop.files_in_scope if not f.replace("\\", "/").lower().startswith("tests/")]
+                    spec_defect = detect_hallucinated_or_oversized_ui_spec(prop, self.repo_root)
+                    is_bur, bur_reason = is_invisible_bureaucracy_blueprint(prop, repo_root=self.repo_root)
+                    fp = _blueprint_fingerprint(prop.slug, prop.files_in_scope, prop.title)
+                    cand_tests = {
+                        str(f).replace("\\", "/").strip().lower()
+                        for f in prop.files_in_scope
+                        if str(f).replace("\\", "/").strip().lower().startswith("tests/test_")
+                    }
+                    cand_ui_tsx = _primary_ui_tsx_files(prop.files_in_scope)
+                    near_dup = next(
+                        (kt for kt in known_titles if title_similarity_jaccard(prop.title, kt) >= _NEAR_DUP_JACCARD_THRESHOLD),
+                        None,
+                    )
+                    same_ui_dup = (
+                        next(
+                            (
+                                rt
+                                for rt, r_tsx in resolved_ui_entries
+                                if (cand_ui_tsx & r_tsx) and title_similarity_jaccard(prop.title, rt) >= _SAME_UI_RESOLVED_JACCARD_THRESHOLD
+                            ),
+                            None,
+                        )
+                        if cand_ui_tsx
+                        else None
+                    )
+                    impact = evaluate_proposal_impact(
+                        prop,
+                        has_telemetry_evidence=bool(arena_vulns or blackboard_items or track != "feature"),
+                        explicit_user_goal=user_pitch,
+                    )
+
+                    if not safe_ok:
+                        gate_note = f"unsafe:{safe_reason}"
+                    elif not prop.files_in_scope:
+                        gate_note = "no_files_in_scope"
+                    elif bad_tests:
+                        gate_note = f"invalid_test_path:{bad_tests[0]}"
+                    elif non_test_files and not any((self.repo_root / f).exists() for f in non_test_files):
+                        gate_note = "missing_target_files"
+                    elif spec_defect:
+                        gate_note = spec_defect
+                    elif is_bur and track == "feature":
+                        gate_note = f"bureaucracy_rejected:{bur_reason}"
+                    elif not impact.get("accepted", False) and track == "feature":
+                        gate_note = f"janitor_rejected:{impact.get('reason', '')}"
+                    elif fp in existing_fps or prop.title.strip().lower() in existing_titles:
+                        gate_note = "duplicate"
+                    elif cand_tests & known_tests:
+                        gate_note = "duplicate_test_target"
+                    elif near_dup is not None:
+                        gate_note = f"near_duplicate:{near_dup[:50]}"
+                    elif same_ui_dup is not None:
+                        gate_note = f"near_duplicate_same_ui:{same_ui_dup[:50]}"
+                    else:
+                        domain = _classify_blueprint_domain(
+                            prop.files_in_scope,
+                            prop.title,
+                            str(raw_bp.get("domain") or ""),
+                        )
+                        try:
+                            prio = max(5, min(10, int(raw_bp.get("priority", 8))))
+                        except (TypeError, ValueError):
+                            prio = 8
+                        bp_dict = prop.to_dict()
+                        bp_dict["domain"] = domain
+                        bp_dict["track"] = track
+                        bp_dict["base_head_sha"] = head_sha
+                        bp_dict["summit_id"] = summit_id
+                        bp_dict["proposer_id"] = speaker_id
+
+                        saved = await asyncio.to_thread(
+                            self.memory.upsert_rsi_backlog_item,
+                            fingerprint=fp,
+                            title=prop.title,
+                            problem_statement=prop.problem_statement,
+                            source="athena_chancellery",
+                            priority=prio,
+                            suggested_files=list(prop.files_in_scope),
+                            evidence={
+                                "domain": domain,
+                                "track": track,
+                                "summit_id": summit_id,
+                                "proposer_id": speaker_id,
+                                "proposer_name": speaker_name,
+                                "athena_score": pitch_score,
+                                "base_head_sha": head_sha,
+                                "strikes": 0,
+                                "blueprint": bp_dict,
+                            },
+                            now=now_utc,
+                        )
+                        queued_backlog_id = int(saved["id"])
+                        existing_fps.add(fp)
+                        existing_titles.add(prop.title.strip().lower())
+                        known_titles.append(prop.title)
+                        known_tests.update(cand_tests)
+                        stocked_items.append(saved)
+
+                if gate_note:
+                    final_verdict = "REJECTED"
+                    rejected_reasons.append(f"{speaker_id}:{gate_note}")
+                    athena_resp = f"{athena_resp} [Static Charter Reject: {gate_note}]".strip()
+
+            recorded_pitches.append(
+                {
+                    "speaker_id": speaker_id,
+                    "speaker_name": speaker_name,
+                    "pitch_dialogue": pitch_dialogue,
+                    "title": str((raw_bp or {}).get("title") or pitch_dialogue[:100]),
+                    "track": track,
+                    "verdict": final_verdict,
+                    "score": round(pitch_score, 1),
+                    "athena_response": athena_resp,
+                    "queued_backlog_id": queued_backlog_id,
+                    "files_in_scope": list((raw_bp or {}).get("files_in_scope") or [])[:5],
+                }
+            )
+
+        summit_record: dict[str, Any] = {
+            "id": summit_id,
+            "created_at": _utc_now_iso(now_utc),
+            "trigger": trigger,
+            "user_pitch": sanitize_rsi_text(user_pitch, max_len=300, single_line=True) if user_pitch.strip() else "",
+            "opening_statement": sanitize_rsi_text(
+                raw_summit.get("opening_statement") or "Athena convenes the Upgrade Cabinet of Celestia.",
+                max_len=320,
+                single_line=True,
+            ),
+            "closing_decree": sanitize_rsi_text(
+                raw_summit.get("closing_decree")
+                or f"Summit concluded: {len(stocked_items)} blueprint(s) approved into the engineering queue.",
+                max_len=360,
+                single_line=True,
+            ),
+            "track_quotas": track_quotas,
+            "health_score": health_map.get("health_score"),
+            "approved_count": len(stocked_items),
+            "deferred_count": sum(1 for p in recorded_pitches if p["verdict"] == "DEFERRED"),
+            "rejected_count": sum(1 for p in recorded_pitches if p["verdict"] == "REJECTED"),
+            "pitches": recorded_pitches,
+        }
+        await asyncio.to_thread(self._append_summit, summit_record)
+
+        return {
+            "ok": True,
+            "summit": summit_record,
+            "stocked": len(stocked_items),
+            "items": stocked_items,
+            "rejected": rejected_reasons,
+            "open_count": len(open_items) + len(stocked_items),
+            "revalidated": reval,
+        }

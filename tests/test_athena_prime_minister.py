@@ -1,0 +1,490 @@
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+import subprocess
+from typing import Any
+
+from starlette.testclient import TestClient
+
+from core.bus import EventBus
+from core.memory import MemoryStore
+from core.rsi.agy_session import AgyTurnResult
+from core.rsi.analyzer import RSIProposal
+from core.rsi.athena import (
+    AthenaChancelleryConfig,
+    AthenaChancelleryDaemon,
+    AthenaPRReviewer,
+    PRReviewConfig,
+    UpgradeCabinetSummitRunner,
+    classify_engineering_track,
+    compute_track_quotas,
+    inspect_diff_engineering_gates,
+    scan_codebase_health,
+)
+from core.rsi.orchestrator import RSIOrchestrator
+from core.rsi.verifier import RSIVerifier, VerificationReport
+from core.web_server import WorkbenchContext, build_workbench_app
+
+
+def _make_memory(tmp_path: Path) -> MemoryStore:
+    mem = MemoryStore(tmp_path / "memory.db")
+    mem.initialize()
+    return mem
+
+
+def _git(cwd: Path, *args: str) -> str:
+    proc = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
+    return proc.stdout.strip()
+
+
+def _init_git_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init", "-b", "main")
+    _git(repo, "config", "user.name", "Test")
+    _git(repo, "config", "user.email", "test@local")
+
+
+def test_codebase_health_map_monoliths_islands_collisions_and_track_quotas(tmp_path: Path) -> None:
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "web" / "src" / "views").mkdir(parents=True, exist_ok=True)
+
+    # 2,050-line monolith with one wired function and one zero-caller island function
+    filler = "\n".join(f"X_{i} = {i}" for i in range(2040))
+    (tmp_path / "core" / "giant_mod.py").write_text(
+        f"{filler}\n"
+        "def wired_helper_fn(v: int) -> int:\n    return v + 1\n"
+        "def orphaned_island_fn(v: int) -> int:\n    return v * 2\n"
+        "RESULT = wired_helper_fn(3)\n",
+        encoding="utf-8",
+    )
+    # Duplicate Starlette routes
+    (tmp_path / "core" / "routes_a.py").write_text(
+        'from starlette.routing import Route\nR = [Route("/api/dup", lambda r: None, methods=["GET"])]\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "core" / "routes_b.py").write_text(
+        'from starlette.routing import Route\nR = [Route("/api/dup", lambda r: None, methods=["GET"])]\n',
+        encoding="utf-8",
+    )
+    # Duplicate global Ctrl+K listeners across two TSX files
+    (tmp_path / "web" / "src" / "App.tsx").write_text(
+        'window.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {} });\n',
+        encoding="utf-8",
+    )
+    (tmp_path / "web" / "src" / "views" / "ExtraView.tsx").write_text(
+        'window.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {} });\n',
+        encoding="utf-8",
+    )
+
+    rep = scan_codebase_health(tmp_path)
+    assert rep["monolith_count"] == 1
+    assert rep["monoliths"][0]["path"] == "core/giant_mod.py"
+    island_names = {c["symbol"] for c in rep["island_candidates"]}
+    assert "orphaned_island_fn" in island_names
+    assert "wired_helper_fn" not in island_names
+    assert any(c["combo"] == "Ctrl+K" for c in rep["shortcut_collisions"])
+    assert any(c["path"] == "/api/dup" for c in rep["route_collisions"])
+
+    assert classify_engineering_track(title="Split giant_mod.py into clean sub-modules") == "monolith_split"
+    assert classify_engineering_track(title="Wire orphaned Hybrid RAG cache into live chat") == "wiring_polish"
+    assert classify_engineering_track(title="Interactive Voice Waveform Visualizer") == "feature"
+
+    # With 4 existing feature items and 4 slots to fill -> prioritizes wiring_polish & monolith_split to hit 50/25/25!
+    existing = [{"title": f"Feature {i}", "evidence": {"track": "feature"}} for i in range(4)]
+    quotas = compute_track_quotas(existing, slots_to_fill=4)
+    assert quotas == {"feature": 0, "wiring_polish": 2, "monolith_split": 2}
+
+
+def test_athena_pr_reviewer_static_gates_and_llm_scorecard(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "core").mkdir(parents=True, exist_ok=True)
+    (repo / "web" / "src" / "views").mkdir(parents=True, exist_ok=True)
+
+    # Commit baseline: 2,020-line monolith + App.tsx owning Ctrl+K
+    (repo / "core" / "monolith.py").write_text(
+        "\n".join(f"LINE_{i} = {i}" for i in range(2020)) + "\n",
+        encoding="utf-8",
+    )
+    (repo / "core" / "app.py").write_text("def boot() -> int:\n    return 1\n", encoding="utf-8")
+    (repo / "web" / "src" / "App.tsx").write_text(
+        'window.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {} });\n',
+        encoding="utf-8",
+    )
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "baseline")
+    base_sha = _git(repo, "rev-parse", "HEAD")
+
+    # 1. Violate monolith guard (+270 lines into 2,020-line file) + island code + Ctrl+K collision!
+    with (repo / "core" / "monolith.py").open("a", encoding="utf-8") as fh:
+        fh.write("\n".join(f"EXTRA_{i} = {i}" for i in range(270)) + "\n")
+        fh.write("def dead_island_feature() -> int:\n    return 99\n")
+    (repo / "web" / "src" / "views" / "Panel.tsx").write_text(
+        'window.addEventListener("keydown", (e) => { if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {} });\n',
+        encoding="utf-8",
+    )
+
+    gate_bad = inspect_diff_engineering_gates(repo, base_ref=base_sha, track="feature")
+    assert gate_bad["passed"] is False
+    v_blob = "\n".join(gate_bad["violations"])
+    assert "Monolith bloat guard" in v_blob
+    assert "Island-code detector" in v_blob
+    assert "Global shortcut collision" in v_blob
+
+    # 2. Reset and apply a clean modular extraction that is properly wired into core/app.py
+    _git(repo, "checkout", "--", ".")
+    (repo / "web" / "src" / "views" / "Panel.tsx").unlink()
+    (repo / "core" / "sub_feature.py").write_text(
+        "def compute_fast_metric(val: int) -> int:\n    return val * 3\n",
+        encoding="utf-8",
+    )
+    (repo / "core" / "app.py").write_text(
+        "from core.sub_feature import compute_fast_metric\n\ndef boot() -> int:\n    return compute_fast_metric(2)\n",
+        encoding="utf-8",
+    )
+
+    reviewer = AthenaPRReviewer(
+        config=PRReviewConfig(min_overall_score=7.5),
+        llm_reviewer=lambda **_kw: {
+            "decision": "APPROVED",
+            "scores": {"wiring_completeness": 9.0, "user_value": 8.5, "modularity": 9.2, "non_redundancy": 9.0},
+            "summary": "Clean modular extraction wired cleanly into boot().",
+            "blocking_issues": [],
+            "repair_instructions": [],
+        },
+    )
+    verdict = asyncio.run(
+        reviewer.review_worktree(
+            repo,
+            base_ref=base_sha,
+            run_id=77,
+            proposal={"slug": "fast-metric", "title": "Add fast metric sub-module"},
+        )
+    )
+    assert verdict.approved is True
+    assert verdict.overall_score >= 8.5
+    assert verdict.static_passed is True
+
+
+def test_orchestrator_athena_pr_review_auto_repair_loop_end_to_end(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "core").mkdir(parents=True, exist_ok=True)
+    (repo / "tests").mkdir(parents=True, exist_ok=True)
+    (repo / "core" / "__init__.py").write_text("", encoding="utf-8")
+    (repo / "core" / "app.py").write_text("def run_app() -> int:\n    return 1\n", encoding="utf-8")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "-m", "init")
+
+    mem = _make_memory(tmp_path)
+    bus = EventBus()
+
+    class _MockBuilderSession:
+        def __init__(self, *, cwd: Path, **_kw: Any) -> None:
+            self.cwd = Path(cwd)
+            self.conversation_id = "conv_athena_repair"
+            self.is_running = True
+            self.last_exit_code = 0
+            self.turn_count = 0
+            self.prompts: list[str] = []
+
+        async def start(self) -> None:
+            return None
+
+        async def close(self, *, force: bool = False) -> None:
+            self.is_running = False
+
+        async def send_turn(self, prompt: str, **_kw: Any) -> AgyTurnResult:
+            self.turn_count += 1
+            self.prompts.append(prompt)
+            if self.turn_count == 1:
+                # Turn 1: creates an unwired island function!
+                (self.cwd / "core" / "island_mod.py").write_text(
+                    "def unhooked_cache_lookup(x: int) -> int:\n    return x + 10\n",
+                    encoding="utf-8",
+                )
+            else:
+                # Turn 2 (Athena REQUEST_CHANGES repair): wires unhooked_cache_lookup into core/app.py!
+                (self.cwd / "core" / "app.py").write_text(
+                    "from core.island_mod import unhooked_cache_lookup\n\n"
+                    "def run_app() -> int:\n    return unhooked_cache_lookup(5)\n",
+                    encoding="utf-8",
+                )
+            return AgyTurnResult(
+                status="success",
+                conversation_id=self.conversation_id,
+                response=json.dumps({"slug": "wire-cache", "title": "Wire cache lookup", "summary": "Done"}),
+            )
+
+    class _AlwaysPassVerifier(RSIVerifier):
+        async def verify_fast(self, worktree_path: Path, *, base_ref: str = "HEAD") -> VerificationReport:
+            return VerificationReport(
+                safety_diff_ok=True,
+                pytest_ok=True,
+                evals_ok=True,
+                resources_ok=True,
+                touches_overlay=False,
+                changed_files=("core/island_mod.py", "core/app.py"),
+                diff_stat="2 files changed",
+                safety_violations=(),
+                summary="PASS (mock fast)",
+            )
+
+    seen_verdicts: list[dict[str, Any]] = []
+    reviewer = AthenaPRReviewer(
+        config=PRReviewConfig(min_overall_score=7.5),
+        llm_reviewer=lambda **_kw: {
+            "decision": "APPROVED",
+            "scores": {"wiring_completeness": 9.0, "user_value": 8.5, "modularity": 8.8, "non_redundancy": 9.0},
+            "summary": "Properly wired into run_app(). Seal of Approval granted.",
+            "blocking_issues": [],
+            "repair_instructions": [],
+        },
+        on_verdict=lambda v: seen_verdicts.append(v.to_dict()),
+    )
+
+    sessions_created: list[_MockBuilderSession] = []
+
+    def _factory(**kw: Any) -> Any:
+        s = _MockBuilderSession(**kw)
+        sessions_created.append(s)
+        return s
+
+    orch = RSIOrchestrator(
+        repo_root=repo,
+        memory=mem,
+        brain=None,
+        bus=bus,
+        config={"max_repair_turns": 2, "land_autonomous_runs_on_target_branch": False},
+        verifier=_AlwaysPassVerifier(repo_root=repo, run_pytest=False, run_evals=False, run_resources=False),
+        pr_reviewer=reviewer,
+        session_factory=_factory,
+    )
+    prop = RSIProposal(
+        slug="wire-cache",
+        title="Wire cache lookup",
+        problem_statement="Hook cache into app",
+        user_value="Faster lookups",
+        proposed_architecture="Add core/island_mod.py and call from core/app.py",
+        files_in_scope=("core/island_mod.py", "core/app.py"),
+        acceptance_criteria=("Wired cleanly",),
+    )
+
+    res = asyncio.run(orch.run_upgrade(trigger_source="self_diagnosis", precomputed_proposal=prop))
+    assert res["ok"] is True
+    assert res["status"] == "ready_to_merge"
+    # Verify Athena blocked Turn 1 for island code, triggered repair Turn 2, then approved Turn 2!
+    assert len(seen_verdicts) == 2
+    assert seen_verdicts[0]["decision"] == "REQUEST_CHANGES"
+    assert "Island-code detector" in "\n".join(seen_verdicts[0]["static_violations"])
+    assert seen_verdicts[1]["decision"] == "APPROVED"
+    assert len(sessions_created) == 1 and sessions_created[0].turn_count == 2
+    assert "ATHENA (PRIME MINISTER OF CELESTIA) — PR REVIEW: REQUEST_CHANGES" in sessions_created[0].prompts[1]
+    run_row = mem.get_rsi_run(res["run_id"])
+    assert run_row is not None
+    assert run_row["verification"]["athena_review"]["decision"] == "APPROVED"
+
+
+def test_upgrade_cabinet_summit_2wide_wave_and_constitutional_independence(tmp_path: Path) -> None:
+    mem = _make_memory(tmp_path)
+    bus = EventBus()
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "web" / "src" / "views").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "core" / "brain.py").write_text("# brain\n", encoding="utf-8")
+    (tmp_path / "core" / "steward.py").write_text("# steward\n", encoding="utf-8")
+    (tmp_path / "web" / "src" / "views" / "MemoryJournalView.tsx").write_text("export const M = 1;\n", encoding="utf-8")
+
+    fake_summit = {
+        "opening_statement": "Cabinet convened. Bring substance, not vanity widgets.",
+        "closing_decree": "Two real upgrades approved; one .tsx-test pitch rejected.",
+        "pitches": [
+            {
+                "speaker_id": "time",
+                "speaker_name": "Istaroth",
+                "pitch_dialogue": "Wire HybridContextCache.retrieve_context into live chat recall.",
+                "track": "wiring_polish",
+                "verdict": "APPROVED",
+                "score": 9.1,
+                "athena_response": "Approved. Island code in core/brain.py must earn its keep.",
+                "blueprint": {
+                    "slug": "wire-rag-context-cache",
+                    "track": "wiring_polish",
+                    "domain": "kiri_core",
+                    "priority": 9,
+                    "title": "Wire Hybrid RAG Context Cache into Live Chat Recall",
+                    "problem_statement": "retrieve_context() in core/brain.py has zero callers.",
+                    "user_value": "Faster live chat retrieval latency.",
+                    "proposed_architecture": "Hook retrieve_context() into live recall path in core/brain.py.",
+                    "files_in_scope": ["core/brain.py", "tests/test_live_rag_wiring.py"],
+                    "acceptance_criteria": ["Live chat invokes retrieve_context()"],
+                },
+            },
+            {
+                "speaker_id": "space",
+                "speaker_name": "Asmoday",
+                "pitch_dialogue": "Add a Memory Journal tag filter pill strip.",
+                "track": "feature",
+                "verdict": "APPROVED",
+                "score": 8.4,
+                "athena_response": "Approved — crisp user-facing win.",
+                "blueprint": {
+                    "slug": "memory-journal-tag-pills",
+                    "track": "feature",
+                    "domain": "kiri_core",
+                    "priority": 8,
+                    "title": "Memory Journal Quick Tag Filter Pills",
+                    "problem_statement": "Users want one-click memory tag filtering.",
+                    "user_value": "Instant tag pill filtering in Memory Journal.",
+                    "proposed_architecture": "Add compact tag pill strip in MemoryJournalView.tsx.",
+                    "files_in_scope": ["web/src/views/MemoryJournalView.tsx", "tests/test_memory_tag_pills.py"],
+                    "acceptance_criteria": ["Tag pills filter journal entries"],
+                },
+            },
+            {
+                "speaker_id": "life",
+                "speaker_name": "Naberius",
+                "pitch_dialogue": "Add a shiny new TSX widget with a .tsx test file.",
+                "track": "feature",
+                "verdict": "APPROVED",
+                "score": 7.6,
+                "athena_response": "Candidate checked against static charter.",
+                "blueprint": {
+                    "slug": "bad-tsx-test-pitch",
+                    "track": "feature",
+                    "domain": "celestia",
+                    "priority": 8,
+                    "title": "Shiny Widget with Invalid TSX Test",
+                    "problem_statement": "Needs test",
+                    "user_value": "Widget",
+                    "proposed_architecture": "Edit MemoryJournalView.tsx",
+                    "files_in_scope": ["web/src/views/MemoryJournalView.tsx", "tests/test_bad_widget.tsx"],
+                    "acceptance_criteria": ["Passes"],
+                },
+            },
+            {
+                "speaker_id": "heavenly_principles",
+                "speaker_name": "The Heavenly Principles",
+                "pitch_dialogue": "Build a golden statue counter for edicts.",
+                "track": "feature",
+                "verdict": "REJECTED",
+                "score": 3.5,
+                "athena_response": "Rejected. Pure vanity with zero operational utility.",
+            },
+        ],
+    }
+
+    summit_runner = UpgradeCabinetSummitRunner(
+        repo_root=tmp_path,
+        memory=mem,
+        summits_path=tmp_path / "athena_summits.jsonl",
+        summit_runner=lambda **_kw: fake_summit,
+    )
+    pm = AthenaChancelleryDaemon(
+        repo_root=tmp_path,
+        memory=mem,
+        orchestrator=None,
+        bus=bus,
+        config=AthenaChancelleryConfig(enabled=False, max_parallel_per_wave=2, max_frontend_per_wave=1),
+        state_path=tmp_path / "athena.json",
+        summit_runner=summit_runner,
+    )
+
+    # Constitutional independence: ALL 6 Shades freed (no Shade moonlights as politics-exempt Grand Architect)
+    for sid in ("reason", "space", "time", "life", "death", "economy"):
+        assert pm.is_architect_exempt(sid) is False
+
+    res = asyncio.run(pm.convene_upgrade_summit(force=True, user_pitch="Prioritize RAG wiring"))
+    assert res["ok"] is True
+    assert res["stocked"] == 2  # bad-tsx-test-pitch auto-rejected by static charter!
+    assert len(summit_runner.list_summits()) == 1
+    assert summit_runner.list_summits()[0]["rejected_count"] == 2
+
+    # 2-Wide wave cap: at most 1 frontend web/src/ + 1 backend core/*.py
+    candidates = [
+        {"id": 1, "status": "open", "priority": 10, "title": "FE 1", "suggested_files": ["web/src/A.tsx", "tests/test_1.py"]},
+        {"id": 2, "status": "open", "priority": 9, "title": "FE 2", "suggested_files": ["web/src/B.tsx", "tests/test_2.py"]},
+        {"id": 3, "status": "open", "priority": 8, "title": "BE 1", "suggested_files": ["core/steward.py", "tests/test_3.py"]},
+    ]
+    picked, _ = pm.select_next_2wide_wave(candidates)
+    assert [it["id"] for it in picked] == [1, 3]
+
+
+def test_athena_rest_routes_directives_and_chamber_chat(tmp_path: Path) -> None:
+    mem = _make_memory(tmp_path)
+    bus = EventBus()
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "core" / "brain.py").write_text("# brain\n", encoding="utf-8")
+
+    class _FakeBrain:
+        async def call_chat_text(self, _msgs: list[dict[str, Any]]) -> dict[str, Any]:
+            return {
+                "text": 'Understood. I will prioritize RAG speed immediately.\n<athena-directive text="Prioritize RAG speed first"/>',
+                "model": "test-athena",
+            }
+
+    class _DummyState:
+        active_workspace_path = str(tmp_path)
+        privacy_mode = False
+        battery_low = False
+        athena_chancellery: Any = None
+        architect_conveyor: Any = None
+
+    st = _DummyState()
+    pm = AthenaChancelleryDaemon(
+        repo_root=tmp_path,
+        memory=mem,
+        orchestrator=None,
+        brain=_FakeBrain(),
+        bus=bus,
+        state=st,
+        config=AthenaChancelleryConfig(enabled=False),
+        state_path=tmp_path / "athena.json",
+        summits_path=tmp_path / "summits.jsonl",
+    )
+    st.athena_chancellery = pm
+    st.architect_conveyor = pm
+
+    app = build_workbench_app(WorkbenchContext(memory=mem, bus=bus, state=st, brain=_FakeBrain()))
+    client = TestClient(app)
+
+    # 1. Status & Config endpoints
+    r_st = client.get("/api/athena/status")
+    assert r_st.status_code == 200
+    assert r_st.json()["athena"]["name"] == "Athena"
+    assert r_st.json()["athena"]["max_parallel_per_wave"] == 2
+
+    r_cfg = client.patch("/api/athena/config", json={"min_review_score": 8.0, "high_watermark": 6})
+    assert r_cfg.status_code == 200
+    assert r_cfg.json()["athena"]["min_review_score"] == 8.0
+    assert r_cfg.json()["athena"]["high_watermark"] == 6
+
+    # 2. Directives CRUD
+    r_dir = client.post("/api/athena/directives", json={"text": "Split core/steward.py cleanly"})
+    assert r_dir.status_code == 200
+    did = r_dir.json()["directive"]["id"]
+    r_del = client.delete(f"/api/athena/directives/{did}")
+    assert r_del.status_code == 200
+
+    # 3. Codebase map & reviews
+    r_map = client.get("/api/athena/codebase-map?refresh=1")
+    assert r_map.status_code == 200
+    assert "health_score" in r_map.json()["codebase_health"]
+
+    # 4. Direct Sovereign Chamber Chat via /api/shades/athena/invoke & /conversation (independent of HeavenlyPrinciples!)
+    r_chat = client.post("/api/shades/athena/invoke", json={"task": "Focus on RAG speed first", "async_mode": False})
+    assert r_chat.status_code == 200
+    body = r_chat.json()
+    assert body["entity_id"] == "athena"
+    assert "<athena-directive" not in body["reply"]
+    assert any("Prioritize RAG speed first" in d["text"] for d in pm.directives)
+
+    r_hist = client.get("/api/shades/athena/conversation")
+    assert r_hist.status_code == 200
+    assert len(r_hist.json()["messages"]) == 2
+
+    r_clr = client.delete("/api/shades/athena/conversation")
+    assert r_clr.status_code == 200
+    assert r_clr.json()["messages"] == []

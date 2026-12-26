@@ -438,17 +438,34 @@ async def _handle_rsi_manage_backlog(args: dict[str, Any], ctx: ToolContext) -> 
             summary="backlog unavailable",
         )
     action = str(args.get("action") or "list").strip().lower()
-    conveyor = getattr(ctx.state, "architect_conveyor", None) if getattr(ctx, "state", None) is not None else None
-    if action == "conveyor_status":
+    conveyor = (
+        getattr(ctx.state, "athena_chancellery", None) or getattr(ctx.state, "architect_conveyor", None)
+        if getattr(ctx, "state", None) is not None
+        else None
+    )
+    if action in ("conveyor_status", "athena_status"):
         if conveyor is None or not hasattr(conveyor, "get_status"):
-            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Grand Architect conveyor unavailable."}), summary="conveyor unavailable")
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Athena Chancellery unavailable."}), summary="athena unavailable")
         st = conveyor.get_status()
-        return ToolResult(ok=True, output=json.dumps({"ok": True, "conveyor": st}, ensure_ascii=True), summary=f"conveyor open={st.get('open_count', 0)}/{st.get('high_watermark', 8)}")
-    if action == "refill":
-        if conveyor is None or not hasattr(conveyor, "run_architect_refill"):
-            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Grand Architect conveyor unavailable."}), summary="conveyor unavailable")
-        res = await conveyor.run_architect_refill(force=True)
-        return ToolResult(ok=bool(res.get("ok", True)), output=json.dumps(res, ensure_ascii=True), summary=f"architect refill stocked {res.get('stocked', 0)}")
+        return ToolResult(ok=True, output=json.dumps({"ok": True, "athena": st, "conveyor": st}, ensure_ascii=True), summary=f"athena open={st.get('open_count', 0)}/{st.get('high_watermark', 8)}")
+    if action in ("refill", "convene_summit", "athena_summit"):
+        if conveyor is None:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Athena Chancellery unavailable."}), summary="athena unavailable")
+        if hasattr(conveyor, "convene_upgrade_summit"):
+            res = await conveyor.convene_upgrade_summit(force=True, user_pitch=str(args.get("pitch") or args.get("title") or ""), trigger="tool")
+        elif hasattr(conveyor, "run_architect_refill"):
+            res = await conveyor.run_architect_refill(force=True)
+        else:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Summit unavailable."}), summary="summit unavailable")
+        return ToolResult(ok=bool(res.get("ok", True)), output=json.dumps(res, ensure_ascii=True), summary=f"athena summit approved {res.get('stocked', 0)}")
+    if action == "athena_directive":
+        if conveyor is None or not hasattr(conveyor, "add_directive"):
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Athena Chancellery unavailable."}), summary="athena unavailable")
+        dtext = str(args.get("title") or args.get("problem_statement") or "").strip()
+        if not dtext:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Directive text required in title."}), summary="missing directive")
+        entry = conveyor.add_directive(dtext, source="kiri_tool")
+        return ToolResult(ok=True, output=json.dumps({"ok": True, "directive": entry}, ensure_ascii=True), summary="recorded Athena directive")
     if action == "drain":
         if conveyor is None or not hasattr(conveyor, "drain_next_wave"):
             return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "Grand Architect conveyor unavailable."}), summary="conveyor unavailable")

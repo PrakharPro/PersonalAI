@@ -972,6 +972,7 @@ export interface OuroborosOverview {
     rag_chunks?: number;
     rag_files?: number;
     conveyor?: ArchitectConveyorStatus | null;
+    athena?: AthenaStatusSnapshot | null;
   };
 }
 
@@ -982,6 +983,9 @@ export interface ArchitectBlueprintItem {
   status?: "open" | "in_progress" | "blocked" | "resolved" | "dismissed" | string;
   source?: string;
   domain?: "celestia" | "kiri_core" | string;
+  track?: "feature" | "wiring_polish" | "monolith_split" | string;
+  proposer_name?: string;
+  athena_score?: number | null;
   files_in_scope?: string[];
   has_blueprint?: boolean;
   strikes?: number;
@@ -1025,6 +1029,102 @@ export interface ArchitectConveyorStatus {
   last_wave_at?: string | null;
   last_wave_summary?: string;
   pile_items?: ArchitectBlueprintItem[];
+}
+
+export interface AthenaDirective {
+  id: string;
+  text: string;
+  source?: string;
+  created_at?: string;
+}
+
+export interface AthenaSummitPitch {
+  speaker_id: string;
+  speaker_name: string;
+  pitch_dialogue: string;
+  title?: string;
+  track?: "feature" | "wiring_polish" | "monolith_split" | string;
+  verdict: "APPROVED" | "DEFERRED" | "REJECTED" | string;
+  score?: number;
+  athena_response?: string;
+  queued_backlog_id?: number | null;
+  files_in_scope?: string[];
+}
+
+export interface AthenaSummitRecord {
+  id: string;
+  created_at: string;
+  trigger?: string;
+  user_pitch?: string;
+  opening_statement?: string;
+  closing_decree?: string;
+  track_quotas?: Record<string, number>;
+  health_score?: number;
+  approved_count: number;
+  deferred_count: number;
+  rejected_count: number;
+  pitches: AthenaSummitPitch[];
+}
+
+export interface AthenaPRReviewRecord {
+  decision: "APPROVED" | "REQUEST_CHANGES" | string;
+  approved?: boolean;
+  overall_score: number;
+  scores: Record<string, number>;
+  track: string;
+  net_non_test_loc: number;
+  static_passed: boolean;
+  static_violations?: string[];
+  summary: string;
+  blocking_issues?: string[];
+  repair_instructions?: string[];
+  run_id?: number | null;
+  title?: string;
+  slug?: string;
+  reviewer?: string;
+  reviewed_at?: string;
+}
+
+export interface AthenaCodebaseHealth {
+  scanned_at?: string;
+  health_score?: number;
+  total_prod_files?: number;
+  total_prod_loc?: number;
+  monolith_threshold_loc?: number;
+  monolith_count?: number;
+  critical_monolith_count?: number;
+  island_count?: number;
+  monoliths?: Array<{ path: string; loc: number; severity: string; domain: string }>;
+  island_candidates?: Array<{ symbol: string; kind: string; file: string; line: number; reason: string }>;
+  shortcut_collisions?: Array<{ combo: string; files: string[] }>;
+  route_collisions?: Array<{ method: string; path: string; count: number; files: string[] }>;
+}
+
+export interface AthenaStatusSnapshot extends Partial<ArchitectConveyorStatus> {
+  entity_id?: string;
+  name?: string;
+  title?: string;
+  enabled: boolean;
+  auto_summit?: boolean;
+  auto_drain: boolean;
+  auto_drain_active?: boolean;
+  summit_busy?: boolean;
+  drainer_busy?: boolean;
+  max_parallel_per_wave: number;
+  max_frontend_per_wave?: number;
+  min_review_score?: number;
+  track_weights?: Record<string, number>;
+  track_counts?: Record<string, number>;
+  summits_convened_total?: number;
+  blueprints_approved_total?: number;
+  last_summit_at?: string | null;
+  last_summit_summary?: string;
+  latest_summit_summary?: string;
+  directives?: AthenaDirective[];
+  recent_summits?: AthenaSummitRecord[];
+  recent_pr_reviews?: AthenaPRReviewRecord[];
+  avg_pr_review_score?: number | null;
+  codebase_health?: AthenaCodebaseHealth;
 }
 
 // v11 THE HEAVENLY PRINCIPLES, Five Living Shades, Conclave Chronicle & Token Optimizer

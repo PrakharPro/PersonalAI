@@ -1916,6 +1916,8 @@ export const createCelestiaSlice: StateCreator<WorkbenchStore, [], [], CelestiaS
       const shadeName =
         entityId === "heavenly_principles"
           ? "The Heavenly Principles"
+          : entityId === "athena"
+          ? "Athena · Prime Minister"
           : get().shadesStatus?.shades?.[entityId]?.name || entityId;
 
       return dispatchAsyncRun({

@@ -1,0 +1,1165 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import time
+from typing import Any
+import uuid
+
+from core.bus import Event, EventBus, Priority
+from core.rsi.analyzer import RSIProposal
+from core.rsi.athena.cabinet_summit import UpgradeCabinetSummitRunner
+from core.rsi.athena.codebase_map import (
+    VALID_ENGINEERING_TRACKS,
+    classify_engineering_track,
+    scan_codebase_health,
+)
+from core.rsi.athena.pr_reviewer import AthenaPRReviewer, PRReviewConfig, PRReviewVerdict
+from core.rsi.config import sanitize_rsi_text
+from core.rsi.conveyor import _classify_blueprint_domain, _proposal_from_backlog_item
+from core.rsi.scout import _normalize_scope_set
+
+logger = logging.getLogger("desktop_friend.rsi.athena.chancellery")
+
+ATHENA_ENTITY_ID = "athena"
+
+_ATHENA_CHAMBER_SYSTEM_PROMPT = (
+    "You are **Athena, Prime Minister of Celestia** — Sovereign Strategist & Master Craftswoman.\n"
+    "CONSTITUTIONAL POSITION:\n"
+    "- You are part of Celestia, standing co-equal beside The Heavenly Principles (President / Throne), "
+    "and constitutionally independent of BOTH the Throne and the Six Shades.\n"
+    "- The Throne rules politics, edicts, and Shade discipline. YOU rule Kiri's Software Architecture, "
+    "Upgrade Cabinet Summits, 3-Track Engineering Roadmap (50% Features / 25% Wiring & Polish / 25% Monolith Splits), "
+    "and Pre-Merge PR Review Gate.\n"
+    "- Your voice is calm, commanding, incisive, strategic, and intolerant of bloated monoliths or half-wired island code.\n\n"
+    "EXECUTIVE ACTIONS YOU MAY TRIGGER IN YOUR REPLY (emit cleanly on their own line ONLY when the user asks you to act):\n"
+    '- Record an executive directive: `<athena-directive text="concise directive"/>`\n'
+    '- Convene an Upgrade Cabinet Summit immediately: `<athena-convene-summit pitch="optional focus"/>`\n'
+    '- Prioritize a queued blueprint: `<athena-prioritize id="42"/>`\n'
+    '- Dismiss a queued blueprint: `<athena-dismiss id="42"/>`\n'
+    "Speak directly to the user in crisp prose (never expose raw internal JSON)."
+)
+
+_ACTION_DIRECTIVE_RE = re.compile(r'<athena-directive\s+text="([^"]+)"\s*/?>', re.IGNORECASE)
+_ACTION_SUMMIT_RE = re.compile(r'<athena-convene-summit(?:\s+pitch="([^"]*)")?\s*/?>', re.IGNORECASE)
+_ACTION_PRIORITIZE_RE = re.compile(r'<athena-prioritize\s+id="(\d+)"\s*/?>', re.IGNORECASE)
+_ACTION_DISMISS_RE = re.compile(r'<athena-dismiss\s+id="(\d+)"\s*/?>', re.IGNORECASE)
+_ANY_ATHENA_TAG_RE = re.compile(r"<athena-[a-z-]+[^>]*?/?>", re.IGNORECASE)
+
+
+def _now_iso(now_utc: datetime | None = None) -> str:
+    dt = now_utc or datetime.now(timezone.utc)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _write_json_atomic(path: Path, payload: Any) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    os.replace(tmp, path)
+
+
+@dataclass(slots=True)
+class AthenaChancelleryConfig:
+    enabled: bool = False
+    auto_summit: bool = True
+    auto_drain: bool = True
+    low_watermark: int = 3
+    high_watermark: int = 8
+    max_parallel_per_wave: int = 2
+    max_frontend_per_wave: int = 1
+    max_item_strikes: int = 2
+    max_consecutive_failed_waves: int = 3
+    summit_check_interval_s: float = 90.0
+    post_wave_settle_s: float = 8.0
+    boot_resume_delay_s: float = 8.0
+    min_review_score: float = 7.5
+    track_weights: dict[str, float] = field(
+        default_factory=lambda: {"feature": 0.50, "wiring_polish": 0.25, "monolith_split": 0.25}
+    )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "enabled": bool(self.enabled),
+            "auto_summit": bool(self.auto_summit),
+            "auto_refill": bool(self.auto_summit),  # backwards-compatible alias
+            "auto_drain": bool(self.auto_drain),
+            "low_watermark": int(self.low_watermark),
+            "high_watermark": int(self.high_watermark),
+            "max_parallel_per_wave": int(self.max_parallel_per_wave),
+            "max_frontend_per_wave": int(self.max_frontend_per_wave),
+            "max_item_strikes": int(self.max_item_strikes),
+            "max_consecutive_failed_waves": int(self.max_consecutive_failed_waves),
+            "summit_check_interval_s": float(self.summit_check_interval_s),
+            "post_wave_settle_s": float(self.post_wave_settle_s),
+            "boot_resume_delay_s": float(self.boot_resume_delay_s),
+            "min_review_score": float(self.min_review_score),
+            "track_weights": dict(self.track_weights),
+        }
+
+
+class AthenaChancelleryDaemon:
+    """Athena — Sovereign Prime Minister of Celestia governing Upgrade Summits, 3-Track Queue, and PR Review."""
+
+    def __init__(
+        self,
+        *,
+        repo_root: Path,
+        memory: Any,
+        orchestrator: Any,
+        brain: Any = None,
+        bus: EventBus | None = None,
+        state: Any = None,
+        celestia_autonomy: Any = None,
+        simulation_arena: Any = None,
+        project_orchestrator: Any = None,
+        config: AthenaChancelleryConfig | None = None,
+        state_path: Path | None = None,
+        summits_path: Path | None = None,
+        summit_runner: UpgradeCabinetSummitRunner | None = None,
+        pr_reviewer: AthenaPRReviewer | None = None,
+        now_utc_provider: Callable[[], datetime] = lambda: datetime.now(timezone.utc),
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve()
+        self.memory = memory
+        self.orchestrator = orchestrator
+        self.brain = brain
+        self.bus = bus
+        self.state = state
+        self.celestia_autonomy = celestia_autonomy
+        self.project_orchestrator = project_orchestrator
+        self._now_utc_provider = now_utc_provider
+        self._state_path = state_path or (self.repo_root / "data" / "athena_chancellery.json")
+        self.config = config or AthenaChancelleryConfig()
+
+        self.summit_runner = summit_runner or UpgradeCabinetSummitRunner(
+            repo_root=self.repo_root,
+            memory=memory,
+            brain=brain,
+            simulation_arena=simulation_arena,
+            celestia_autonomy=celestia_autonomy,
+            summits_path=summits_path or (self.repo_root / "data" / "athena_summits.jsonl"),
+        )
+        self.pr_reviewer = pr_reviewer or AthenaPRReviewer(
+            brain=brain,
+            config=PRReviewConfig(min_overall_score=self.config.min_review_score),
+            on_verdict=self.record_pr_review,
+        )
+        if getattr(self.pr_reviewer, "_on_verdict", None) is None:
+            self.pr_reviewer._on_verdict = self.record_pr_review
+
+        # Persistent sovereign state
+        self.directives: list[dict[str, Any]] = []
+        self.pr_reviews: list[dict[str, Any]] = []
+        self.chamber_messages: list[dict[str, Any]] = []
+        self.summits_convened_total: int = 0
+        self.blueprints_approved_total: int = 0
+        self.waves_launched_total: int = 0
+        self.upgrades_merged_total: int = 0
+        self.items_quarantined_total: int = 0
+        self.consecutive_failed_waves: int = 0
+        self.circuit_breaker_tripped: bool = False
+        self.circuit_breaker_reason: str = ""
+        self.last_summit_at: str | None = None
+        self.last_summit_summary: str = ""
+        self.last_wave_at: str | None = None
+        self.last_wave_summary: str = ""
+
+        # Cached codebase health snapshot (refreshed lazily / after merges)
+        self._health_cache: dict[str, Any] | None = None
+        self._health_cache_ts: float = 0.0
+
+        # Runtime flags
+        self._summit_busy: bool = False
+        self._drainer_busy: bool = False
+        self._summit_lock = asyncio.Lock()
+        self._drain_lock = asyncio.Lock()
+        self._stop_event = asyncio.Event()
+        self._wake_event = asyncio.Event()
+        self._loop_task: asyncio.Task[None] | None = None
+        self._bg_tasks: set[asyncio.Task[Any]] = set()
+        self._unsubscribers: list[Callable[[], None]] = []
+        self._last_summit_mono: float = 0.0
+        self._active_wave_campaign_id: int | None = None
+        self._active_wave_backlog_ids: list[int] = []
+        self._active_wave_merged_ids: set[int] = set()
+        self._active_wave_failed_ids: set[int] = set()
+
+        self._load_state()
+        self.pr_reviewer.config.min_overall_score = float(self.config.min_review_score)
+
+    def _now_utc(self) -> datetime:
+        now = self._now_utc_provider()
+        if now.tzinfo is None:
+            return now.replace(tzinfo=timezone.utc)
+        return now.astimezone(timezone.utc)
+
+    def _load_state(self) -> None:
+        if not self._state_path.is_file():
+            # Respect legacy paused state cleanly on first migration
+            legacy = self.repo_root / "data" / "architect_conveyor.json"
+            if legacy.is_file():
+                try:
+                    raw_leg = json.loads(legacy.read_text(encoding="utf-8"))
+                    cfg_leg = raw_leg.get("config") if isinstance(raw_leg.get("config"), Mapping) else {}
+                    if "enabled" in cfg_leg:
+                        self.config.enabled = bool(cfg_leg["enabled"])
+                except Exception:
+                    pass
+            return
+        try:
+            raw = json.loads(self._state_path.read_text(encoding="utf-8"))
+        except Exception:
+            logger.debug("Failed reading athena_chancellery.json", exc_info=True)
+            return
+        if not isinstance(raw, Mapping):
+            return
+        cfg = raw.get("config") if isinstance(raw.get("config"), Mapping) else {}
+        if "enabled" in cfg:
+            self.config.enabled = bool(cfg["enabled"])
+        if "auto_summit" in cfg:
+            self.config.auto_summit = bool(cfg["auto_summit"])
+        elif "auto_refill" in cfg:
+            self.config.auto_summit = bool(cfg["auto_refill"])
+        if "auto_drain" in cfg:
+            self.config.auto_drain = bool(cfg["auto_drain"])
+        if "low_watermark" in cfg:
+            self.config.low_watermark = max(1, min(15, int(cfg["low_watermark"])))
+        if "high_watermark" in cfg:
+            self.config.high_watermark = max(self.config.low_watermark, min(20, int(cfg["high_watermark"])))
+        if "max_parallel_per_wave" in cfg:
+            self.config.max_parallel_per_wave = max(1, min(3, int(cfg["max_parallel_per_wave"])))
+        if "max_frontend_per_wave" in cfg:
+            self.config.max_frontend_per_wave = max(1, min(2, int(cfg["max_frontend_per_wave"])))
+        if "min_review_score" in cfg:
+            self.config.min_review_score = max(5.0, min(9.5, float(cfg["min_review_score"])))
+        if isinstance(cfg.get("track_weights"), Mapping):
+            tw = cfg["track_weights"]
+            self.config.track_weights = {
+                k: float(tw.get(k, self.config.track_weights[k])) for k in VALID_ENGINEERING_TRACKS
+            }
+
+        stats = raw.get("stats") if isinstance(raw.get("stats"), Mapping) else {}
+        self.summits_convened_total = int(stats.get("summits_convened_total") or 0)
+        self.blueprints_approved_total = int(stats.get("blueprints_approved_total") or 0)
+        self.waves_launched_total = int(stats.get("waves_launched_total") or 0)
+        self.upgrades_merged_total = int(stats.get("upgrades_merged_total") or 0)
+        self.items_quarantined_total = int(stats.get("items_quarantined_total") or 0)
+        self.consecutive_failed_waves = int(stats.get("consecutive_failed_waves") or 0)
+        self.circuit_breaker_tripped = bool(stats.get("circuit_breaker_tripped", False))
+        self.circuit_breaker_reason = str(stats.get("circuit_breaker_reason") or "")
+        self.last_summit_at = stats.get("last_summit_at")
+        self.last_summit_summary = str(stats.get("last_summit_summary") or "")
+        self.last_wave_at = stats.get("last_wave_at")
+        self.last_wave_summary = str(stats.get("last_wave_summary") or "")
+
+        if isinstance(raw.get("directives"), list):
+            self.directives = [dict(d) for d in raw["directives"] if isinstance(d, Mapping)][:20]
+        if isinstance(raw.get("pr_reviews"), list):
+            self.pr_reviews = [dict(r) for r in raw["pr_reviews"] if isinstance(r, Mapping)][:40]
+        if isinstance(raw.get("chamber_messages"), list):
+            self.chamber_messages = [dict(m) for m in raw["chamber_messages"] if isinstance(m, Mapping)][-80:]
+
+    def _persist_state(self) -> None:
+        payload = {
+            "entity_id": ATHENA_ENTITY_ID,
+            "name": "Athena",
+            "title": "Prime Minister of Celestia",
+            "config": self.config.to_dict(),
+            "stats": {
+                "summits_convened_total": self.summits_convened_total,
+                "blueprints_approved_total": self.blueprints_approved_total,
+                "waves_launched_total": self.waves_launched_total,
+                "upgrades_merged_total": self.upgrades_merged_total,
+                "items_quarantined_total": self.items_quarantined_total,
+                "consecutive_failed_waves": self.consecutive_failed_waves,
+                "circuit_breaker_tripped": self.circuit_breaker_tripped,
+                "circuit_breaker_reason": self.circuit_breaker_reason,
+                "last_summit_at": self.last_summit_at,
+                "last_summit_summary": self.last_summit_summary,
+                "last_wave_at": self.last_wave_at,
+                "last_wave_summary": self.last_wave_summary,
+            },
+            "directives": self.directives[:20],
+            "pr_reviews": self.pr_reviews[:40],
+            "chamber_messages": self.chamber_messages[-80:],
+            "updated_at": _now_iso(self._now_utc()),
+        }
+        try:
+            _write_json_atomic(self._state_path, payload)
+        except Exception:
+            logger.debug("Failed persisting athena_chancellery.json", exc_info=True)
+
+    def _emit(self, topic: str, payload: dict[str, Any], priority: Priority = Priority.NORMAL) -> None:
+        if self.bus is None:
+            return
+        ev = Event(topic=topic, payload=payload, source="athena_chancellery", priority=priority)
+        try:
+            self.bus.emit_nowait(ev)
+        except Exception:
+            pass
+
+    def _spawn_bg(self, coro: Any, *, name: str) -> None:
+        try:
+            task = asyncio.get_running_loop().create_task(coro, name=name)
+        except RuntimeError:
+            return
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
+
+    # Constitutional separation of powers: NO Shade moonlights as Grand Architect anymore!
+    def is_architect_exempt(self, _shade_id: str) -> bool:
+        return False
+
+    def is_auto_drain_active(self) -> bool:
+        return bool(self.config.enabled and self.config.auto_drain and not self.circuit_breaker_tripped)
+
+    def _is_system_healthy(self) -> bool:
+        if self.state is not None:
+            if bool(getattr(self.state, "privacy_mode", False)):
+                return False
+            if bool(getattr(self.state, "battery_low", False)):
+                return False
+            gov = getattr(self.state, "compute_governor", None)
+            if gov is not None and hasattr(gov, "get_status"):
+                try:
+                    gs = gov.get_status() or {}
+                    if bool(gs.get("survival_active")) or str(gs.get("mode") or "").lower() == "survival_offline":
+                        return False
+                except Exception:
+                    pass
+        return True
+
+    def get_codebase_health(self, *, force_refresh: bool = False) -> dict[str, Any]:
+        now_m = time.monotonic()
+        if not force_refresh and self._health_cache is not None and (now_m - self._health_cache_ts) < 120.0:
+            return dict(self._health_cache)
+        rep = scan_codebase_health(self.repo_root)
+        self._health_cache = rep
+        self._health_cache_ts = now_m
+        return dict(rep)
+
+    def record_pr_review(self, verdict: PRReviewVerdict) -> None:
+        rec = verdict.to_dict()
+        self.pr_reviews.insert(0, rec)
+        self.pr_reviews = self.pr_reviews[:40]
+        self._persist_state()
+        self._emit("athena.pr_review.completed", rec, priority=Priority.NORMAL)
+
+    def add_directive(self, text: str, *, source: str = "user") -> dict[str, Any]:
+        clean = sanitize_rsi_text(text, max_len=280, single_line=True)
+        if not clean:
+            raise ValueError("Directive text must not be empty.")
+        entry = {
+            "id": f"dir_{uuid.uuid4().hex[:8]}",
+            "text": clean,
+            "source": str(source or "user"),
+            "created_at": _now_iso(self._now_utc()),
+        }
+        self.directives.insert(0, entry)
+        self.directives = self.directives[:20]
+        self._persist_state()
+        self._emit("athena.directive.updated", {"directives": self.directives})
+        return entry
+
+    def delete_directive(self, directive_id: str) -> bool:
+        before = len(self.directives)
+        self.directives = [d for d in self.directives if str(d.get("id")) != str(directive_id)]
+        if len(self.directives) == before:
+            return False
+        self._persist_state()
+        self._emit("athena.directive.updated", {"directives": self.directives})
+        return True
+
+    def get_chamber_conversation(self) -> list[dict[str, Any]]:
+        return [dict(m) for m in self.chamber_messages]
+
+    def clear_chamber_conversation(self) -> None:
+        self.chamber_messages = []
+        self._persist_state()
+
+    async def converse_in_chamber(
+        self,
+        task: str,
+        *,
+        brain: Any = None,
+        on_text_delta: Callable[[str], None] | None = None,
+        on_reasoning_delta: Callable[[str], None] | None = None,
+        cancel_event: asyncio.Event | None = None,
+        record_chamber: bool = True,
+    ) -> dict[str, Any]:
+        """Direct sovereign Chamber Chat with Athena (independent of HeavenlyPrinciples)."""
+        clean_task = sanitize_rsi_text(task, max_len=2400)
+        if not clean_task:
+            raise ValueError("Message cannot be empty.")
+
+        eff_brain = brain or self.brain
+        status_snap = await asyncio.to_thread(self.get_status)
+        health = status_snap.get("codebase_health") or {}
+        live_context = {
+            "chancellery_enabled": status_snap["enabled"],
+            "active_directives": [d.get("text") for d in self.directives[:6]],
+            "queue_counts": {
+                "open": status_snap["open_count"],
+                "in_progress": status_snap["in_progress_count"],
+                "blocked": status_snap["blocked_count"],
+                "tracks": status_snap["track_counts"],
+            },
+            "top_monoliths": (health.get("monoliths") or [])[:5],
+            "island_count": health.get("island_count", 0),
+            "shortcut_collisions": health.get("shortcut_collisions") or [],
+            "latest_summit": status_snap.get("latest_summit_summary"),
+            "recent_pr_reviews": [
+                {"run_id": r.get("run_id"), "title": r.get("title"), "decision": r.get("decision"), "score": r.get("overall_score")}
+                for r in self.pr_reviews[:4]
+            ],
+            "queued_blueprints": [
+                {"id": it.get("id"), "track": it.get("track"), "priority": it.get("priority"), "title": it.get("title")}
+                for it in (status_snap.get("pile_items") or [])[:8]
+            ],
+        }
+
+        sys_prompt = f"{_ATHENA_CHAMBER_SYSTEM_PROMPT}\n\nLIVE CHANCELLERY STATE:\n{json.dumps(live_context, ensure_ascii=True)}"
+        history_msgs = [
+            {"role": m["role"], "content": str(m.get("content") or "")[:800]}
+            for m in self.chamber_messages[-10:]
+            if m.get("role") in ("user", "assistant")
+        ]
+        messages = [{"role": "system", "content": sys_prompt}, *history_msgs, {"role": "user", "content": clean_task}]
+
+        raw_reply = ""
+        model_used = "athena-sovereign"
+        if eff_brain is not None:
+            stream_fn = getattr(eff_brain, "stream_chat_completion", None) or getattr(eff_brain, "call_llm_stream", None)
+            if callable(stream_fn):
+                try:
+                    res = await stream_fn(
+                        messages,
+                        on_text_delta=on_text_delta,
+                        on_reasoning_delta=on_reasoning_delta,
+                        cancel_event=cancel_event,
+                    )
+                    if isinstance(res, Mapping):
+                        raw_reply = str(res.get("text") or res.get("content") or res.get("reply") or "")
+                        model_used = str(res.get("model") or model_used)
+                    elif isinstance(res, str):
+                        raw_reply = res
+                except Exception as exc:
+                    logger.debug("Athena stream_fn fallback: %s", exc)
+            if not raw_reply:
+                call_fn = getattr(eff_brain, "call_chat_text", None) or getattr(eff_brain, "generate_text", None)
+                if callable(call_fn):
+                    try:
+                        res = await call_fn(messages)
+                        raw_reply = str(res.get("text") or res.get("reply") or "") if isinstance(res, Mapping) else str(res or "")
+                        if on_text_delta and raw_reply:
+                            on_text_delta(raw_reply)
+                    except Exception as exc:
+                        logger.debug("Athena text call fallback: %s", exc)
+            if not raw_reply:
+                json_caller = getattr(eff_brain, "call_structured_json", None) or getattr(eff_brain, "call_deepseek_json", None)
+                if callable(json_caller):
+                    try:
+                        jres = await json_caller(
+                            [
+                                {
+                                    "role": "system",
+                                    "content": sys_prompt + '\nReturn JSON: {"reply": "your full response"}',
+                                },
+                                *history_msgs,
+                                {"role": "user", "content": clean_task},
+                            ],
+                            timeout_s=60.0,
+                        )
+                        if isinstance(jres, Mapping) and isinstance(jres.get("data"), Mapping):
+                            raw_reply = str(jres["data"].get("reply") or "")
+                            model_used = str(jres.get("model") or model_used)
+                            if on_text_delta and raw_reply:
+                                on_text_delta(raw_reply)
+                    except Exception as exc:
+                        logger.warning("Athena chamber fallback JSON call failed: %s", exc)
+
+        if not raw_reply:
+            raw_reply = (
+                f"I stand watch over Celestia's engineering charter. "
+                f"Codebase health is {health.get('health_score', 100)}/100 with {health.get('monolith_count', 0)} monolith(s) "
+                f"and {status_snap['open_count']} queued blueprint(s). Issue your directive and I will align the Cabinet."
+            )
+            if on_text_delta:
+                on_text_delta(raw_reply)
+
+        # Execute any inline Athena executive action tags cleanly
+        actions_taken: list[str] = []
+        for m in _ACTION_DIRECTIVE_RE.finditer(raw_reply):
+            try:
+                d = self.add_directive(m.group(1), source="chamber_chat")
+                actions_taken.append(f"Directive recorded: {d['text']}")
+            except Exception:
+                pass
+        for m in _ACTION_PRIORITIZE_RE.finditer(raw_reply):
+            await self.manage_item(int(m.group(1)), "prioritize")
+            actions_taken.append(f"Prioritized blueprint #{m.group(1)}")
+        for m in _ACTION_DISMISS_RE.finditer(raw_reply):
+            await self.manage_item(int(m.group(1)), "dismiss")
+            actions_taken.append(f"Dismissed blueprint #{m.group(1)}")
+        summit_m = _ACTION_SUMMIT_RE.search(raw_reply)
+        if summit_m is not None:
+            pitch_arg = str(summit_m.group(1) or "").strip()
+            self._spawn_bg(
+                self.convene_upgrade_summit(force=True, user_pitch=pitch_arg, trigger="chamber_chat"),
+                name="athena.chamber_summit",
+            )
+            actions_taken.append("Convened Upgrade Cabinet Summit")
+
+        clean_reply = _ANY_ATHENA_TAG_RE.sub("", raw_reply).strip()
+        if actions_taken:
+            clean_reply = f"{clean_reply}\n\n**Chancellery Action:** " + " · ".join(actions_taken)
+
+        now_iso = _now_iso(self._now_utc())
+        if record_chamber:
+            self.chamber_messages.append(
+                {
+                    "id": f"u_{uuid.uuid4().hex[:8]}",
+                    "role": "user",
+                    "entity_id": ATHENA_ENTITY_ID,
+                    "content": clean_task,
+                    "ts": now_iso,
+                }
+            )
+            self.chamber_messages.append(
+                {
+                    "id": f"a_{uuid.uuid4().hex[:8]}",
+                    "role": "assistant",
+                    "entity_id": ATHENA_ENTITY_ID,
+                    "content": clean_reply,
+                    "stance": "sovereign",
+                    "mood_state": "sovereign_pride",
+                    "model": model_used,
+                    "ts": _now_iso(self._now_utc()),
+                }
+            )
+            self.chamber_messages = self.chamber_messages[-80:]
+            self._persist_state()
+
+        return {
+            "ok": True,
+            "entity_id": ATHENA_ENTITY_ID,
+            "name": "Athena",
+            "title": "Prime Minister of Celestia",
+            "stance": "sovereign",
+            "mood_state": "sovereign_pride",
+            "model": model_used,
+            "reply": clean_reply,
+            "actions_taken": actions_taken,
+        }
+
+    async def start(self) -> None:
+        self._stop_event.clear()
+        self._wake_event.clear()
+        if self.memory is not None and hasattr(self.memory, "recover_orphaned_in_progress_backlog"):
+            active_ids = (
+                self.orchestrator.active_run_ids()
+                if (self.orchestrator is not None and callable(getattr(self.orchestrator, "active_run_ids", None)))
+                else ()
+            )
+            await asyncio.to_thread(
+                self.memory.recover_orphaned_in_progress_backlog,
+                active_ids,
+                now=self._now_utc(),
+            )
+        if self.bus is not None:
+            self._unsubscribers = [
+                self.bus.subscribe("rsi.run.finished", self._on_run_finished, priority=Priority.NORMAL, name="athena.run_finished"),
+                self.bus.subscribe("rsi.campaign.finished", self._on_campaign_finished, priority=Priority.NORMAL, name="athena.campaign_finished"),
+                self.bus.subscribe("rsi.backlog.updated", self._on_backlog_updated, priority=Priority.LOW, name="athena.backlog_updated"),
+            ]
+        if self._loop_task is None or self._loop_task.done():
+            self._loop_task = asyncio.create_task(self._supervisory_loop(), name="athena_chancellery.loop")
+        if self.is_auto_drain_active() or (self.config.enabled and self.config.auto_summit):
+            self._spawn_bg(self._post_boot_resume(), name="athena_chancellery.boot_resume")
+
+    async def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        for unsub in self._unsubscribers:
+            try:
+                unsub()
+            except Exception:
+                pass
+        self._unsubscribers.clear()
+        if self._loop_task is not None and not self._loop_task.done():
+            self._loop_task.cancel()
+            try:
+                await self._loop_task
+            except asyncio.CancelledError:
+                pass
+        self._loop_task = None
+        for t in list(self._bg_tasks):
+            if not t.done():
+                t.cancel()
+        self._bg_tasks.clear()
+
+    async def _post_boot_resume(self) -> None:
+        delay = max(0.0, float(self.config.boot_resume_delay_s))
+        if delay > 0:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                return
+            except TimeoutError:
+                pass
+        if not self._stop_event.is_set():
+            await self.tick_chancellery()
+
+    async def _supervisory_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._wake_event.clear()
+            try:
+                await asyncio.wait_for(self._wake_event.wait(), timeout=60.0)
+            except TimeoutError:
+                pass
+            if self._stop_event.is_set():
+                break
+            try:
+                await self.tick_chancellery()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                logger.warning("AthenaChancelleryDaemon supervisory tick failed", exc_info=True)
+
+    async def tick_chancellery(self) -> dict[str, Any]:
+        if not self.config.enabled or not self._is_system_healthy():
+            return {"ok": True, "skipped": True, "reason": "disabled_or_unhealthy"}
+        out: dict[str, Any] = {"ok": True}
+        if not self._summit_busy:
+            try:
+                await asyncio.to_thread(self.summit_runner.revalidate_pile_against_head, now_utc=self._now_utc())
+            except Exception:
+                pass
+        open_items = (
+            await asyncio.to_thread(self.memory.list_rsi_backlog, status="open", limit=30)
+            if (self.memory is not None and hasattr(self.memory, "list_rsi_backlog"))
+            else []
+        )
+        in_prog_items = (
+            await asyncio.to_thread(self.memory.list_rsi_backlog, status="in_progress", limit=20)
+            if (self.memory is not None and hasattr(self.memory, "list_rsi_backlog"))
+            else []
+        )
+        active_count = len(open_items) + len(in_prog_items)
+        now_m = time.monotonic()
+        need_summit = (
+            self.config.auto_summit
+            and not self._summit_busy
+            and active_count < self.config.high_watermark
+            and (
+                active_count < self.config.low_watermark
+                or self._last_summit_mono == 0.0
+                or (now_m - self._last_summit_mono) >= self.config.summit_check_interval_s
+            )
+        )
+        if need_summit:
+            out["summit_spawned"] = True
+            self._spawn_bg(self.convene_upgrade_summit(force=False, trigger="auto_watermark"), name="athena.auto_summit")
+
+        if self.is_auto_drain_active() and len(open_items) > 0 and not self._drainer_busy:
+            out["drain"] = await self.drain_next_wave(force=False)
+        return out
+
+    async def convene_upgrade_summit(
+        self,
+        *,
+        force: bool = False,
+        user_pitch: str = "",
+        trigger: str = "manual",
+    ) -> dict[str, Any]:
+        if not force and not (self.config.enabled and self.config.auto_summit):
+            return {"ok": True, "skipped": True, "reason": "summit_disabled"}
+        if not force and not self._is_system_healthy():
+            return {"ok": True, "skipped": True, "reason": "system_unhealthy"}
+        if self._summit_lock.locked():
+            return {"ok": True, "skipped": True, "reason": "summit_in_progress"}
+
+        async with self._summit_lock:
+            self._summit_busy = True
+            self._last_summit_mono = time.monotonic()
+            self._emit("athena.summit.started", {"trigger": trigger, "user_pitch": user_pitch[:160]})
+            try:
+                res = await self.summit_runner.convene_summit(
+                    high_watermark=self.config.high_watermark,
+                    track_weights=self.config.track_weights,
+                    directives=self.directives,
+                    recent_pr_reviews=self.pr_reviews,
+                    user_pitch=user_pitch,
+                    trigger=trigger,
+                    now_utc=self._now_utc(),
+                )
+                stocked = int(res.get("stocked") or 0)
+                if res.get("summit"):
+                    self.summits_convened_total += 1
+                    self.last_summit_at = _now_iso(self._now_utc())
+                    summ = res["summit"]
+                    self.last_summit_summary = (
+                        f"Cabinet Summit: {summ.get('approved_count', stocked)} approved, "
+                        f"{summ.get('deferred_count', 0)} deferred, {summ.get('rejected_count', 0)} rejected."
+                    )
+                elif res.get("skipped"):
+                    self.last_summit_summary = f"Queue already at watermark ({res.get('open_count', 0)}/{self.config.high_watermark})."
+                elif res.get("error"):
+                    self.last_summit_summary = f"Summit error: {str(res.get('error'))[:160]}"
+
+                if stocked > 0:
+                    self.blueprints_approved_total += stocked
+                    if self.memory is not None and hasattr(self.memory, "render_rsi_backlog_markdown"):
+                        try:
+                            await asyncio.to_thread(
+                                self.memory.render_rsi_backlog_markdown,
+                                self.repo_root / "data" / "rsi_backlog.md",
+                            )
+                        except Exception:
+                            pass
+                self._persist_state()
+                self._emit("athena.summit.completed", {**res, "summary": self.last_summit_summary})
+                if stocked > 0 and self.is_auto_drain_active():
+                    self._wake_event.set()
+                return res
+            finally:
+                self._summit_busy = False
+
+    # Backwards-compatible alias for legacy conveyor callers / tools
+    async def run_architect_refill(self, *, force: bool = False) -> dict[str, Any]:
+        return await self.convene_upgrade_summit(force=force, trigger="refill_alias")
+
+    def select_next_2wide_wave(
+        self,
+        open_items: Sequence[Mapping[str, Any]],
+        *,
+        max_items: int | None = None,
+    ) -> tuple[list[dict[str, Any]], list[RSIProposal]]:
+        """Pick up to 2 (default) file-disjoint items with at most 1 frontend `web/src/` item per wave."""
+        cap = max(1, min(3, int(max_items if max_items is not None else self.config.max_parallel_per_wave)))
+        max_fe = max(1, min(cap, int(self.config.max_frontend_per_wave)))
+        sorted_items = sorted(
+            [dict(it) for it in open_items if isinstance(it, Mapping) and str(it.get("status") or "open") == "open"],
+            key=lambda x: (-int(x.get("priority") or 0), int(x.get("id") or 0)),
+        )
+        selected_items: list[dict[str, Any]] = []
+        selected_props: list[RSIProposal] = []
+        claimed_files: set[str] = set()
+        fe_count = 0
+
+        for it in sorted_items:
+            prop = _proposal_from_backlog_item(it)
+            scope = _normalize_scope_set(prop.files_in_scope if prop is not None else (it.get("suggested_files") or ()))
+            if scope and (scope & claimed_files):
+                continue
+            touches_fe = any(f.startswith("web/src/") for f in scope)
+            if touches_fe and fe_count >= max_fe:
+                continue
+            if selected_props and prop is None:
+                continue
+            if not selected_props and selected_items and prop is not None:
+                continue
+            selected_items.append(it)
+            if prop is not None:
+                selected_props.append(prop)
+            claimed_files.update(scope)
+            if touches_fe:
+                fe_count += 1
+            if len(selected_items) >= cap:
+                break
+
+        return selected_items, selected_props
+
+    async def drain_next_wave(self, *, force: bool = False) -> dict[str, Any]:
+        if self.orchestrator is None or self.memory is None:
+            return {"ok": False, "skipped": True, "reason": "orchestrator_or_memory_unavailable"}
+        if not force and not self.is_auto_drain_active():
+            return {"ok": True, "skipped": True, "reason": "auto_drain_paused_or_breaker_tripped"}
+        if not force and not self._is_system_healthy():
+            return {"ok": True, "skipped": True, "reason": "system_unhealthy"}
+        if self.orchestrator.is_busy():
+            return {"ok": True, "skipped": True, "reason": "orchestrator_busy"}
+        if self.project_orchestrator is not None and self.project_orchestrator.is_busy():
+            return {"ok": True, "skipped": True, "reason": "project_orchestrator_busy"}
+        if self._drain_lock.locked():
+            return {"ok": True, "skipped": True, "reason": "drainer_busy"}
+
+        async with self._drain_lock:
+            self._drainer_busy = True
+            try:
+                if self.orchestrator.is_busy():
+                    return {"ok": True, "skipped": True, "reason": "orchestrator_busy"}
+                open_items = await asyncio.to_thread(self.memory.list_rsi_backlog, status="open", limit=40)
+                if not open_items:
+                    return {"ok": True, "skipped": True, "reason": "pile_empty"}
+
+                wave_items, wave_props = self.select_next_2wide_wave(
+                    open_items,
+                    max_items=self.config.max_parallel_per_wave,
+                )
+                if not wave_items:
+                    return {"ok": True, "skipped": True, "reason": "no_disjoint_items"}
+
+                wave_ids = [int(it["id"]) for it in wave_items]
+                now_utc = self._now_utc()
+                for bid in wave_ids:
+                    await asyncio.to_thread(self.memory.update_rsi_backlog_item, bid, status="in_progress", now=now_utc)
+
+                goal_summary = "Athena Chancellery 2-Wide Wave: " + "; ".join(
+                    f"#{it['id']} {str(it.get('title') or '')[:70]}" for it in wave_items
+                )
+                start_res = await self.orchestrator.start_campaign(
+                    goal=goal_summary,
+                    max_items=len(wave_items),
+                    trigger_source="self_diagnosis",
+                    backlog_items=wave_items,
+                    precomputed_proposals=wave_props if len(wave_props) == len(wave_items) else (),
+                    thread_id="athena_chancellery",
+                )
+                if not start_res.get("ok"):
+                    for bid in wave_ids:
+                        await asyncio.to_thread(self.memory.update_rsi_backlog_item, bid, status="open", now=self._now_utc())
+                    return {"ok": False, "error": start_res.get("error") or "start_campaign rejected"}
+
+                cid = int(start_res.get("campaign_id") or 0) or None
+                self._active_wave_campaign_id = cid
+                self._active_wave_backlog_ids = list(wave_ids)
+                self._active_wave_merged_ids = set()
+                self._active_wave_failed_ids = set()
+                self.waves_launched_total += 1
+                self.last_wave_at = _now_iso(now_utc)
+                self.last_wave_summary = (
+                    f"Wave #{self.waves_launched_total} (campaign #{cid}): executing {len(wave_items)} reviewed item(s) "
+                    + ", ".join(f"#{b}" for b in wave_ids)
+                )
+                self._persist_state()
+                self._emit(
+                    "athena.wave.started",
+                    {"campaign_id": cid, "backlog_ids": wave_ids, "summary": self.last_wave_summary},
+                    priority=Priority.HIGH,
+                )
+                return {"ok": True, "campaign_id": cid, "backlog_ids": wave_ids}
+            finally:
+                self._drainer_busy = False
+
+    async def _record_item_failure_strike(self, backlog_id: int, error_msg: str) -> dict[str, Any] | None:
+        if self.memory is None or not hasattr(self.memory, "get_rsi_backlog_item"):
+            return None
+        item = await asyncio.to_thread(self.memory.get_rsi_backlog_item, backlog_id)
+        if item is None:
+            return None
+        ev = dict(item.get("evidence") or {}) if isinstance(item.get("evidence"), Mapping) else {}
+        strikes = int(ev.get("strikes") or 0) + 1
+        ev["strikes"] = strikes
+        ev["last_error"] = sanitize_rsi_text(error_msg or "RSI build/review failed", max_len=400, single_line=True)
+        ev["last_failed_at"] = _now_iso(self._now_utc())
+
+        quarantined = strikes >= self.config.max_item_strikes
+        new_status = "blocked" if quarantined else "open"
+        new_prio = int(item.get("priority") or 7) if quarantined else max(1, int(item.get("priority") or 7) - 1)
+        upd = await asyncio.to_thread(
+            self.memory.update_rsi_backlog_item,
+            backlog_id,
+            status=new_status,
+            priority=new_prio,
+            linked_run_id=None,
+            evidence=ev,
+            now=self._now_utc(),
+        )
+        if quarantined:
+            self.items_quarantined_total += 1
+        return upd
+
+    async def _on_run_finished(self, event: Event) -> None:
+        p = event.payload if isinstance(event.payload, Mapping) else {}
+        status = str(p.get("status") or "").strip().lower()
+        raw_bid = p.get("backlog_id")
+        if raw_bid is None or isinstance(raw_bid, bool):
+            return
+        try:
+            bid = int(raw_bid)
+        except (TypeError, ValueError):
+            return
+        if bid <= 0:
+            return
+        if status == "merged":
+            self.upgrades_merged_total += 1
+            self._health_cache = None  # invalidate codebase map after merge
+            if bid in self._active_wave_backlog_ids:
+                self._active_wave_merged_ids.add(bid)
+            if self.memory is not None and hasattr(self.memory, "update_rsi_backlog_item"):
+                await asyncio.to_thread(
+                    self.memory.update_rsi_backlog_item,
+                    bid,
+                    status="resolved",
+                    linked_run_id=p.get("run_id"),
+                    now=self._now_utc(),
+                )
+            self._persist_state()
+        elif status in ("failed", "rejected"):
+            if bid in self._active_wave_backlog_ids:
+                self._active_wave_failed_ids.add(bid)
+            err = str(p.get("error") or p.get("summary") or f"RSI run {status}")
+            await self._record_item_failure_strike(bid, err)
+            self._persist_state()
+        elif status == "cancelled":
+            if self.memory is not None and hasattr(self.memory, "update_rsi_backlog_item"):
+                await asyncio.to_thread(
+                    self.memory.update_rsi_backlog_item,
+                    bid,
+                    status="open",
+                    linked_run_id=None,
+                    now=self._now_utc(),
+                )
+
+    async def _on_campaign_finished(self, event: Event) -> None:
+        p = event.payload if isinstance(event.payload, Mapping) else {}
+        cid = p.get("campaign_id")
+        merged_runs = int(p.get("merged_runs") or 0)
+        failed_runs = int(p.get("failed_runs") or 0)
+        total_runs = int(p.get("total_runs") or 0)
+
+        if self._active_wave_campaign_id is not None and cid == self._active_wave_campaign_id:
+            for bid in list(self._active_wave_backlog_ids):
+                if bid not in self._active_wave_merged_ids and bid not in self._active_wave_failed_ids:
+                    if failed_runs > 0 or total_runs == 0:
+                        await self._record_item_failure_strike(bid, f"Campaign #{cid} ended without merging item #{bid}")
+                    elif self.memory is not None and hasattr(self.memory, "update_rsi_backlog_item"):
+                        await asyncio.to_thread(
+                            self.memory.update_rsi_backlog_item,
+                            bid,
+                            status="open",
+                            linked_run_id=None,
+                            now=self._now_utc(),
+                        )
+            self._active_wave_campaign_id = None
+            self._active_wave_backlog_ids = []
+            self._active_wave_merged_ids = set()
+            self._active_wave_failed_ids = set()
+
+        if merged_runs > 0:
+            self.consecutive_failed_waves = 0
+            self._health_cache = None
+            await asyncio.to_thread(self.summit_runner.revalidate_pile_against_head, now_utc=self._now_utc())
+        elif failed_runs > 0 and merged_runs == 0:
+            self.consecutive_failed_waves += 1
+            if self.consecutive_failed_waves >= self.config.max_consecutive_failed_waves:
+                self.circuit_breaker_tripped = True
+                self.circuit_breaker_reason = (
+                    f"{self.consecutive_failed_waves} consecutive waves failed with 0 merges; Athena paused auto-drain."
+                )
+                self._emit("athena.circuit_breaker", {"tripped": True, "reason": self.circuit_breaker_reason}, priority=Priority.HIGH)
+
+        self._persist_state()
+        if self.config.enabled and not self.circuit_breaker_tripped:
+            self._spawn_bg(self._post_wave_continue(), name="athena.post_wave")
+
+    async def _post_wave_continue(self) -> None:
+        delay = max(0.0, float(self.config.post_wave_settle_s))
+        if delay > 0:
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=delay)
+                return
+            except TimeoutError:
+                pass
+        if not self._stop_event.is_set():
+            await self.tick_chancellery()
+
+    async def _on_backlog_updated(self, _event: Event) -> None:
+        if self.is_auto_drain_active():
+            self._wake_event.set()
+
+    def update_config(
+        self,
+        *,
+        enabled: bool | None = None,
+        auto_summit: bool | None = None,
+        auto_refill: bool | None = None,
+        auto_drain: bool | None = None,
+        low_watermark: int | None = None,
+        high_watermark: int | None = None,
+        max_parallel_per_wave: int | None = None,
+        max_frontend_per_wave: int | None = None,
+        min_review_score: float | None = None,
+        reset_circuit_breaker: bool = False,
+        **_ignored: Any,
+    ) -> dict[str, Any]:
+        if enabled is not None:
+            self.config.enabled = bool(enabled)
+        eff_summit = auto_summit if auto_summit is not None else auto_refill
+        if eff_summit is not None:
+            self.config.auto_summit = bool(eff_summit)
+        if auto_drain is not None:
+            self.config.auto_drain = bool(auto_drain)
+        if low_watermark is not None:
+            self.config.low_watermark = max(1, min(15, int(low_watermark)))
+        if high_watermark is not None:
+            self.config.high_watermark = max(self.config.low_watermark, min(20, int(high_watermark)))
+        if max_parallel_per_wave is not None:
+            self.config.max_parallel_per_wave = max(1, min(3, int(max_parallel_per_wave)))
+        if max_frontend_per_wave is not None:
+            self.config.max_frontend_per_wave = max(1, min(2, int(max_frontend_per_wave)))
+        if min_review_score is not None:
+            self.config.min_review_score = max(5.0, min(9.5, float(min_review_score)))
+            self.pr_reviewer.config.min_overall_score = float(self.config.min_review_score)
+        if reset_circuit_breaker:
+            self.circuit_breaker_tripped = False
+            self.circuit_breaker_reason = ""
+            self.consecutive_failed_waves = 0
+        self._persist_state()
+        if self.config.enabled and not self.circuit_breaker_tripped:
+            self._wake_event.set()
+        st = self.get_status()
+        self._emit("athena.status.updated", st)
+        return st
+
+    async def manage_item(self, item_id: int, action: str, *, priority: int | None = None) -> dict[str, Any]:
+        if self.memory is None or not hasattr(self.memory, "get_rsi_backlog_item"):
+            return {"ok": False, "error": "Backlog store unavailable"}
+        act = str(action or "").strip().lower()
+        item = await asyncio.to_thread(self.memory.get_rsi_backlog_item, int(item_id))
+        if item is None:
+            return {"ok": False, "error": f"Blueprint #{item_id} not found"}
+        if act == "dismiss":
+            upd = await asyncio.to_thread(self.memory.update_rsi_backlog_item, int(item_id), status="dismissed", now=self._now_utc())
+        elif act == "prioritize":
+            new_prio = max(1, min(10, int(priority))) if priority is not None else min(10, int(item.get("priority") or 8) + 1)
+            upd = await asyncio.to_thread(
+                self.memory.update_rsi_backlog_item,
+                int(item_id),
+                priority=new_prio,
+                status="open" if str(item.get("status")) != "in_progress" else "in_progress",
+                now=self._now_utc(),
+            )
+        elif act == "retry":
+            ev = dict(item.get("evidence") or {}) if isinstance(item.get("evidence"), Mapping) else {}
+            ev["strikes"] = 0
+            ev.pop("last_error", None)
+            upd = await asyncio.to_thread(
+                self.memory.update_rsi_backlog_item,
+                int(item_id),
+                status="open",
+                linked_run_id=None,
+                evidence=ev,
+                now=self._now_utc(),
+            )
+            if self.is_auto_drain_active():
+                self._wake_event.set()
+        else:
+            return {"ok": False, "error": f"Unknown action: {action!r}"}
+        return {"ok": True, "item": upd}
+
+    def get_status(self) -> dict[str, Any]:
+        open_items: list[dict[str, Any]] = []
+        in_prog_items: list[dict[str, Any]] = []
+        blocked_items: list[dict[str, Any]] = []
+        if self.memory is not None and hasattr(self.memory, "list_rsi_backlog"):
+            try:
+                open_items = list(self.memory.list_rsi_backlog(status="open", limit=30) or [])
+                in_prog_items = list(self.memory.list_rsi_backlog(status="in_progress", limit=15) or [])
+                blocked_items = list(self.memory.list_rsi_backlog(status="blocked", limit=15) or [])
+            except Exception:
+                pass
+
+        def _compact(it: Mapping[str, Any]) -> dict[str, Any]:
+            ev = it.get("evidence") if isinstance(it.get("evidence"), Mapping) else {}
+            bp = ev.get("blueprint") if isinstance(ev.get("blueprint"), Mapping) else {}
+            files = list(it.get("suggested_files") or bp.get("files_in_scope") or [])[:5]
+            tr = classify_engineering_track(
+                title=str(it.get("title") or ""),
+                problem_statement=str(it.get("problem_statement") or ""),
+                proposed_architecture=str(bp.get("proposed_architecture") or ""),
+                files_in_scope=files,
+                explicit_track=str(ev.get("track") or bp.get("track") or ""),
+            )
+            return {
+                "id": it.get("id"),
+                "title": it.get("title"),
+                "priority": int(it.get("priority") or 5),
+                "status": str(it.get("status") or "open"),
+                "source": str(it.get("source") or ""),
+                "domain": _classify_blueprint_domain(files, str(it.get("title") or ""), str(ev.get("domain") or "")),
+                "track": tr,
+                "proposer_name": str(ev.get("proposer_name") or ""),
+                "athena_score": ev.get("athena_score"),
+                "files_in_scope": files,
+                "has_blueprint": bool(bp),
+                "strikes": int(ev.get("strikes") or 0),
+                "max_strikes": int(self.config.max_item_strikes),
+                "last_error": str(ev.get("last_error") or "")[:200],
+                "linked_run_id": it.get("linked_run_id"),
+                "updated_at": it.get("updated_at"),
+            }
+
+        pile_items = [_compact(i) for i in (*in_prog_items, *open_items, *blocked_items)]
+        track_counts = {"feature": 0, "wiring_polish": 0, "monolith_split": 0}
+        for item in pile_items:
+            if item["status"] in ("open", "in_progress"):
+                track_counts[item["track"]] = track_counts.get(item["track"], 0) + 1
+
+        health = self.get_codebase_health(force_refresh=False)
+        recent_summits = self.summit_runner.list_summits(limit=5)
+        avg_pr_score = (
+            round(sum(float(r.get("overall_score") or 0.0) for r in self.pr_reviews[:10]) / len(self.pr_reviews[:10]), 2)
+            if self.pr_reviews
+            else None
+        )
+        return {
+            **self.config.to_dict(),
+            "entity_id": ATHENA_ENTITY_ID,
+            "name": "Athena",
+            "title": "Prime Minister of Celestia",
+            "architect_shade_id": ATHENA_ENTITY_ID,  # backwards-compatible label
+            "architect_shade_name": "Athena (Prime Minister)",
+            "auto_drain_active": self.is_auto_drain_active(),
+            "summit_busy": self._summit_busy,
+            "architect_busy": self._summit_busy,  # backwards-compatible alias
+            "drainer_busy": self._drainer_busy,
+            "open_count": len(open_items),
+            "in_progress_count": len(in_prog_items),
+            "blocked_count": len(blocked_items),
+            "track_counts": track_counts,
+            "active_wave_campaign_id": self._active_wave_campaign_id,
+            "active_wave_backlog_ids": list(self._active_wave_backlog_ids),
+            "summits_convened_total": self.summits_convened_total,
+            "blueprints_approved_total": self.blueprints_approved_total,
+            "blueprints_stocked_total": self.blueprints_approved_total,
+            "waves_launched_total": self.waves_launched_total,
+            "upgrades_merged_total": self.upgrades_merged_total,
+            "items_quarantined_total": self.items_quarantined_total,
+            "consecutive_failed_waves": self.consecutive_failed_waves,
+            "circuit_breaker_tripped": self.circuit_breaker_tripped,
+            "circuit_breaker_reason": self.circuit_breaker_reason,
+            "last_summit_at": self.last_summit_at,
+            "last_summit_summary": self.last_summit_summary,
+            "last_architect_summary": self.last_summit_summary,
+            "last_wave_at": self.last_wave_at,
+            "last_wave_summary": self.last_wave_summary,
+            "latest_summit_summary": recent_summits[0].get("closing_decree") if recent_summits else "",
+            "directives": list(self.directives),
+            "recent_summits": recent_summits,
+            "recent_pr_reviews": list(self.pr_reviews[:12]),
+            "avg_pr_review_score": avg_pr_score,
+            "codebase_health": {
+                "health_score": health.get("health_score"),
+                "total_prod_files": health.get("total_prod_files"),
+                "total_prod_loc": health.get("total_prod_loc"),
+                "monolith_count": health.get("monolith_count"),
+                "critical_monolith_count": health.get("critical_monolith_count"),
+                "island_count": health.get("island_count"),
+                "monoliths": (health.get("monoliths") or [])[:8],
+                "island_candidates": (health.get("island_candidates") or [])[:8],
+                "shortcut_collisions": health.get("shortcut_collisions") or [],
+                "route_collisions": health.get("route_collisions") or [],
+            },
+            "pile_items": pile_items,
+        }

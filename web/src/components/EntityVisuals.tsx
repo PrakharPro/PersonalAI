@@ -18,6 +18,7 @@ export interface EntityVisualMeta {
     | "alchemical_chalice"
     | "eclipse_eye"
     | "balance_scales"
+    | "aegis_owl"
     | "compass_star";
 }
 
@@ -31,6 +32,16 @@ const CANONICAL_META: Record<string, EntityVisualMeta> = {
     accentVar: "var(--cel-ent-sovereign, #e6b85c)",
     medallion_url: "/entities/heavenly_principles.png",
     sigil_id: "solar_crown",
+  },
+  athena: {
+    entity_id: "athena",
+    name: "Athena",
+    shortName: "Athena",
+    title: "Prime Minister · Sovereign Architect",
+    accent: "#a78bfa",
+    accentVar: "var(--cel-iris, #a78bfa)",
+    medallion_url: "",
+    sigil_id: "aegis_owl",
   },
   reason: {
     entity_id: "reason",
@@ -124,6 +135,9 @@ export const ENTITY_VISUAL_META: Record<string, EntityVisualMeta> = {
   gremory: CANONICAL_META.economy,
   throne: CANONICAL_META.heavenly_principles,
   sovereign: CANONICAL_META.heavenly_principles,
+  prime_minister: CANONICAL_META.athena,
+  chancellery: CANONICAL_META.athena,
+  pm: CANONICAL_META.athena,
 };
 
 export function resolveEntityVisual(entityId: string): EntityVisualMeta {
@@ -230,6 +244,20 @@ export function EntitySigil({
           <path d="M12 4V19.5M8.5 19.5H15.5M5.5 8H18.5" stroke={strokeColor} strokeWidth="1.35" strokeLinecap="round" />
           <path d="M5.5 8L3.3 13.5H7.7L5.5 8ZM18.5 8L16.3 13.5H20.7L18.5 8Z" stroke={strokeColor} strokeWidth="1.2" strokeLinejoin="round" />
           <polygon points="12,5.5 13.6,8 12,10.5 10.4,8" fill={strokeColor} />
+        </svg>
+      );
+    case "aegis_owl":
+      return (
+        <svg width={s} height={s} viewBox="0 0 24 24" fill="none" className={className} aria-hidden="true">
+          <path
+            d="M12 2.8L19.5 6.2V12.2C19.5 16.4 16.3 19.6 12 21.2C7.7 19.6 4.5 16.4 4.5 12.2V6.2L12 2.8Z"
+            stroke={strokeColor}
+            strokeWidth="1.35"
+            strokeLinejoin="round"
+          />
+          <path d="M8.4 9.5L12 11.4L15.6 9.5M12 11.4V17.2" stroke={strokeColor} strokeWidth="1.2" strokeLinecap="round" strokeLinejoin="round" />
+          <circle cx="9.6" cy="9.2" r="1.15" fill={strokeColor} />
+          <circle cx="14.4" cy="9.2" r="1.15" fill={strokeColor} />
         </svg>
       );
     default:

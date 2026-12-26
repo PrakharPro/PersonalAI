@@ -266,7 +266,7 @@ export const CELESTIA_MODULES: readonly CelestiaModuleMeta[] = [
 ] as const;
 
 export const CELESTIA_SHADE_IDS = ["reason", "space", "time", "life", "death", "economy"] as const;
-export const CELESTIA_PANTHEON_IDS = ["heavenly_principles", ...CELESTIA_SHADE_IDS] as const;
+export const CELESTIA_PANTHEON_IDS = ["heavenly_principles", "athena", ...CELESTIA_SHADE_IDS] as const;
 
 export const LAYOUT_LIMITS = {
   LEFT_MIN: 200,

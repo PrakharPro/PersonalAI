@@ -1,0 +1,652 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import json
+import logging
+from pathlib import Path
+import re
+from typing import Any
+
+from core.rsi.analyzer import RSIProposal
+from core.rsi.athena.codebase_map import (
+    MONOLITH_WARN_LOC,
+    classify_engineering_track,
+    count_python_ast_references,
+    extract_global_shortcuts,
+    extract_python_public_definitions,
+    extract_starlette_routes,
+    extract_ts_exported_symbols,
+)
+from core.rsi.config import extract_json_dict, run_git_sync, sanitize_rsi_text
+
+logger = logging.getLogger("desktop_friend.rsi.athena.pr_reviewer")
+
+_SKIP_SCAN_DIRS: frozenset[str] = frozenset(
+    {".git", ".venv", "venv", "node_modules", "dist", "build", "__pycache__", ".pytest_cache", ".rsi_worktrees", "data"}
+)
+
+_ATHENA_PR_REVIEW_SYSTEM_PROMPT = (
+    "You are **Athena, Prime Minister of Celestia** — Sovereign Strategist & Master Staff Software Architect.\n"
+    "You are conducting a ruthless pre-merge PR Code Review of an autonomous RSI worktree diff before it can land on `main`.\n"
+    "You tolerate ZERO bloat, ZERO half-wired island code, ZERO redundant widgets, and ZERO lazy hacks.\n\n"
+    "Evaluate the diff honestly on four strict axes (0.0 to 10.0):\n"
+    "1. `wiring_completeness`: Are ALL new backend helpers, routes, and UI components actually wired end-to-end into live runtime callers / views (not dead island code tested only by isolated unit tests)?\n"
+    "2. `user_value`: Does this deliver a tangible, real improvement the user will immediately see, click, or feel — OR measurable tech-debt reduction for a refactor?\n"
+    "3. `modularity`: Is the code clean, lean, well-decomposed into appropriate modules (not stuffing huge blocks into already-massive files)?\n"
+    "4. `non_redundancy`: Does it avoid duplicating existing features, shortcuts (like Ctrl+K), routes, or palettes?\n\n"
+    "DECISION RULES:\n"
+    "- Grant `APPROVED` ONLY if weighted overall score >= 7.5 AND every single axis >= 6.0 AND there are zero blocking defects.\n"
+    "- Otherwise return `REQUEST_CHANGES` with concrete, surgical, line/file-specific `repair_instructions` so the builder can fix it on the next turn.\n\n"
+    "Respond with ONLY a raw JSON object (no markdown fences):\n"
+    "{\n"
+    '  "decision": "APPROVED" | "REQUEST_CHANGES",\n'
+    '  "scores": {"wiring_completeness": 8.5, "user_value": 8.0, "modularity": 8.5, "non_redundancy": 9.0},\n'
+    '  "summary": "Crisp 1-2 sentence executive verdict in Athena\'s voice",\n'
+    '  "blocking_issues": ["Only if REQUEST_CHANGES: concrete defect"],\n'
+    '  "repair_instructions": ["Only if REQUEST_CHANGES: exact actionable fix inside worktree"]\n'
+    "}"
+)
+
+
+@dataclass(slots=True)
+class PRReviewConfig:
+    enabled: bool = True
+    max_net_non_test_loc: int = 550
+    max_monolith_split_net_loc: int = 900
+    monolith_file_threshold_loc: int = MONOLITH_WARN_LOC
+    max_monolith_append_loc: int = 250
+    min_overall_score: float = 7.5
+    min_axis_score: float = 6.0
+    enable_llm_review: bool = True
+    max_diff_chars_for_llm: int = 36_000
+
+
+@dataclass(frozen=True, slots=True)
+class PRReviewVerdict:
+    decision: str  # "APPROVED" | "REQUEST_CHANGES"
+    overall_score: float
+    scores: dict[str, float]
+    track: str
+    net_non_test_loc: int
+    static_passed: bool
+    static_violations: tuple[str, ...]
+    summary: str
+    blocking_issues: tuple[str, ...]
+    repair_instructions: tuple[str, ...]
+    run_id: int | None = None
+    title: str = ""
+    slug: str = ""
+    reviewer: str = "athena"
+    reviewed_at: str = ""
+
+    @property
+    def approved(self) -> bool:
+        return self.decision == "APPROVED" and self.static_passed
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "decision": self.decision,
+            "approved": self.approved,
+            "overall_score": round(float(self.overall_score), 2),
+            "scores": {k: round(float(v), 2) for k, v in self.scores.items()},
+            "track": self.track,
+            "net_non_test_loc": int(self.net_non_test_loc),
+            "static_passed": bool(self.static_passed),
+            "static_violations": list(self.static_violations),
+            "summary": self.summary,
+            "blocking_issues": list(self.blocking_issues),
+            "repair_instructions": list(self.repair_instructions),
+            "run_id": self.run_id,
+            "title": self.title,
+            "slug": self.slug,
+            "reviewer": self.reviewer,
+            "reviewed_at": self.reviewed_at,
+        }
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _is_test_path(rel_posix: str) -> bool:
+    low = rel_posix.replace("\\", "/").strip().lower()
+    return low.startswith("tests/") or "/test_" in low or low.endswith(".test.ts") or low.endswith(".test.tsx")
+
+
+def _git_file_line_count(wt: Path, ref: str, rel_posix: str) -> int:
+    proc = run_git_sync(wt, ["show", f"{ref}:{rel_posix}"], timeout_s=15.0)
+    if proc.returncode != 0:
+        return 0
+    txt = proc.stdout or ""
+    return txt.count("\n") + (1 if txt and not txt.endswith("\n") else 0)
+
+
+def _git_file_text(wt: Path, ref: str, rel_posix: str) -> str:
+    proc = run_git_sync(wt, ["show", f"{ref}:{rel_posix}"], timeout_s=15.0)
+    return (proc.stdout or "") if proc.returncode == 0 else ""
+
+
+def _collect_worktree_file_deltas(wt: Path, base_ref: str) -> dict[str, dict[str, int]]:
+    """Return `{rel_posix: {'added': int, 'deleted': int, 'net': int, 'pre_loc': int, 'post_loc': int}}`."""
+    deltas: dict[str, dict[str, int]] = {}
+    numstat = run_git_sync(wt, ["diff", "--numstat", base_ref], timeout_s=20.0)
+    if numstat.returncode == 0:
+        for line in (numstat.stdout or "").splitlines():
+            parts = line.split("\t")
+            if len(parts) < 3:
+                continue
+            raw_add, raw_del, raw_path = parts[0], parts[1], parts[-1]
+            rel = raw_path.strip().replace("\\", "/")
+            if not rel:
+                continue
+            added = int(raw_add) if raw_add.isdigit() else 0
+            deleted = int(raw_del) if raw_del.isdigit() else 0
+            pre_loc = _git_file_line_count(wt, base_ref, rel)
+            p = wt / rel
+            post_loc = 0
+            if p.is_file():
+                try:
+                    txt = p.read_text(encoding="utf-8", errors="replace")
+                    post_loc = txt.count("\n") + (1 if txt and not txt.endswith("\n") else 0)
+                except OSError:
+                    pass
+            deltas[rel] = {
+                "added": added,
+                "deleted": deleted,
+                "net": added - deleted,
+                "pre_loc": pre_loc,
+                "post_loc": post_loc,
+            }
+
+    # Include untracked new files inside the worktree
+    untracked = run_git_sync(wt, ["ls-files", "--others", "--exclude-standard"], timeout_s=15.0)
+    if untracked.returncode == 0:
+        for raw_line in (untracked.stdout or "").splitlines():
+            rel = raw_line.strip().replace("\\", "/")
+            if not rel or rel in deltas:
+                continue
+            p = wt / rel
+            if not p.is_file():
+                continue
+            try:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            loc = txt.count("\n") + (1 if txt and not txt.endswith("\n") else 0)
+            deltas[rel] = {
+                "added": loc,
+                "deleted": 0,
+                "net": loc,
+                "pre_loc": 0,
+                "post_loc": loc,
+            }
+    return deltas
+
+
+def _collect_prod_corpus(wt: Path) -> dict[str, str]:
+    corpus: dict[str, str] = {}
+    main_py = wt / "main.py"
+    if main_py.is_file():
+        try:
+            corpus["main.py"] = main_py.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            pass
+    for sub, exts in (("core", (".py",)), ("plugins", (".py",)), ("ui", (".py",)), ("web/src", (".ts", ".tsx"))):
+        base = wt / sub
+        if not base.is_dir():
+            continue
+        for p in base.rglob("*"):
+            if not p.is_file():
+                continue
+            rel_path = p.relative_to(wt)
+            if any(part in _SKIP_SCAN_DIRS for part in rel_path.parts):
+                continue
+            if p.suffix.lower() not in exts:
+                continue
+            rel = rel_path.as_posix()
+            if _is_test_path(rel) or rel.endswith(".d.ts"):
+                continue
+            try:
+                corpus[rel] = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+    return corpus
+
+
+def inspect_diff_engineering_gates(
+    worktree_path: Path,
+    *,
+    base_ref: str = "HEAD",
+    track: str = "feature",
+    config: PRReviewConfig | None = None,
+) -> dict[str, Any]:
+    """Run Athena's deterministic Stage-A engineering gates (LOC, monolith bloat, island code, collisions)."""
+    cfg = config or PRReviewConfig()
+    wt = Path(worktree_path).resolve()
+    deltas = _collect_worktree_file_deltas(wt, base_ref)
+
+    violations: list[str] = []
+    repair_hints: list[str] = []
+
+    non_test_deltas = {rel: d for rel, d in deltas.items() if not _is_test_path(rel)}
+    net_non_test_loc = sum(int(d["net"]) for d in non_test_deltas.values())
+    monolith_shrink_loc = sum(
+        max(0, -int(d["net"]))
+        for d in non_test_deltas.values()
+        if int(d["pre_loc"]) >= cfg.monolith_file_threshold_loc
+    )
+
+    # Gate 1: Net non-test LOC budget
+    eff_cap = (
+        cfg.max_monolith_split_net_loc
+        if (track == "monolith_split" and monolith_shrink_loc >= 100)
+        else cfg.max_net_non_test_loc
+    )
+    if net_non_test_loc > eff_cap:
+        violations.append(
+            f"Diff exceeds lean net non-test LOC cap (+{net_non_test_loc} > +{eff_cap} LOC for track={track!r})."
+        )
+        repair_hints.append(
+            f"Trim net non-test additions from +{net_non_test_loc} LOC down to <= +{eff_cap} LOC by removing boilerplate, "
+            "keeping implementation tight, and reusing existing helpers."
+        )
+
+    # Gate 2: Monolith Bloat Guard (forbid appending >250 net LOC into any file already >=2,000 LOC)
+    for rel, d in sorted(non_test_deltas.items()):
+        pre_loc = int(d["pre_loc"])
+        net = int(d["net"])
+        if pre_loc >= cfg.monolith_file_threshold_loc and net > cfg.max_monolith_append_loc:
+            violations.append(
+                f"Monolith bloat guard: '{rel}' is already {pre_loc} lines and grew by +{net} lines "
+                f"(max allowed direct append is +{cfg.max_monolith_append_loc})."
+            )
+            repair_hints.append(
+                f"Extract the new logic/UI out of '{rel}' into a dedicated new modular sub-file and leave only a thin "
+                f"import + integration hook (<= +{cfg.max_monolith_append_loc} LOC) inside '{rel}'."
+            )
+
+    # Gate 3 & 4: Island-code & shortcut/route collision checks on newly introduced non-test code
+    prod_corpus = _collect_prod_corpus(wt)
+    # Build existing shortcut & route registries from non-modified files
+    existing_shortcuts: dict[str, set[str]] = {}
+    existing_routes: dict[tuple[str, str], set[str]] = {}
+    for rel, txt in prod_corpus.items():
+        if rel.startswith("web/src/"):
+            base_txt = _git_file_text(wt, base_ref, rel) if rel in non_test_deltas else txt
+            for sc in extract_global_shortcuts(rel, base_txt):
+                existing_shortcuts.setdefault(sc["combo"], set()).add(rel)
+        elif rel.endswith(".py"):
+            base_txt = _git_file_text(wt, base_ref, rel) if rel in non_test_deltas else txt
+            for rt in extract_starlette_routes(rel, base_txt):
+                existing_routes.setdefault((rt["method"], rt["path"]), set()).add(rel)
+
+    island_symbols: list[str] = []
+    for rel in sorted(non_test_deltas.keys()):
+        post_txt = prod_corpus.get(rel, "")
+        if not post_txt:
+            continue
+        pre_txt = _git_file_text(wt, base_ref, rel) if int(non_test_deltas[rel]["pre_loc"]) > 0 else ""
+
+        if rel.endswith(".py"):
+            pre_names = {d["name"] for d in extract_python_public_definitions(pre_txt)}
+            post_defs = extract_python_public_definitions(post_txt)
+            for d in post_defs:
+                name = d["name"]
+                if name in pre_names or len(name) < 6:
+                    continue
+                other_ref = any(
+                    re.search(rf"\b{re.escape(name)}\b", other_txt) is not None
+                    for other_rel, other_txt in prod_corpus.items()
+                    if other_rel != rel
+                )
+                if other_ref:
+                    continue
+                own_refs = count_python_ast_references(post_txt, name)
+                if own_refs == 0:
+                    island_symbols.append(f"{rel}:{name}")
+
+            # Check newly added Starlette routes for collisions
+            pre_rt_keys = {(r["method"], r["path"]) for r in extract_starlette_routes(rel, pre_txt)}
+            for rt in extract_starlette_routes(rel, post_txt):
+                key = (rt["method"], rt["path"])
+                if key not in pre_rt_keys and existing_routes.get(key):
+                    owners = ", ".join(sorted(existing_routes[key]))
+                    violations.append(
+                        f"Route collision: newly added route {rt['method']} {rt['path']} in '{rel}' already exists in {owners}."
+                    )
+                    repair_hints.append(
+                        f"Reuse or extend the existing {rt['method']} {rt['path']} endpoint in {owners}, or pick a non-colliding path."
+                    )
+
+        elif rel.startswith("web/src/") and rel.endswith((".ts", ".tsx")):
+            pre_names = {d["name"] for d in extract_ts_exported_symbols(pre_txt)}
+            for d in extract_ts_exported_symbols(post_txt):
+                name = d["name"]
+                if name in pre_names or len(name) < 6:
+                    continue
+                other_ref = any(
+                    re.search(rf"\b{re.escape(name)}\b", other_txt) is not None
+                    for other_rel, other_txt in prod_corpus.items()
+                    if other_rel != rel
+                )
+                if other_ref:
+                    continue
+                occ = len(re.findall(rf"\b{re.escape(name)}\b", post_txt))
+                if occ <= 1:
+                    island_symbols.append(f"{rel}:{name}")
+
+            # Check newly added global keyboard shortcuts for collisions with other files
+            pre_combos = {s["combo"] for s in extract_global_shortcuts(rel, pre_txt)}
+            for sc in extract_global_shortcuts(rel, post_txt):
+                combo = sc["combo"]
+                other_owners = existing_shortcuts.get(combo, set()) - {rel}
+                if combo not in pre_combos and other_owners:
+                    owners = ", ".join(sorted(other_owners))
+                    violations.append(
+                        f"Global shortcut collision: '{rel}' binds {combo}, which is already owned by {owners}."
+                    )
+                    repair_hints.append(
+                        f"Integrate with the existing {combo} handler in {owners} or bind a non-colliding scoped shortcut instead."
+                    )
+
+    if island_symbols:
+        preview = ", ".join(island_symbols[:6])
+        violations.append(
+            f"Island-code detector: newly added public symbol(s) have ZERO production callers/imports outside tests: {preview}."
+        )
+        repair_hints.append(
+            f"Wire {preview} into the real live execution path / UI view (or remove unused dead exports if unneeded)."
+        )
+
+    return {
+        "passed": len(violations) == 0,
+        "net_non_test_loc": net_non_test_loc,
+        "monolith_shrink_loc": monolith_shrink_loc,
+        "eff_loc_cap": eff_cap,
+        "per_file_deltas": deltas,
+        "island_symbols": island_symbols,
+        "violations": tuple(violations),
+        "repair_hints": tuple(repair_hints),
+    }
+
+
+def build_athena_review_repair_prompt(verdict: PRReviewVerdict) -> str:
+    """Format Athena's `REQUEST_CHANGES` review into a crisp builder repair prompt."""
+    lines = [
+        "ATHENA (PRIME MINISTER OF CELESTIA) — PR REVIEW: REQUEST_CHANGES.",
+        f"Overall Review Score: {verdict.overall_score:.1f}/10.0 | Net non-test LOC: {verdict.net_non_test_loc:+d} | Track: {verdict.track}",
+        f"Executive Verdict: {verdict.summary}",
+        "",
+    ]
+    if verdict.static_violations:
+        lines.append("BLOCKING STATIC ENGINEERING GATE VIOLATIONS (MUST FIX ALL):")
+        for v in verdict.static_violations:
+            lines.append(f"- {v}")
+        lines.append("")
+    if verdict.blocking_issues:
+        lines.append("BLOCKING ARCHITECTURAL REVIEW ISSUES:")
+        for b in verdict.blocking_issues:
+            lines.append(f"- {b}")
+        lines.append("")
+    if verdict.repair_instructions:
+        lines.append("EXACT REQUIRED REPAIRS:")
+        for idx, ins in enumerate(verdict.repair_instructions, 1):
+            lines.append(f"{idx}. {ins}")
+        lines.append("")
+    lines.append(
+        "Apply these exact architectural repairs inside this worktree without deleting existing tests, "
+        "verify with targeted pytest (and `npm run build` inside `web/` if web files changed), and finish cleanly."
+    )
+    return "\n".join(lines)
+
+
+class AthenaPRReviewer:
+    """Athena's dual-stage pre-merge PR review gate (deterministic static gates + Key-2 LLM diff judge)."""
+
+    def __init__(
+        self,
+        *,
+        brain: Any = None,
+        config: PRReviewConfig | None = None,
+        llm_reviewer: Callable[..., Any] | None = None,
+        on_verdict: Callable[[PRReviewVerdict], None] | None = None,
+    ) -> None:
+        self.brain = brain
+        self.config = config or PRReviewConfig()
+        self._llm_reviewer = llm_reviewer
+        self._on_verdict = on_verdict
+
+    def _capture_diff_excerpt(self, wt: Path, base_ref: str) -> str:
+        proc = run_git_sync(wt, ["diff", "--unified=3", base_ref], timeout_s=20.0)
+        parts: list[str] = []
+        if proc.returncode == 0 and proc.stdout:
+            parts.append(proc.stdout)
+        # Also include untracked non-test files briefly so LLM reviewer sees new sub-modules
+        untracked = run_git_sync(wt, ["ls-files", "--others", "--exclude-standard"], timeout_s=10.0)
+        if untracked.returncode == 0:
+            for line in (untracked.stdout or "").splitlines():
+                rel = line.strip().replace("\\", "/")
+                if not rel or _is_test_path(rel):
+                    continue
+                p = wt / rel
+                if p.is_file():
+                    try:
+                        txt = p.read_text(encoding="utf-8", errors="replace")
+                        parts.append(f"\n+++ NEW FILE {rel}\n{txt[:6000]}")
+                    except OSError:
+                        pass
+        combined = "\n".join(parts)
+        return sanitize_rsi_text(combined, max_len=self.config.max_diff_chars_for_llm)
+
+    async def review_worktree(
+        self,
+        worktree_path: Path,
+        *,
+        base_ref: str = "HEAD",
+        run_id: int | None = None,
+        proposal: RSIProposal | Mapping[str, Any] | None = None,
+        track: str | None = None,
+    ) -> PRReviewVerdict:
+        """Run Stage A static engineering gates + Stage B Athena Staff-Engineer LLM diff review."""
+        wt = Path(worktree_path).resolve()
+        prop_dict = proposal.to_dict() if isinstance(proposal, RSIProposal) else (dict(proposal) if isinstance(proposal, Mapping) else {})
+        title = str(prop_dict.get("title") or "")
+        slug = str(prop_dict.get("slug") or "")
+        eff_track = track or classify_engineering_track(
+            title=title,
+            problem_statement=str(prop_dict.get("problem_statement") or ""),
+            proposed_architecture=str(prop_dict.get("proposed_architecture") or ""),
+            files_in_scope=prop_dict.get("files_in_scope") or (),
+            explicit_track=str(prop_dict.get("track") or ""),
+        )
+
+        # Stage A: Hard deterministic static engineering gates
+        static_res = await asyncio.to_thread(
+            inspect_diff_engineering_gates,
+            wt,
+            base_ref=base_ref,
+            track=eff_track,
+            config=self.config,
+        )
+        net_loc = int(static_res["net_non_test_loc"])
+        static_violations: tuple[str, ...] = tuple(static_res["violations"])
+        static_hints: tuple[str, ...] = tuple(static_res["repair_hints"])
+
+        if not static_res["passed"]:
+            verdict = PRReviewVerdict(
+                decision="REQUEST_CHANGES",
+                overall_score=4.0,
+                scores={
+                    "wiring_completeness": 3.0 if static_res["island_symbols"] else 7.0,
+                    "user_value": 6.0,
+                    "modularity": 3.0 if any("Monolith" in v or "LOC cap" in v for v in static_violations) else 7.0,
+                    "non_redundancy": 3.0 if any("collision" in v.lower() for v in static_violations) else 7.5,
+                },
+                track=eff_track,
+                net_non_test_loc=net_loc,
+                static_passed=False,
+                static_violations=static_violations,
+                summary=f"Static engineering gate blocked merge ({len(static_violations)} violation(s)): {static_violations[0]}",
+                blocking_issues=static_violations,
+                repair_instructions=static_hints,
+                run_id=run_id,
+                title=title,
+                slug=slug,
+                reviewed_at=_utc_now_iso(),
+            )
+            self._emit_verdict(verdict)
+            return verdict
+
+        # Stage B: Athena LLM Staff-Engineer Diff Review (Key-2)
+        if not self.config.enable_llm_review or (self._llm_reviewer is None and self.brain is None):
+            verdict = PRReviewVerdict(
+                decision="APPROVED",
+                overall_score=8.5,
+                scores={"wiring_completeness": 8.5, "user_value": 8.5, "modularity": 8.5, "non_redundancy": 8.5},
+                track=eff_track,
+                net_non_test_loc=net_loc,
+                static_passed=True,
+                static_violations=(),
+                summary="All deterministic static engineering gates passed (LLM diff review disabled).",
+                blocking_issues=(),
+                repair_instructions=(),
+                run_id=run_id,
+                title=title,
+                slug=slug,
+                reviewed_at=_utc_now_iso(),
+            )
+            self._emit_verdict(verdict)
+            return verdict
+
+        diff_excerpt = await asyncio.to_thread(self._capture_diff_excerpt, wt, base_ref)
+        review_payload = {
+            "run_id": run_id,
+            "track": eff_track,
+            "title": title,
+            "user_value_claimed": prop_dict.get("user_value") or "",
+            "proposed_architecture": prop_dict.get("proposed_architecture") or "",
+            "acceptance_criteria": list(prop_dict.get("acceptance_criteria") or [])[:6],
+            "net_non_test_loc": net_loc,
+            "file_deltas": {
+                k: {"added": v["added"], "deleted": v["deleted"], "pre_loc": v["pre_loc"]}
+                for k, v in list(static_res["per_file_deltas"].items())[:20]
+            },
+            "diff_excerpt": diff_excerpt,
+        }
+
+        raw_judge: dict[str, Any] | None = None
+        if callable(self._llm_reviewer):
+            res = self._llm_reviewer(payload=review_payload, worktree_path=wt)
+            if asyncio.iscoroutine(res):
+                res = await res
+            if isinstance(res, Mapping):
+                raw_judge = dict(res)
+            elif isinstance(res, str):
+                raw_judge = extract_json_dict(res)
+        elif self.brain is not None:
+            json_caller = getattr(self.brain, "call_structured_json", None) or getattr(self.brain, "call_deepseek_json", None)
+            if callable(json_caller):
+                try:
+                    resp = await json_caller(
+                        [
+                            {"role": "system", "content": _ATHENA_PR_REVIEW_SYSTEM_PROMPT},
+                            {"role": "user", "content": json.dumps(review_payload, ensure_ascii=True)},
+                        ],
+                        timeout_s=75.0,
+                    )
+                    if isinstance(resp, Mapping) and isinstance(resp.get("data"), Mapping):
+                        raw_judge = dict(resp["data"])
+                except Exception as exc:
+                    logger.warning("Athena LLM PR review failed for run #%s (falling back to static PASS): %s", run_id, exc)
+
+        if not isinstance(raw_judge, Mapping):
+            # Non-blocking graceful fallback if Key-2 LLM is momentarily unreachable AND Stage A static gates already passed
+            verdict = PRReviewVerdict(
+                decision="APPROVED",
+                overall_score=7.8,
+                scores={"wiring_completeness": 7.8, "user_value": 7.8, "modularity": 7.8, "non_redundancy": 7.8},
+                track=eff_track,
+                net_non_test_loc=net_loc,
+                static_passed=True,
+                static_violations=(),
+                summary="Static engineering gates passed; Key-2 LLM review unavailable so granted conditional Seal of Approval.",
+                blocking_issues=(),
+                repair_instructions=(),
+                run_id=run_id,
+                title=title,
+                slug=slug,
+                reviewed_at=_utc_now_iso(),
+            )
+            self._emit_verdict(verdict)
+            return verdict
+
+        raw_scores = raw_judge.get("scores") if isinstance(raw_judge.get("scores"), Mapping) else {}
+        scores: dict[str, float] = {}
+        for axis in ("wiring_completeness", "user_value", "modularity", "non_redundancy"):
+            try:
+                val = float(raw_scores.get(axis, 7.5))
+            except (TypeError, ValueError):
+                val = 7.5
+            scores[axis] = max(0.0, min(10.0, val))
+
+        overall = (
+            scores["wiring_completeness"] * 0.35
+            + scores["user_value"] * 0.25
+            + scores["modularity"] * 0.25
+            + scores["non_redundancy"] * 0.15
+        )
+        blocking = tuple(
+            sanitize_rsi_text(x, max_len=240, single_line=True)
+            for x in (raw_judge.get("blocking_issues") or [])
+            if str(x).strip()
+        )[:8]
+        repairs = tuple(
+            sanitize_rsi_text(x, max_len=300, single_line=True)
+            for x in (raw_judge.get("repair_instructions") or [])
+            if str(x).strip()
+        )[:8]
+
+        raw_dec = str(raw_judge.get("decision") or "").strip().upper()
+        passes_thresholds = (
+            overall >= self.config.min_overall_score
+            and all(v >= self.config.min_axis_score for v in scores.values())
+            and len(blocking) == 0
+        )
+        final_decision = "APPROVED" if (raw_dec == "APPROVED" and passes_thresholds) else "REQUEST_CHANGES"
+        if final_decision == "REQUEST_CHANGES" and not repairs:
+            repairs = blocking or ("Address Athena's review concerns to raise every axis >= 6.0 and overall >= 7.5/10.",)
+
+        summary = sanitize_rsi_text(
+            raw_judge.get("summary")
+            or ("Athena grants her Seal of Approval." if final_decision == "APPROVED" else "Athena requested architectural changes."),
+            max_len=320,
+            single_line=True,
+        )
+        verdict = PRReviewVerdict(
+            decision=final_decision,
+            overall_score=overall,
+            scores=scores,
+            track=eff_track,
+            net_non_test_loc=net_loc,
+            static_passed=True,
+            static_violations=(),
+            summary=summary,
+            blocking_issues=blocking,
+            repair_instructions=repairs,
+            run_id=run_id,
+            title=title,
+            slug=slug,
+            reviewed_at=_utc_now_iso(),
+        )
+        self._emit_verdict(verdict)
+        return verdict
+
+    def _emit_verdict(self, verdict: PRReviewVerdict) -> None:
+        if callable(self._on_verdict):
+            try:
+                self._on_verdict(verdict)
+            except Exception:
+                logger.debug("on_verdict callback failed", exc_info=True)

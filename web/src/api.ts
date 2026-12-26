@@ -720,6 +720,65 @@ export const api = {
       `/api/rsi/conveyor/items/${itemId}`,
       { method: "POST", body: JSON.stringify(payload), ...opts }
     ),
+  athenaStatus: (opts?: ReqOpts) =>
+    req<{ ok: boolean; athena?: import("./types").AthenaStatusSnapshot }>("/api/athena/status", opts),
+  athenaConfig: (
+    payload: {
+      enabled?: boolean;
+      auto_summit?: boolean;
+      auto_drain?: boolean;
+      low_watermark?: number;
+      high_watermark?: number;
+      max_parallel_per_wave?: number;
+      max_frontend_per_wave?: number;
+      min_review_score?: number;
+      reset_circuit_breaker?: boolean;
+    },
+    opts?: ReqOpts
+  ) =>
+    req<{ ok: boolean; athena?: import("./types").AthenaStatusSnapshot }>("/api/athena/config", {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+      ...opts,
+    }),
+  athenaSummits: (limit = 10, opts?: ReqOpts) =>
+    req<{ ok: boolean; summits?: import("./types").AthenaSummitRecord[] }>(`/api/athena/summits?limit=${limit}`, opts),
+  athenaConveneSummit: (payload: { user_pitch?: string; async_mode?: boolean } = {}, opts?: ReqOpts) =>
+    req<{
+      ok: boolean;
+      accepted?: boolean;
+      result?: { summit?: import("./types").AthenaSummitRecord; stocked?: number; skipped?: boolean; reason?: string; error?: string };
+      athena?: import("./types").AthenaStatusSnapshot;
+    }>("/api/athena/summits/convene", { method: "POST", body: JSON.stringify(payload), ...opts }),
+  athenaAddDirective: (text: string, opts?: ReqOpts) =>
+    req<{ ok: boolean; directive?: import("./types").AthenaDirective; athena?: import("./types").AthenaStatusSnapshot }>(
+      "/api/athena/directives",
+      { method: "POST", body: JSON.stringify({ text }), ...opts }
+    ),
+  athenaDeleteDirective: (directiveId: string, opts?: ReqOpts) =>
+    req<{ ok: boolean; athena?: import("./types").AthenaStatusSnapshot }>(
+      `/api/athena/directives/${encodeURIComponent(directiveId)}`,
+      { method: "DELETE", ...opts }
+    ),
+  athenaCodebaseMap: (refresh = false, opts?: ReqOpts) =>
+    req<{ ok: boolean; codebase_health?: import("./types").AthenaCodebaseHealth }>(
+      `/api/athena/codebase-map${refresh ? "?refresh=1" : ""}`,
+      opts
+    ),
+  athenaDrain: (opts?: ReqOpts) =>
+    req<{ ok: boolean; result?: Record<string, unknown>; athena?: import("./types").AthenaStatusSnapshot }>(
+      "/api/athena/drain",
+      { method: "POST", body: JSON.stringify({}), ...opts }
+    ),
+  athenaManageItem: (
+    itemId: number,
+    payload: { action: "prioritize" | "dismiss" | "retry"; priority?: number },
+    opts?: ReqOpts
+  ) =>
+    req<{ ok: boolean; result?: Record<string, unknown>; athena?: import("./types").AthenaStatusSnapshot }>(
+      `/api/athena/items/${itemId}`,
+      { method: "POST", body: JSON.stringify(payload), ...opts }
+    ),
   immuneStatus: (opts?: ReqOpts) => req<{ ok: boolean; status?: Record<string, unknown> }>("/api/immune/status", opts),
   immuneHealNow: (payload: { run_id?: string; async_mode?: boolean } = {}, opts?: ReqOpts) =>
     req<{

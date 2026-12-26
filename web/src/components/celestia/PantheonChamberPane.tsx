@@ -230,6 +230,8 @@ export function PantheonChamberPane({
             <div className="text-[10.5px] text-[var(--cel-text-3)] truncate mt-0.5">
               {isSovereign
                 ? "Private Sovereign Chamber"
+                : entityId === "athena"
+                ? "Private Chancellery Chamber · Prime Minister"
                 : `${meta.title}${shadeInfo?.mood_state ? ` · ${shadeInfo.mood_state}` : ""}`}
             </div>
           </div>

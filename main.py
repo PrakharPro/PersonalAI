@@ -758,23 +758,21 @@ async def run_backend(
             config=rsi_config,
         )
         setattr(state, "autonomous_rsi_daemon", autonomous_rsi_daemon)
-        from core.rsi.conveyor import ArchitectConveyorDaemon
+        from core.rsi.athena import AthenaChancelleryDaemon
 
-        architect_conveyor = ArchitectConveyorDaemon(
+        architect_conveyor = AthenaChancelleryDaemon(
             repo_root=PROJECT_ROOT,
             memory=memory_store,
             orchestrator=rsi_orchestrator,
             brain=brain,
-            heavenly_principles=heavenly_principles,
-            tool_registry=tool_registry,
             bus=bus,
             state=state,
             celestia_autonomy=celestia_autonomy,
             simulation_arena=simulation_arena,
-            user_twin=user_twin,
-            indexer=knowledge_indexer,
             project_orchestrator=project_orchestrator,
         )
+        rsi_orchestrator.pr_reviewer = architect_conveyor.pr_reviewer
+        setattr(state, "athena_chancellery", architect_conveyor)
         setattr(state, "architect_conveyor", architect_conveyor)
         if hasattr(celestia_autonomy, "set_architect_conveyor"):
             celestia_autonomy.set_architect_conveyor(architect_conveyor)
