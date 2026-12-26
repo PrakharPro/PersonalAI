@@ -1,15 +1,18 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  Activity,
   AlertTriangle,
   ArrowLeftRight,
   ArrowRight,
   Award,
+  Brain,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clock,
   Columns2,
   Crown,
+  ExternalLink,
   Flame,
   GitBranch,
   Layers,
@@ -24,7 +27,9 @@ import {
   ShieldOff,
   SlidersHorizontal,
   Sparkles,
+  Star,
   Tag,
+  UserMinus,
   X,
   Zap,
 } from "lucide-react";
@@ -55,6 +60,12 @@ import {
   type AffinityEdgeFilter,
   type AffinityTone,
 } from "./shadeAffinityGraph";
+import {
+  deriveFallbackShadeDossier,
+  fetchShadeDossier,
+  formatCompactTs,
+  type ShadeDossier,
+} from "./shadeRelationships";
 import {
   advanceRitualProgress,
   applySummonableRoster,
@@ -499,6 +510,856 @@ function SovereignDecreeTheatre({
   );
 }
 
+// @shade-command-center-pure:start
+export type ShadeCommandActionId = "summon" | "dismiss" | "status_check" | "memory_recall";
+
+export type ShadeLiveBadgeTone = "ok" | "cyan" | "gold" | "warn" | "err" | "neutral";
+
+export interface ShadeLiveStatusBadge {
+  shadeId: string;
+  label: string;
+  detail: string;
+  tone: ShadeLiveBadgeTone;
+  dot: boolean;
+  pulse: boolean;
+  isWorking: boolean;
+  isExiled: boolean;
+  inConclave: boolean;
+  cooldownRemainingS: number;
+  activeRunId: string | null;
+}
+
+export interface ShadeLiveStatusInput {
+  shadeId: string;
+  status?: string | null;
+  moodState?: string | null;
+  loyalty?: number | null;
+  resentment?: number | null;
+  sanctioned?: boolean | null;
+  overSoftCap?: boolean | null;
+  cooldownRemainingS?: number | null;
+  inLiveConclave?: boolean | null;
+  activeRunId?: string | null;
+  activeRunPhase?: string | null;
+  activeDecreeStage?: boolean | null;
+}
+
+export interface ShadeCommandCenterSummary {
+  totalCount: number;
+  activeCount: number;
+  workingCount: number;
+  inConclaveCount: number;
+  exiledCount: number;
+  alertCount: number;
+}
+
+export interface ShadeCommandResult {
+  ok: boolean;
+  action: ShadeCommandActionId;
+  shadeId: string;
+  message: string;
+  error?: string;
+}
+
+export interface ShadeCommandHandlers {
+  summonActive: (shadeId: string) => Promise<{ ok: boolean; message: string; error?: string }>;
+  pardonExiled: (shadeId: string) => Promise<{ ok: boolean; message: string; error?: string }>;
+  cancelActiveRun: (runId: string) => Promise<void>;
+  exileShade: (shadeId: string) => Promise<{ ok: boolean; message: string; error?: string }>;
+  checkStatus: (shadeId: string) => Promise<{ ok: boolean; message: string; error?: string }>;
+  recallMemory: (shadeId: string) => Promise<{ ok: boolean; message: string; error?: string }>;
+}
+
+const TERMINAL_RUN_PHASES = new Set(["completed", "cancelled", "errored", "timed_out"]);
+
+export function computeShadeLiveStatus(input: ShadeLiveStatusInput): ShadeLiveStatusBadge {
+  const shadeId = String(input.shadeId || "").trim();
+  const status = String(input.status || "active").trim().toLowerCase();
+  const mood = String(input.moodState || "").trim();
+  const phase = String(input.activeRunPhase || "").trim().toLowerCase();
+  const hasLiveRun = Boolean(input.activeRunId) && !TERMINAL_RUN_PHASES.has(phase);
+  const activeRunId = hasLiveRun ? String(input.activeRunId) : null;
+  const isWorking = Boolean(input.activeDecreeStage) || hasLiveRun;
+  const isExiled = status === "exiled";
+  const inConclave = Boolean(input.inLiveConclave);
+  const cooldownRemainingS = Math.max(0, Math.ceil(Number(input.cooldownRemainingS || 0)));
+  const sanctioned = Boolean(input.sanctioned);
+  const overSoftCap = Boolean(input.overSoftCap);
+
+  if (isWorking) {
+    const label = input.activeDecreeStage
+      ? "DECREE"
+      : phase === "streaming"
+      ? "STREAMING"
+      : "WORKING";
+    const tone: ShadeLiveBadgeTone = input.activeDecreeStage ? "gold" : "cyan";
+    return {
+      shadeId,
+      label,
+      detail: input.activeDecreeStage ? "Active decree stage" : `Live run (${phase || "active"})`,
+      tone,
+      dot: true,
+      pulse: true,
+      isWorking: true,
+      isExiled,
+      inConclave,
+      cooldownRemainingS,
+      activeRunId,
+    };
+  }
+  if (isExiled) {
+    return {
+      shadeId,
+      label: "EXILED",
+      detail: "Cast from Throne — summon to recall",
+      tone: "err",
+      dot: true,
+      pulse: false,
+      isWorking: false,
+      isExiled: true,
+      inConclave: false,
+      cooldownRemainingS,
+      activeRunId: null,
+    };
+  }
+  if (inConclave) {
+    return {
+      shadeId,
+      label: "CONCLAVE",
+      detail: "Deliberating in a live conclave",
+      tone: "gold",
+      dot: true,
+      pulse: true,
+      isWorking: false,
+      isExiled: false,
+      inConclave: true,
+      cooldownRemainingS,
+      activeRunId: null,
+    };
+  }
+  if (cooldownRemainingS > 0) {
+    return {
+      shadeId,
+      label: `CD ${cooldownRemainingS}s`,
+      detail: `Summoning cooldown (${cooldownRemainingS}s remaining)`,
+      tone: "warn",
+      dot: true,
+      pulse: false,
+      isWorking: false,
+      isExiled: false,
+      inConclave: false,
+      cooldownRemainingS,
+      activeRunId: null,
+    };
+  }
+  if (sanctioned) {
+    return {
+      shadeId,
+      label: "SANCTIONED",
+      detail: "Under active treasury sanction",
+      tone: "err",
+      dot: true,
+      pulse: false,
+      isWorking: false,
+      isExiled: false,
+      inConclave: false,
+      cooldownRemainingS: 0,
+      activeRunId: null,
+    };
+  }
+  if (status === "stripped") {
+    return {
+      shadeId,
+      label: "STRIPPED",
+      detail: "One or more authorities stripped",
+      tone: "err",
+      dot: true,
+      pulse: false,
+      isWorking: false,
+      isExiled: false,
+      inConclave: false,
+      cooldownRemainingS: 0,
+      activeRunId: null,
+    };
+  }
+  if (status === "censured" || overSoftCap) {
+    const isCensured = status === "censured";
+    return {
+      shadeId,
+      label: isCensured ? "CENSURED" : "OVER CAP",
+      detail: isCensured ? "Under Sovereign censure" : "Over daily token soft cap",
+      tone: "warn",
+      dot: true,
+      pulse: false,
+      isWorking: false,
+      isExiled: false,
+      inConclave: false,
+      cooldownRemainingS: 0,
+      activeRunId: null,
+    };
+  }
+  return {
+    shadeId,
+    label: "ACTIVE",
+    detail: mood ? `Ready · ${mood}` : "Ready",
+    tone: "ok",
+    dot: true,
+    pulse: false,
+    isWorking: false,
+    isExiled: false,
+    inConclave: false,
+    cooldownRemainingS: 0,
+    activeRunId: null,
+  };
+}
+
+export function summarizeCommandCenterStatus(
+  badges: readonly ShadeLiveStatusBadge[]
+): ShadeCommandCenterSummary {
+  let activeCount = 0;
+  let workingCount = 0;
+  let inConclaveCount = 0;
+  let exiledCount = 0;
+  let alertCount = 0;
+  for (const b of badges) {
+    if (b.isExiled) {
+      exiledCount += 1;
+    } else {
+      activeCount += 1;
+      if (b.tone === "warn" || b.tone === "err") alertCount += 1;
+    }
+    if (b.isWorking) workingCount += 1;
+    if (b.inConclave) inConclaveCount += 1;
+  }
+  return {
+    totalCount: badges.length,
+    activeCount,
+    workingCount,
+    inConclaveCount,
+    exiledCount,
+    alertCount,
+  };
+}
+
+export async function dispatchShadeQuickCommand(
+  action: ShadeCommandActionId,
+  badge: ShadeLiveStatusBadge,
+  handlers: ShadeCommandHandlers
+): Promise<ShadeCommandResult> {
+  const shadeId = badge.shadeId;
+  try {
+    if (action === "summon") {
+      const res = badge.isExiled
+        ? await handlers.pardonExiled(shadeId)
+        : await handlers.summonActive(shadeId);
+      return { ok: res.ok, action, shadeId, message: res.message, error: res.error };
+    }
+    if (action === "dismiss") {
+      if (badge.activeRunId) {
+        await handlers.cancelActiveRun(badge.activeRunId);
+      }
+      if (badge.isExiled) {
+        return {
+          ok: true,
+          action,
+          shadeId,
+          message: badge.activeRunId
+            ? "Active run cancelled; Shade remains exiled."
+            : "Shade is already exiled.",
+        };
+      }
+      const res = await handlers.exileShade(shadeId);
+      return { ok: res.ok, action, shadeId, message: res.message, error: res.error };
+    }
+    if (action === "status_check") {
+      const res = await handlers.checkStatus(shadeId);
+      return { ok: res.ok, action, shadeId, message: res.message, error: res.error };
+    }
+    const res = await handlers.recallMemory(shadeId);
+    return { ok: res.ok, action, shadeId, message: res.message, error: res.error };
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err || "Command failed");
+    return { ok: false, action, shadeId, message: errMsg, error: errMsg };
+  }
+}
+// @shade-command-center-pure:end
+
+const VALID_SHADE_ID_SET = new Set<string>(CELESTIA_SHADE_IDS);
+
+export interface ShadeCommandCenterProps {
+  ritualState: SummonRitualUiState;
+  onSummonShade: (shadeId: string) => Promise<{ ok: boolean; message: string; error?: string }>;
+  onRefreshRoster: () => Promise<void>;
+  isCompact: boolean;
+}
+
+export function ShadeCommandCenter({
+  ritualState,
+  onSummonShade,
+  onRefreshRoster,
+  isCompact,
+}: ShadeCommandCenterProps) {
+  const shadesStatus = useWorkbenchStore((s) => s.shadesStatus);
+  const shadesLoading = useWorkbenchStore((s) => s.shadesLoading);
+  const eventsWsConnected = useWorkbenchStore((s) => s.eventsWsConnected);
+  const celestiaRuns = useWorkbenchStore((s) => s.celestiaRuns);
+  const celestiaRunOrder = useWorkbenchStore((s) => s.celestiaRunOrder);
+  const activeDecree = useWorkbenchStore((s) => s.activeDecree);
+  const liveConclaves = useWorkbenchStore((s) => s.liveConclaves);
+  const meetingsCache = useWorkbenchStore((s) => s.meetingsCache);
+  const blackboardItems = useWorkbenchStore((s) => s.blackboardItems);
+  const activeChamberEntity = useWorkbenchStore((s) => s.activeChamberEntity);
+  const refreshShadesStatus = useWorkbenchStore((s) => s.refreshShadesStatus);
+  const runTribunalAction = useWorkbenchStore((s) => s.runTribunalAction);
+  const cancelCelestiaRun = useWorkbenchStore((s) => s.cancelCelestiaRun);
+  const closeChamberSession = useWorkbenchStore((s) => s.closeChamberSession);
+
+  const selectedShadeId = useCelestiaLayoutStore((s) => s.selectedShadeId);
+  const selectShade = useCelestiaLayoutStore((s) => s.selectShade);
+
+  const [open, setOpen] = useState(true);
+  const [targetShadeId, setTargetShadeId] = useState<string>(() =>
+    selectedShadeId && VALID_SHADE_ID_SET.has(selectedShadeId) ? selectedShadeId : "reason"
+  );
+  const [busyAction, setBusyAction] = useState<ShadeCommandActionId | null>(null);
+  const [feedback, setFeedback] = useState<(ShadeCommandResult & { ts: string }) | null>(null);
+  const [recalledDossier, setRecalledDossier] = useState<ShadeDossier | null>(null);
+  const [lastCheckedAt, setLastCheckedAt] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (selectedShadeId && VALID_SHADE_ID_SET.has(selectedShadeId)) {
+      setTargetShadeId(selectedShadeId);
+    }
+  }, [selectedShadeId]);
+
+  const activeRunByShade = useMemo(() => {
+    const map: Record<string, { runId: string; phase: string }> = {};
+    for (const runId of celestiaRunOrder || []) {
+      const r = celestiaRuns?.[runId];
+      if (!r || !r.entityId || map[r.entityId]) continue;
+      if (!TERMINAL_RUN_PHASES.has(String(r.phase || "").toLowerCase())) {
+        map[r.entityId] = { runId: r.runId, phase: String(r.phase || "") };
+      }
+    }
+    return map;
+  }, [celestiaRuns, celestiaRunOrder]);
+
+  const liveConclaveShadeSet = useMemo(() => {
+    const set = new Set<string>();
+    for (const c of Object.values(liveConclaves || {})) {
+      if (c.status === "inviting" || c.status === "streaming") {
+        if (c.callerId) set.add(c.callerId);
+        for (const id of c.inviteeIds || []) {
+          if (id) set.add(id);
+        }
+      }
+    }
+    return set;
+  }, [liveConclaves]);
+
+  const cooldownByShade = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const s of ritualState.shades || []) {
+      map[s.id] = Number(s.cooldown_remaining_s || 0);
+    }
+    return map;
+  }, [ritualState.shades]);
+
+  const liveBadges = useMemo(() => {
+    const shades = shadesStatus?.shades || {};
+    const decreeShadeId =
+      activeDecree?.running && !activeDecree.cancelled ? activeDecree.activeStageShadeId : null;
+    return CELESTIA_SHADE_IDS.map((sid) => {
+      const info = shades[sid];
+      const run = activeRunByShade[sid];
+      return computeShadeLiveStatus({
+        shadeId: sid,
+        status: info?.status,
+        moodState: info?.mood_state,
+        loyalty: info?.loyalty,
+        resentment: info?.resentment,
+        sanctioned: info?.sanctioned,
+        overSoftCap: Boolean(
+          info?.soft_cap?.over_daily_soft_cap && !info?.soft_cap?.active_dispensation
+        ),
+        cooldownRemainingS: cooldownByShade[sid] ?? 0,
+        inLiveConclave: liveConclaveShadeSet.has(sid),
+        activeRunId: run?.runId ?? null,
+        activeRunPhase: run?.phase ?? null,
+        activeDecreeStage: decreeShadeId === sid,
+      });
+    });
+  }, [shadesStatus, activeDecree, activeRunByShade, cooldownByShade, liveConclaveShadeSet]);
+
+  const summary = useMemo(() => summarizeCommandCenterStatus(liveBadges), [liveBadges]);
+  const activeBadge = useMemo(
+    () => liveBadges.find((b) => b.shadeId === targetShadeId) ?? liveBadges[0],
+    [liveBadges, targetShadeId]
+  );
+
+  const targetShade = shadesStatus?.shades?.[activeBadge.shadeId];
+  const targetVis = resolveEntityVisual(activeBadge.shadeId);
+  const targetDisp = targetShade ? computeDisposition(targetShade) : null;
+  const visibleMemoryDossier =
+    recalledDossier && recalledDossier.shade_id === activeBadge.shadeId ? recalledDossier : null;
+
+  const runCommand = async (action: ShadeCommandActionId) => {
+    if (busyAction !== null) return;
+    setBusyAction(action);
+    const tsLabel = () => {
+      const d = new Date();
+      return `${String(d.getHours()).padStart(2, "0")}:${String(d.getMinutes()).padStart(2, "0")}:${String(d.getSeconds()).padStart(2, "0")}`;
+    };
+    try {
+      const result = await dispatchShadeQuickCommand(action, activeBadge, {
+        summonActive: (sid) => onSummonShade(sid),
+        pardonExiled: async (sid) => {
+          const res = await runTribunalAction({
+            action: "pardon",
+            shade_id: sid,
+            reason: "Recalled via Throne Shade Command Center",
+          });
+          void onRefreshRoster();
+          return res.ok
+            ? { ok: true, message: `${resolveEntityVisual(sid).name} recalled from exile.` }
+            : { ok: false, message: res.error || "Failed to recall exiled Shade.", error: res.error };
+        },
+        cancelActiveRun: async (runId) => {
+          await cancelCelestiaRun(runId);
+        },
+        exileShade: async (sid) => {
+          if (activeChamberEntity === sid) closeChamberSession();
+          const res = await runTribunalAction({
+            action: "exile",
+            shade_id: sid,
+            reason: "Dismissed via Throne Shade Command Center",
+          });
+          void onRefreshRoster();
+          return res.ok
+            ? { ok: true, message: `${resolveEntityVisual(sid).name} dismissed to exile.` }
+            : { ok: false, message: res.error || "Failed to dismiss Shade.", error: res.error };
+        },
+        checkStatus: async (sid) => {
+          await Promise.all([refreshShadesStatus(false), onRefreshRoster()]);
+          const storeState = useWorkbenchStore.getState();
+          if (storeState.shadesError) {
+            return {
+              ok: false,
+              message: storeState.shadesError,
+              error: storeState.shadesError,
+            };
+          }
+          const refreshed = storeState.shadesStatus?.shades || {};
+          const count = Object.keys(refreshed).length;
+          const info = refreshed[sid];
+          setLastCheckedAt(tsLabel());
+          const detail = info
+            ? `${info.name}: ${info.status} (Loy ${info.loyalty} · Res ${info.resentment})`
+            : resolveEntityVisual(sid).name;
+          return {
+            ok: true,
+            message: `Synced ${count} Shade${count === 1 ? "" : "s"} — ${detail}.`,
+          };
+        },
+        recallMemory: async (sid) => {
+          let dossier: ShadeDossier | null = null;
+          let usedFallback = false;
+          try {
+            const remote = await fetchShadeDossier(sid, undefined, 8);
+            if (remote?.ok) dossier = remote;
+          } catch {
+            usedFallback = true;
+          }
+          if (!dossier) {
+            dossier = deriveFallbackShadeDossier(
+              sid,
+              shadesStatus,
+              meetingsCache,
+              blackboardItems,
+              8
+            );
+            usedFallback = true;
+          }
+          if (!dossier) {
+            return {
+              ok: false,
+              message: `No memory dossier available for ${resolveEntityVisual(sid).name}.`,
+              error: "Dossier unavailable",
+            };
+          }
+          setRecalledDossier(dossier);
+          return {
+            ok: true,
+            message: `Recalled ${dossier.memory_total} memor${dossier.memory_total === 1 ? "y" : "ies"} for ${dossier.name} (${dossier.memory_pinned_count} pinned${usedFallback ? ", cached" : ""}).`,
+          };
+        },
+      });
+      setFeedback({ ...result, ts: tsLabel() });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  return (
+    <section
+      aria-label="Shade Command Center"
+      data-testid="shade-command-center"
+      className="cel-panel overflow-hidden"
+    >
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        aria-expanded={open}
+        className="w-full px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-left hover:bg-[var(--cel-hover)] transition"
+      >
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          <Zap className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--cel-cyan)" }} />
+          <span className="text-[12.5px] font-semibold text-[var(--cel-text-1)]">
+            Shade Command Center
+          </span>
+          <StatusChip
+            label={eventsWsConnected ? "LIVE" : "STANDBY"}
+            tone={eventsWsConnected ? "ok" : "warn"}
+            dot
+            pulse={eventsWsConnected}
+            size="sm"
+          />
+          <StatusChip
+            label={`${summary.activeCount}/${summary.totalCount} Active`}
+            tone={summary.activeCount > 0 ? "cyan" : "neutral"}
+            size="sm"
+          />
+          {summary.workingCount > 0 && (
+            <StatusChip
+              label={`${summary.workingCount} Working`}
+              tone="cyan"
+              dot
+              pulse
+              size="sm"
+            />
+          )}
+          {summary.inConclaveCount > 0 && (
+            <StatusChip
+              label={`${summary.inConclaveCount} In Conclave`}
+              tone="gold"
+              size="sm"
+            />
+          )}
+          {summary.exiledCount > 0 && (
+            <StatusChip label={`${summary.exiledCount} Exiled`} tone="err" size="sm" />
+          )}
+          {lastCheckedAt && (
+            <span className="text-[10px] font-mono tabular-nums text-[var(--cel-text-3)]">
+              Checked {lastCheckedAt}
+            </span>
+          )}
+        </div>
+        {open ? (
+          <ChevronUp className="w-4 h-4 shrink-0 text-[var(--cel-text-3)]" />
+        ) : (
+          <ChevronDown className="w-4 h-4 shrink-0 text-[var(--cel-text-3)]" />
+        )}
+      </button>
+
+      {open && (
+        <div
+          className="px-3.5 pb-3.5 pt-2.5 border-t space-y-2.5"
+          style={{ borderColor: "var(--cel-hairline)" }}
+        >
+          {/* 6-Shade Quick-Select & Live Status Badge Strip */}
+          <div className="flex flex-wrap gap-1.5" role="group" aria-label="Shade live status badges">
+            {liveBadges.map((b) => {
+              const vis = resolveEntityVisual(b.shadeId);
+              const selected = activeBadge.shadeId === b.shadeId;
+              return (
+                <button
+                  key={b.shadeId}
+                  type="button"
+                  onClick={() => setTargetShadeId(b.shadeId)}
+                  aria-pressed={selected}
+                  title={`${vis.name} — ${b.detail}`}
+                  className="inline-flex items-center gap-1.5 px-2 py-1 rounded-[var(--cel-r-control)] border text-[11px] transition"
+                  style={{
+                    backgroundColor: selected ? "var(--cel-cyan-soft)" : "var(--cel-void)",
+                    borderColor: selected ? "var(--cel-cyan-line)" : "var(--cel-hairline)",
+                    color: selected ? "var(--cel-text-1)" : "var(--cel-text-2)",
+                  }}
+                >
+                  <EntitySigil entityId={b.shadeId} size={12} />
+                  <span className="font-semibold">{vis.shortName}</span>
+                  <StatusChip
+                    label={b.label}
+                    tone={b.tone}
+                    dot={b.dot}
+                    pulse={b.pulse}
+                    size="sm"
+                  />
+                </button>
+              );
+            })}
+          </div>
+
+          {/* Target Shade Telemetry + 4 Quick Actions */}
+          <div
+            className="rounded-[var(--cel-r-control)] border p-2.5 flex flex-col lg:flex-row lg:items-center justify-between gap-2.5"
+            style={{ backgroundColor: "var(--cel-void)", borderColor: "var(--cel-hairline)" }}
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              <EntityMedallion
+                entityId={activeBadge.shadeId}
+                size={isCompact ? "sm" : "md"}
+                variant="orbital"
+                status={targetShade?.status}
+                mood={targetShade?.mood_state}
+                working={activeBadge.isWorking}
+              />
+              <div className="min-w-0 space-y-0.5">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <span
+                    className="text-[12.5px] font-semibold truncate"
+                    style={{ color: targetVis.accentVar }}
+                  >
+                    {targetShade?.name || targetVis.name}
+                  </span>
+                  <StatusChip
+                    label={activeBadge.label}
+                    tone={activeBadge.tone}
+                    dot={activeBadge.dot}
+                    pulse={activeBadge.pulse}
+                    size="sm"
+                  />
+                  {targetDisp && (
+                    <StatusChip label={targetDisp.label} tone={targetDisp.tone} size="sm" />
+                  )}
+                </div>
+                <div className="text-[10.5px] font-mono tabular-nums text-[var(--cel-text-3)] truncate">
+                  {targetShade
+                    ? `Loy ${targetShade.loyalty} · Res ${targetShade.resentment} · Mer ${targetShade.merit_score} · ${targetShade.current_tier}`
+                    : activeBadge.detail}
+                </div>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                data-testid="shade-cmd-summon"
+                aria-label="Summon selected shade"
+                disabled={busyAction !== null}
+                onClick={() => void runCommand("summon")}
+                className="cel-btn cel-btn-gold h-8 px-2.5 text-[11px] font-semibold disabled:opacity-45"
+              >
+                {busyAction === "summon" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Flame className="w-3.5 h-3.5" />
+                )}
+                {activeBadge.isExiled ? "Summon (Recall)" : "Summon"}
+              </button>
+
+              <button
+                type="button"
+                data-testid="shade-cmd-dismiss"
+                aria-label="Dismiss selected shade"
+                disabled={busyAction !== null || (activeBadge.isExiled && !activeBadge.activeRunId)}
+                onClick={() => void runCommand("dismiss")}
+                className="cel-btn cel-btn-danger h-8 px-2.5 text-[11px] font-semibold disabled:opacity-45"
+              >
+                {busyAction === "dismiss" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <UserMinus className="w-3.5 h-3.5" />
+                )}
+                Dismiss
+              </button>
+
+              <button
+                type="button"
+                data-testid="shade-cmd-status"
+                aria-label="Check shade status"
+                disabled={busyAction !== null}
+                onClick={() => void runCommand("status_check")}
+                className="cel-btn h-8 px-2.5 text-[11px] font-semibold disabled:opacity-45"
+              >
+                {busyAction === "status_check" || shadesLoading ? (
+                  <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Activity className="w-3.5 h-3.5" />
+                )}
+                Status Check
+              </button>
+
+              <button
+                type="button"
+                data-testid="shade-cmd-memory"
+                aria-label="Recall shade memories"
+                disabled={busyAction !== null}
+                onClick={() => void runCommand("memory_recall")}
+                className="cel-btn cel-btn-cyan h-8 px-2.5 text-[11px] font-semibold disabled:opacity-45"
+              >
+                {busyAction === "memory_recall" ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Brain className="w-3.5 h-3.5" />
+                )}
+                Memory Recall
+              </button>
+            </div>
+          </div>
+
+          {/* Live Feedback Strip */}
+          {feedback && (
+            <div
+              data-testid="shade-cmd-feedback"
+              role={feedback.ok ? "status" : "alert"}
+              aria-live="polite"
+              className="rounded-[var(--cel-r-control)] border px-3 py-2 flex items-center justify-between gap-2 text-[11.5px]"
+              style={{
+                backgroundColor: feedback.ok
+                  ? "var(--cel-state-ok-soft)"
+                  : "var(--cel-state-err-soft)",
+                borderColor: feedback.ok
+                  ? "var(--cel-state-ok-line)"
+                  : "var(--cel-state-err-line)",
+                color: feedback.ok ? "var(--cel-state-ok)" : "var(--cel-state-err)",
+              }}
+            >
+              <span className="inline-flex items-center gap-1.5 min-w-0">
+                {feedback.ok ? (
+                  <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                ) : (
+                  <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span className="truncate">{feedback.message}</span>
+                <span className="text-[10px] font-mono tabular-nums opacity-75 shrink-0">
+                  {feedback.ts}
+                </span>
+              </span>
+              <button
+                type="button"
+                aria-label="Dismiss command feedback"
+                onClick={() => setFeedback(null)}
+                className="shrink-0 opacity-80 hover:opacity-100"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {/* Inline Memory Recall Tray */}
+          {visibleMemoryDossier && (
+            <div
+              data-testid="shade-cmd-memory-panel"
+              aria-label="Shade Memory Recall Results"
+              className="rounded-[var(--cel-r-control)] border p-2.5 space-y-2"
+              style={{ backgroundColor: "var(--cel-void)", borderColor: "var(--cel-cyan-line)" }}
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                  <Brain className="w-3.5 h-3.5 shrink-0" style={{ color: "var(--cel-cyan)" }} />
+                  <span className="text-[11.5px] font-semibold text-[var(--cel-text-1)]">
+                    {visibleMemoryDossier.name} Memories
+                  </span>
+                  <StatusChip
+                    label={`${visibleMemoryDossier.memory_total} Total`}
+                    tone="cyan"
+                    size="sm"
+                  />
+                  {visibleMemoryDossier.memory_pinned_count > 0 && (
+                    <StatusChip
+                      label={`${visibleMemoryDossier.memory_pinned_count} Pinned`}
+                      tone="gold"
+                      size="sm"
+                    />
+                  )}
+                  {Object.entries(visibleMemoryDossier.memory_kind_counts || {})
+                    .slice(0, 4)
+                    .map(([kind, count]) => (
+                      <StatusChip
+                        key={kind}
+                        label={`${kind} ${count}`}
+                        tone={kind === "grievance" ? "err" : kind === "rivalry" ? "warn" : "neutral"}
+                        size="sm"
+                      />
+                    ))}
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => selectShade(visibleMemoryDossier.shade_id, true)}
+                    className="cel-btn h-6 px-2 text-[10px]"
+                  >
+                    Full Dossier
+                    <ExternalLink className="w-2.5 h-2.5" />
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Close memory recall panel"
+                    onClick={() => setRecalledDossier(null)}
+                    className="text-[var(--cel-text-3)] hover:text-[var(--cel-text-1)]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {visibleMemoryDossier.memory_highlights.length === 0 ? (
+                <div className="text-[11px] text-[var(--cel-text-3)] py-1">
+                  No recorded memories yet for {visibleMemoryDossier.name}.
+                </div>
+              ) : (
+                <div className="space-y-1.5">
+                  {visibleMemoryDossier.memory_highlights.slice(0, 5).map((mem) => (
+                    <div
+                      key={mem.id}
+                      className="px-2.5 py-1.5 rounded-[var(--cel-r-control)] border flex items-start justify-between gap-2 text-[11px]"
+                      style={{
+                        backgroundColor: "var(--cel-surface)",
+                        borderColor: mem.pinned ? "var(--cel-gold-line)" : "var(--cel-hairline)",
+                      }}
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1">
+                          {mem.pinned && (
+                            <Star
+                              className="w-3 h-3 shrink-0"
+                              style={{ color: "var(--cel-gold)" }}
+                            />
+                          )}
+                          <StatusChip
+                            label={mem.kind}
+                            tone={
+                              mem.kind === "grievance"
+                                ? "err"
+                                : mem.kind === "redemption" || mem.kind === "triumph"
+                                ? "ok"
+                                : mem.kind === "rivalry"
+                                ? "warn"
+                                : "gold"
+                            }
+                            size="sm"
+                          />
+                          <span className="text-[10px] font-mono tabular-nums text-[var(--cel-text-3)]">
+                            sal {mem.salience_score} · w{mem.weight}
+                          </span>
+                        </div>
+                        <div className="text-[var(--cel-text-1)] leading-snug">{mem.summary}</div>
+                      </div>
+                      <span className="text-[10px] font-mono tabular-nums text-[var(--cel-text-3)] shrink-0">
+                        {formatCompactTs(mem.ts)}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+    </section>
+  );
+}
+
 export function ThroneWorkspace({
   density,
   isCompactStage,
@@ -680,8 +1541,24 @@ export function ThroneWorkspace({
     ritualTimersRef.current = [];
   };
 
-  const handleSummonRitual = async (shadeId: string) => {
-    if (ritualState.activeRitual) return;
+  const refreshSummonRoster = async () => {
+    try {
+      const data = await loadSummonableShades(ritualState.selectedConclaveId);
+      if (data?.ok) {
+        setRitualState((prev) => applySummonableRoster(prev, data, Date.now()));
+      }
+    } catch {
+      // Keep current roster state cleanly on transient error
+    }
+  };
+
+  const handleSummonRitual = async (
+    shadeId: string
+  ): Promise<{ ok: boolean; message: string; error?: string }> => {
+    if (ritualState.activeRitual) {
+      const busyMsg = "A summoning ritual is already in progress.";
+      return { ok: false, message: busyMsg, error: busyMsg };
+    }
     clearRitualTimers();
     setRitualState((prev) => beginSummonRitual(prev, shadeId));
     ritualTimersRef.current.push(
@@ -708,10 +1585,15 @@ export function ThroneWorkspace({
         )
       );
       void refreshShadesStatus(true);
+      return {
+        ok: true,
+        message: `${res.shade_name} summoned via ${res.ritual_name} (−${res.cost_deducted} Essence)`,
+      };
     } catch (err) {
       clearRitualTimers();
       const msg = err instanceof Error ? err.message : "Summoning ritual failed.";
       setRitualState((prev) => failSummonRitual(prev, msg));
+      return { ok: false, message: msg, error: msg };
     }
   };
 
@@ -1486,6 +2368,14 @@ export function ThroneWorkspace({
 
       {/* 2. Elevated Sovereign Decree Theatre (immediately below Command Console, Stage 0/5+) */}
       {activeDecree && <SovereignDecreeTheatre isCompactStage={isCompactStage} />}
+
+      {/* 2b. Shade Command Center with Quick Actions & Live Status Badges */}
+      <ShadeCommandCenter
+        ritualState={ritualState}
+        onSummonShade={handleSummonRitual}
+        onRefreshRoster={refreshSummonRoster}
+        isCompact={isCompact}
+      />
 
       {/* 3. Latest Edict Proclamation Banner */}
       {latestEdict && (
