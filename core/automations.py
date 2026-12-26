@@ -463,6 +463,7 @@ class AutomationEngine:
         self._last_minute_key: str = ""
         self._cooldown_until: dict[int, float] = {}
         self._seen_files: dict[int, set[str]] = {}
+        self._uia_som_rescue_hook: Any = None
 
     def wake(self) -> None:
         """Wake cron and file-watcher loops immediately after automation CRUD changes."""
@@ -514,6 +515,12 @@ class AutomationEngine:
                     name="automations.worker_finished",
                 )
             )
+        try:
+            from core.synapses import win32_window_automations_synapse
+
+            self._uia_som_rescue_hook = win32_window_automations_synapse.register_ui_a_som_rescue_hook(self)
+        except Exception:
+            logger.debug("Failed registering UIA SoM rescue hook", exc_info=True)
 
     async def stop(self) -> None:
         self._stop_event.set()
@@ -524,6 +531,12 @@ class AutomationEngine:
             except Exception:
                 pass
         self._unsubs.clear()
+        if self._uia_som_rescue_hook is not None and hasattr(self._uia_som_rescue_hook, "detach"):
+            try:
+                self._uia_som_rescue_hook.detach()
+            except Exception:
+                pass
+            self._uia_som_rescue_hook = None
         for t in (self._task, self._file_task):
             if t is not None and not t.done():
                 t.cancel()
@@ -700,6 +713,11 @@ class AutomationEngine:
                         )
             except Exception:
                 logger.warning("Automation app_event evaluation failed for entry %r", a, exc_info=True)
+        if self._uia_som_rescue_hook is not None and hasattr(self._uia_som_rescue_hook, "handle_window_event"):
+            try:
+                await self._uia_som_rescue_hook.handle_window_event(event)
+            except Exception:
+                logger.debug("UIA SoM rescue window event handling failed", exc_info=True)
 
     async def _on_system_event(self, event: Event) -> None:
         if self._memory is None or not hasattr(self._memory, "list_automations"):
@@ -755,6 +773,11 @@ class AutomationEngine:
                         )
             except Exception:
                 logger.warning("Automation system_threshold evaluation failed for entry %r", a, exc_info=True)
+        if not is_passive_vitals and self._uia_som_rescue_hook is not None and hasattr(self._uia_som_rescue_hook, "handle_window_event"):
+            try:
+                await self._uia_som_rescue_hook.handle_window_event(event)
+            except Exception:
+                logger.debug("UIA SoM rescue system event handling failed", exc_info=True)
 
     async def _on_worker_job_finished(self, event: Event) -> None:
         if self._memory is None or not hasattr(self._memory, "record_automation_run"):
