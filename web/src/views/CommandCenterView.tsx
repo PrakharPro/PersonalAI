@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   Activity,
   BarChart3,
@@ -7,6 +7,7 @@ import {
   ChevronDown,
   ChevronRight,
   Clock,
+  Cpu,
   Crown,
   Database,
   ExternalLink,
@@ -20,6 +21,7 @@ import {
   Infinity as InfinityIcon,
   LayoutGrid,
   Loader2,
+  MessageSquare,
   Network,
   Orbit,
   Pause,
@@ -33,6 +35,7 @@ import {
   Sparkles,
   Terminal,
   Users,
+  Workflow,
   Wrench,
   X,
 } from "lucide-react";
@@ -432,6 +435,921 @@ export function buildMemoryJournalJumpHistoryState(
   return base;
 }
 // --- PURE MEMORY JUMP HELPERS END ---
+
+// --- PURE COMMAND PALETTE HELPERS START ---
+export type CommandPaletteCategory =
+  | "Navigation"
+  | "Celestia"
+  | "Steward"
+  | "Cockpit"
+  | "Recent Celestia Runs"
+  | (string & {});
+
+export type CommandPaletteIconKey =
+  | "runs"
+  | "memory"
+  | "capabilities"
+  | "celestia"
+  | "throne"
+  | "conclaves"
+  | "ouroboros"
+  | "steward"
+  | "chat"
+  | "search"
+  | "camera"
+  | "refresh"
+  | "shield"
+  | "sparkles"
+  | "settings"
+  | "activity";
+
+export type CommandPaletteCapabilitiesTab =
+  | "skills"
+  | "mcp"
+  | "automations"
+  | "workflows"
+  | "forge"
+  | "apps";
+
+export type CommandPaletteCelestiaTab =
+  | "throne"
+  | "conclaves"
+  | "parliament"
+  | "tot"
+  | "foresight"
+  | "evolver"
+  | "arena"
+  | "ouroboros";
+
+export type CommandPaletteSettingsTab =
+  | "general"
+  | "providers"
+  | "voice"
+  | "companion"
+  | "remote";
+
+export type FuzzyHighlightSpan = readonly [number, number];
+
+export interface CommandCenterPaletteItem {
+  id: string;
+  category: CommandPaletteCategory;
+  label: string;
+  description?: string;
+  shortcut?: string;
+  keywords?: readonly string[];
+  iconKey?: CommandPaletteIconKey;
+  priority?: number;
+  onSelect: () => void;
+}
+
+export interface CommandCenterPaletteMatch {
+  item: CommandCenterPaletteItem;
+  score: number;
+  labelSpans: FuzzyHighlightSpan[];
+  matchedField: "all" | "label" | "keyword" | "description" | "category" | "multi";
+}
+
+export interface CommandCenterPaletteRegistry {
+  register: (item: CommandCenterPaletteItem) => () => void;
+  registerMany: (items: readonly CommandCenterPaletteItem[]) => () => void;
+  unregister: (id: string) => boolean;
+  has: (id: string) => boolean;
+  get: (id: string) => CommandCenterPaletteItem | undefined;
+  clear: () => void;
+  list: () => CommandCenterPaletteItem[];
+  filter: (query: string) => CommandCenterPaletteMatch[];
+}
+
+export interface CommandCenterPaletteRunSummary {
+  runId: string;
+  label: string;
+  phase: string;
+  statusDetail?: string;
+}
+
+export interface CommandCenterPaletteContext {
+  stewardEnabled?: boolean;
+  ragPanelCollapsed?: boolean;
+  activeMissions?: number;
+  pendingProposals?: number;
+  recentCelestiaRuns?: readonly CommandCenterPaletteRunSummary[];
+}
+
+export interface CommandCenterPaletteHandlers {
+  closePalette: () => void;
+  openRuns: () => void;
+  openMemoryJournal: () => void;
+  openCapabilities: (tab?: CommandPaletteCapabilitiesTab) => void;
+  openChat: () => void;
+  openCelestia: (tab?: CommandPaletteCelestiaTab) => void;
+  openShadeConclave: () => void;
+  runStewardSweep: () => void;
+  toggleStewardEnabled: () => void;
+  createSnapshot: () => void;
+  refreshCockpit: () => void;
+  toggleRagTraces: () => void;
+  toggleCouncilMode: () => void;
+  openSettings: (tab?: CommandPaletteSettingsTab) => void;
+  openGlobalPalette?: () => void;
+}
+
+export interface PaletteKeyboardEventLike {
+  key: string;
+  code?: string;
+  ctrlKey?: boolean;
+  metaKey?: boolean;
+  altKey?: boolean;
+  shiftKey?: boolean;
+}
+
+export type PaletteKeyAction =
+  | { type: "open" }
+  | { type: "close" }
+  | { type: "close_for_global" }
+  | { type: "move"; delta: 1 | -1 }
+  | { type: "first" }
+  | { type: "last" }
+  | { type: "select" };
+
+const PALETTE_WORD_BOUNDARY_RE = /[\s/_\-.:&·()—–]/;
+
+function isPaletteWordBoundary(lowerText: string, idx: number): boolean {
+  return idx === 0 || PALETTE_WORD_BOUNDARY_RE.test(lowerText[idx - 1]);
+}
+
+export function mergePaletteHighlightSpans(
+  spans: readonly FuzzyHighlightSpan[]
+): FuzzyHighlightSpan[] {
+  if (spans.length <= 1) return spans.map((s) => [s[0], s[1]] as const);
+  const sorted = [...spans].sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  const merged: Array<[number, number]> = [[sorted[0][0], sorted[0][1]]];
+  for (let i = 1; i < sorted.length; i += 1) {
+    const cur = merged[merged.length - 1];
+    const next = sorted[i];
+    if (next[0] <= cur[1]) {
+      cur[1] = Math.max(cur[1], next[1]);
+    } else {
+      merged.push([next[0], next[1]]);
+    }
+  }
+  return merged;
+}
+
+function canPaletteSubsequenceMatch(
+  haystack: string,
+  needle: string,
+  hStart: number,
+  nStart: number
+): boolean {
+  let hi = hStart;
+  for (let ni = nStart; ni < needle.length; ni += 1) {
+    const found = haystack.indexOf(needle[ni], hi);
+    if (found < 0) return false;
+    hi = found + 1;
+  }
+  return true;
+}
+
+function buildPaletteSubsequenceIndices(
+  lower: string,
+  token: string,
+  preferBoundaries: boolean
+): number[] | null {
+  const indices: number[] = [];
+  let pos = 0;
+  for (let ti = 0; ti < token.length; ti += 1) {
+    const ch = token[ti];
+    const prev = indices.length > 0 ? indices[indices.length - 1] : -1;
+    let chosen = -1;
+
+    if (preferBoundaries) {
+      let scan = pos;
+      while (scan < lower.length) {
+        const found = lower.indexOf(ch, scan);
+        if (found < 0) break;
+        if (found === prev + 1 || isPaletteWordBoundary(lower, found)) {
+          if (canPaletteSubsequenceMatch(lower, token, found + 1, ti + 1)) {
+            chosen = found;
+            break;
+          }
+        }
+        scan = found + 1;
+      }
+    }
+
+    if (chosen < 0) {
+      chosen = lower.indexOf(ch, pos);
+      if (chosen < 0) return null;
+    }
+
+    indices.push(chosen);
+    pos = chosen + 1;
+  }
+  return indices;
+}
+
+function scorePaletteSubsequence(
+  lower: string,
+  token: string,
+  indices: readonly number[]
+): number {
+  let score = 55;
+  let allBoundaries = true;
+  for (let k = 0; k < indices.length; k += 1) {
+    const idx = indices[k];
+    const prev = k > 0 ? indices[k - 1] : -1;
+    const boundary = isPaletteWordBoundary(lower, idx);
+    if (!boundary) allBoundaries = false;
+
+    if (k > 0 && idx === prev + 1) {
+      score += 10;
+    } else if (boundary) {
+      score += 12;
+    } else if (k > 0) {
+      score -= Math.min(6, idx - prev - 1);
+    }
+  }
+  if (token.length >= 2 && allBoundaries) {
+    score += 18;
+  }
+  const spread = indices[indices.length - 1] - indices[0] + 1 - token.length;
+  score -= Math.min(18, Math.floor(Math.max(0, spread) / 2));
+  return Math.max(15, Math.min(105, score));
+}
+
+export function fuzzyScoreText(
+  text: string,
+  rawToken: string
+): { score: number; spans: FuzzyHighlightSpan[] } | null {
+  const token = rawToken.trim().toLowerCase();
+  if (!token) return { score: 0, spans: [] };
+  if (!text) return null;
+
+  const lower = text.toLowerCase();
+  const lenRatio = token.length / Math.max(1, text.length);
+
+  if (lower === token) {
+    return { score: 200, spans: [[0, text.length]] };
+  }
+
+  if (lower.startsWith(token)) {
+    return { score: 165 + Math.round(lenRatio * 20), spans: [[0, token.length]] };
+  }
+
+  let searchFrom = 0;
+  while (searchFrom < lower.length) {
+    const idx = lower.indexOf(token, searchFrom);
+    if (idx < 0) break;
+    if (isPaletteWordBoundary(lower, idx)) {
+      return {
+        score: 140 - Math.min(20, idx) + Math.round(lenRatio * 12),
+        spans: [[idx, idx + token.length]],
+      };
+    }
+    searchFrom = idx + 1;
+  }
+
+  const subIdx = lower.indexOf(token);
+  if (subIdx >= 0) {
+    return {
+      score: 110 - Math.min(20, subIdx) + Math.round(lenRatio * 10),
+      spans: [[subIdx, subIdx + token.length]],
+    };
+  }
+
+  const candBoundary = buildPaletteSubsequenceIndices(lower, token, true);
+  const candEarliest = buildPaletteSubsequenceIndices(lower, token, false);
+  if (!candBoundary && !candEarliest) return null;
+
+  const scoreA = candBoundary ? scorePaletteSubsequence(lower, token, candBoundary) : -1;
+  const scoreB = candEarliest ? scorePaletteSubsequence(lower, token, candEarliest) : -1;
+  const bestIndices = scoreA >= scoreB ? candBoundary! : candEarliest!;
+  const bestScore = Math.max(scoreA, scoreB);
+
+  const rawSpans: FuzzyHighlightSpan[] = bestIndices.map((idx) => [idx, idx + 1] as const);
+  return { score: bestScore, spans: mergePaletteHighlightSpans(rawSpans) };
+}
+
+function matchPaletteTokenAgainstItem(
+  item: CommandCenterPaletteItem,
+  token: string
+): {
+  score: number;
+  labelSpans: FuzzyHighlightSpan[];
+  field: "label" | "keyword" | "description" | "category";
+} | null {
+  const lowerToken = token.toLowerCase();
+  const labelHit = fuzzyScoreText(item.label, lowerToken);
+  let bestScore = labelHit ? labelHit.score : -1;
+  let bestField: "label" | "keyword" | "description" | "category" = "label";
+
+  if (item.keywords && item.keywords.length > 0) {
+    let bestKw = -1;
+    for (const kw of item.keywords) {
+      if (!kw) continue;
+      if (kw.toLowerCase() === lowerToken) {
+        bestKw = Math.max(bestKw, 155);
+      } else {
+        const kwHit = fuzzyScoreText(kw, lowerToken);
+        if (kwHit) bestKw = Math.max(bestKw, Math.round(kwHit.score * 0.85));
+      }
+    }
+    if (bestKw >= 0) {
+      const adjustedKw = labelHit ? bestKw + 10 : bestKw;
+      if (adjustedKw > bestScore) {
+        bestScore = adjustedKw;
+        bestField = "keyword";
+      }
+    }
+  }
+
+  if (item.description) {
+    const descHit = fuzzyScoreText(item.description, lowerToken);
+    if (descHit) {
+      const weighted = Math.round(descHit.score * 0.72);
+      if (weighted > bestScore) {
+        bestScore = weighted;
+        bestField = "description";
+      }
+    }
+  }
+
+  const catHit = fuzzyScoreText(item.category, lowerToken);
+  if (catHit) {
+    const weighted = Math.round(catHit.score * 0.65);
+    if (weighted > bestScore) {
+      bestScore = weighted;
+      bestField = "category";
+    }
+  }
+
+  if (bestScore < 0) return null;
+  return {
+    score: bestScore,
+    labelSpans: labelHit ? labelHit.spans : [],
+    field: bestField,
+  };
+}
+
+export function scoreCommandCenterPaletteItem(
+  item: CommandCenterPaletteItem,
+  rawQuery: string
+): CommandCenterPaletteMatch | null {
+  const q = rawQuery.trim();
+  if (!q) {
+    return { item, score: 0, labelSpans: [], matchedField: "all" };
+  }
+
+  const fullHit = matchPaletteTokenAgainstItem(item, q);
+  const tokens = q.split(/\s+/).filter(Boolean);
+
+  let multiHit: CommandCenterPaletteMatch | null = null;
+  if (tokens.length > 1) {
+    let totalScore = 0;
+    let allInLabel = true;
+    const collectedSpans: FuzzyHighlightSpan[] = [];
+    let failed = false;
+
+    for (const tok of tokens) {
+      const hit = matchPaletteTokenAgainstItem(item, tok);
+      if (!hit) {
+        failed = true;
+        break;
+      }
+      totalScore += hit.score;
+      if (hit.labelSpans.length === 0) {
+        allInLabel = false;
+      } else {
+        collectedSpans.push(...hit.labelSpans);
+      }
+    }
+
+    if (!failed) {
+      multiHit = {
+        item,
+        score: Math.round(totalScore / tokens.length) + (allInLabel ? 10 : 0),
+        labelSpans: mergePaletteHighlightSpans(collectedSpans),
+        matchedField: "multi",
+      };
+    }
+  }
+
+  if (!fullHit && !multiHit) return null;
+
+  const fullMatch: CommandCenterPaletteMatch | null = fullHit
+    ? {
+        item,
+        score: fullHit.score,
+        labelSpans: fullHit.labelSpans,
+        matchedField: fullHit.field,
+      }
+    : null;
+
+  if (multiHit && (!fullMatch || multiHit.score >= fullMatch.score)) {
+    return multiHit;
+  }
+  return fullMatch;
+}
+
+export function filterCommandCenterPaletteItems(
+  items: readonly CommandCenterPaletteItem[],
+  query: string
+): CommandCenterPaletteMatch[] {
+  if (!query.trim()) {
+    return items.map((item) => ({
+      item,
+      score: 0,
+      labelSpans: [],
+      matchedField: "all" as const,
+    }));
+  }
+
+  const ranked: Array<{ match: CommandCenterPaletteMatch; origIdx: number }> = [];
+  for (let i = 0; i < items.length; i += 1) {
+    const match = scoreCommandCenterPaletteItem(items[i], query);
+    if (match) ranked.push({ match, origIdx: i });
+  }
+
+  ranked.sort(
+    (a, b) =>
+      b.match.score - a.match.score ||
+      (b.match.item.priority ?? 0) - (a.match.item.priority ?? 0) ||
+      a.origIdx - b.origIdx
+  );
+  return ranked.map((r) => r.match);
+}
+
+export function createCommandCenterPaletteRegistry(
+  initialItems?: readonly CommandCenterPaletteItem[]
+): CommandCenterPaletteRegistry {
+  const store = new Map<string, CommandCenterPaletteItem>();
+
+  const register = (item: CommandCenterPaletteItem): (() => void) => {
+    store.set(item.id, item);
+    return () => {
+      if (store.get(item.id) === item) {
+        store.delete(item.id);
+      }
+    };
+  };
+
+  const registerMany = (items: readonly CommandCenterPaletteItem[]): (() => void) => {
+    const unsubs = items.map((item) => register(item));
+    return () => {
+      for (const unsub of unsubs) unsub();
+    };
+  };
+
+  if (initialItems && initialItems.length > 0) {
+    registerMany(initialItems);
+  }
+
+  const list = (): CommandCenterPaletteItem[] => Array.from(store.values());
+
+  return {
+    register,
+    registerMany,
+    unregister: (id: string) => store.delete(id),
+    has: (id: string) => store.has(id),
+    get: (id: string) => store.get(id),
+    clear: () => store.clear(),
+    list,
+    filter: (query: string) => filterCommandCenterPaletteItems(list(), query),
+  };
+}
+
+export function buildCommandCenterPaletteCommands(
+  context: CommandCenterPaletteContext,
+  handlers: CommandCenterPaletteHandlers
+): CommandCenterPaletteItem[] {
+  const close = handlers.closePalette;
+  const activeMissions = Number(context.activeMissions ?? 0);
+  const pendingProposals = Number(context.pendingProposals ?? 0);
+
+  const list: CommandCenterPaletteItem[] = [
+    // Navigation
+    {
+      id: "nav:runs",
+      category: "Navigation",
+      label: "Runs & Autonomous Missions",
+      description:
+        activeMissions > 0
+          ? `${activeMissions} active mission${activeMissions === 1 ? "" : "s"} • teams & analytics`
+          : "Missions, agent teams, plans & execution console",
+      shortcut: "Ctrl+2",
+      keywords: [
+        "runs",
+        "missions",
+        "teams",
+        "agents",
+        "subagents",
+        "workflows",
+        "plans",
+        "analytics",
+        "execution",
+      ],
+      iconKey: "runs",
+      priority: 10,
+      onSelect: () => {
+        close();
+        handlers.openRuns();
+      },
+    },
+    {
+      id: "nav:memory",
+      category: "Navigation",
+      label: "Memory Journal & Context Vault",
+      description: "Facts, activity ledger, knowledge graph & recall",
+      shortcut: "Ctrl+4",
+      keywords: ["memory", "journal", "facts", "graph", "rag", "recall", "fixes", "vault", "mj"],
+      iconKey: "memory",
+      priority: 10,
+      onSelect: () => {
+        close();
+        handlers.openMemoryJournal();
+      },
+    },
+    {
+      id: "nav:capabilities",
+      category: "Navigation",
+      label: "Capabilities — Skills, MCP & Tools",
+      description: "Skills, MCP servers, automations & workflows",
+      shortcut: "Ctrl+3",
+      keywords: [
+        "capabilities",
+        "skills",
+        "mcp",
+        "automations",
+        "workflows",
+        "tools",
+        "forge",
+        "apps",
+      ],
+      iconKey: "capabilities",
+      priority: 10,
+      onSelect: () => {
+        close();
+        handlers.openCapabilities();
+      },
+    },
+    {
+      id: "nav:forge",
+      category: "Navigation",
+      label: "Capabilities — Tool Forge",
+      description: "Write, self-test & hot-load Python tools live",
+      keywords: ["forge", "tools", "python", "capabilities", "hotload"],
+      iconKey: "capabilities",
+      priority: 8,
+      onSelect: () => {
+        close();
+        handlers.openCapabilities("forge");
+      },
+    },
+    {
+      id: "nav:apps",
+      category: "Navigation",
+      label: "Capabilities — App Studio",
+      description: "Launch persistent interactive Mini-Apps",
+      keywords: ["apps", "studio", "mini-apps", "capabilities"],
+      iconKey: "capabilities",
+      priority: 8,
+      onSelect: () => {
+        close();
+        handlers.openCapabilities("apps");
+      },
+    },
+    {
+      id: "nav:chat",
+      category: "Navigation",
+      label: "Chat Stage",
+      description: "Return to conversation stream & live composer",
+      shortcut: "Ctrl+1",
+      keywords: ["chat", "conversation", "composer", "messages"],
+      iconKey: "chat",
+      priority: 8,
+      onSelect: () => {
+        close();
+        handlers.openChat();
+      },
+    },
+
+    // Celestia
+    {
+      id: "celestia:throne",
+      category: "Celestia",
+      label: "Celestia — Throne & Six Shades",
+      description: "Sovereign decree theatre, edicts & Pantheon",
+      shortcut: "Ctrl+5",
+      keywords: [
+        "celestia",
+        "throne",
+        "shades",
+        "pantheon",
+        "sovereign",
+        "decree",
+        "edicts",
+        "logos",
+        "asmoday",
+        "istaroth",
+        "naberius",
+        "ronova",
+        "gremory",
+      ],
+      iconKey: "throne",
+      priority: 9,
+      onSelect: () => {
+        close();
+        handlers.openCelestia("throne");
+      },
+    },
+    {
+      id: "celestia:conclaves",
+      category: "Celestia",
+      label: "Shade Conclave & Meeting Logs",
+      description: "Inter-shade deliberations, verdicts & audience logs",
+      keywords: ["shade", "conclave", "conclaves", "meetings", "audience", "council", "celestia", "sc"],
+      iconKey: "conclaves",
+      priority: 9,
+      onSelect: () => {
+        close();
+        handlers.openShadeConclave();
+      },
+    },
+    {
+      id: "celestia:parliament",
+      category: "Celestia",
+      label: "Celestia — Parliament & Petitions",
+      description: "Bills, laws, petitions & faction vote heatmap",
+      keywords: ["celestia", "parliament", "petitions", "bills", "laws", "votes"],
+      iconKey: "celestia",
+      priority: 9,
+      onSelect: () => {
+        close();
+        handlers.openCelestia("parliament");
+      },
+    },
+    {
+      id: "celestia:tot",
+      category: "Celestia",
+      label: "Celestia — Tree of Thought",
+      description: "Branching reasoning lab overseen by Logos",
+      keywords: ["celestia", "tot", "tree", "thought", "reasoning", "logos"],
+      iconKey: "celestia",
+      priority: 9,
+      onSelect: () => {
+        close();
+        handlers.openCelestia("tot");
+      },
+    },
+    {
+      id: "celestia:foresight",
+      category: "Celestia",
+      label: "Celestia — Neural Foresight",
+      description: "Anticipated next actions & confidence signals",
+      keywords: ["celestia", "foresight", "predictions", "anticipate", "istaroth"],
+      iconKey: "celestia",
+      priority: 9,
+      onSelect: () => {
+        close();
+        handlers.openCelestia("foresight");
+      },
+    },
+    {
+      id: "celestia:evolver",
+      category: "Celestia",
+      label: "Celestia — Evolution Lab",
+      description: "Prompt lineage, champions & rollback controls",
+      keywords: ["celestia", "evolver", "evolution", "prompts", "naberius"],
+      iconKey: "celestia",
+      priority: 9,
+      onSelect: () => {
+        close();
+        handlers.openCelestia("evolver");
+      },
+    },
+    {
+      id: "celestia:arena",
+      category: "Celestia",
+      label: "Celestia — Red/Blue Arena",
+      description: "Adversarial verification duels & stress testing",
+      keywords: ["celestia", "arena", "red", "blue", "duel", "ronova", "stress"],
+      iconKey: "celestia",
+      priority: 9,
+      onSelect: () => {
+        close();
+        handlers.openCelestia("arena");
+      },
+    },
+    {
+      id: "celestia:ouroboros",
+      category: "Celestia",
+      label: "Celestia — Ouroboros Vitality",
+      description: "Immune health, governor budget & Sentinel IQ",
+      keywords: ["celestia", "ouroboros", "vitality", "immune", "heal", "sentinel", "governor"],
+      iconKey: "ouroboros",
+      priority: 9,
+      onSelect: () => {
+        close();
+        handlers.openCelestia("ouroboros");
+      },
+    },
+
+    // Steward
+    {
+      id: "steward:sweep",
+      category: "Steward",
+      label: "Steward — Run Subconscious Sweep",
+      description:
+        pendingProposals > 0
+          ? `${pendingProposals} pending proposal${pendingProposals === 1 ? "" : "s"} awaiting review`
+          : "Execute Key-2 hygiene, quarantine & health sweep",
+      keywords: [
+        "steward",
+        "sweep",
+        "key-2",
+        "subconscious",
+        "cleanup",
+        "quarantine",
+        "proposals",
+        "stwd",
+      ],
+      iconKey: "steward",
+      priority: 8,
+      onSelect: () => {
+        close();
+        handlers.runStewardSweep();
+      },
+    },
+    {
+      id: "steward:toggle",
+      category: "Steward",
+      label: context.stewardEnabled
+        ? "Steward — Pause Autonomous Steward"
+        : "Steward — Enable Autonomous Steward",
+      description: context.stewardEnabled ? "Currently active" : "Currently paused",
+      keywords: ["steward", "pause", "enable", "toggle", "autonomous", "guard"],
+      iconKey: "shield",
+      priority: 8,
+      onSelect: () => {
+        close();
+        handlers.toggleStewardEnabled();
+      },
+    },
+
+    // Cockpit
+    {
+      id: "cockpit:snapshot",
+      category: "Cockpit",
+      label: "Snapshot Workspace Checkpoint",
+      description: "Capture instant rollback checkpoint",
+      keywords: ["snapshot", "checkpoint", "backup", "rollback", "save"],
+      iconKey: "camera",
+      priority: 6,
+      onSelect: () => {
+        close();
+        handlers.createSnapshot();
+      },
+    },
+    {
+      id: "cockpit:refresh",
+      category: "Cockpit",
+      label: "Refresh Command Center Data",
+      description: "Reload KPIs, Steward, Shades & activity snapshot",
+      keywords: ["refresh", "reload", "sync", "overview", "cockpit"],
+      iconKey: "refresh",
+      priority: 6,
+      onSelect: () => {
+        close();
+        handlers.refreshCockpit();
+      },
+    },
+    {
+      id: "cockpit:rag",
+      category: "Cockpit",
+      label: context.ragPanelCollapsed
+        ? "Expand Live Self-RAG Trace Panel"
+        : "Collapse Live Self-RAG Trace Panel",
+      description: "Toggle live retrieval stages & citations drawer",
+      keywords: ["rag", "self-rag", "traces", "citations", "panel", "toggle"],
+      iconKey: "search",
+      priority: 6,
+      onSelect: () => {
+        close();
+        handlers.toggleRagTraces();
+      },
+    },
+    {
+      id: "cockpit:council",
+      category: "Cockpit",
+      label: "Launch Multi-Model Council Mode",
+      description: "3-seat parallel deliberation in Chat",
+      keywords: ["council", "deliberation", "3-seat", "chat"],
+      iconKey: "sparkles",
+      priority: 6,
+      onSelect: () => {
+        close();
+        handlers.toggleCouncilMode();
+      },
+    },
+    {
+      id: "cockpit:remote",
+      category: "Cockpit",
+      label: "Phone & Remote Bridge Settings",
+      description: "Mobile PWA QR pairing, Telegram & Discord alerts",
+      keywords: ["phone", "remote", "bridge", "qr", "telegram", "discord", "settings"],
+      iconKey: "settings",
+      priority: 6,
+      onSelect: () => {
+        close();
+        handlers.openSettings("remote");
+      },
+    },
+  ];
+
+  if (handlers.openGlobalPalette) {
+    const openGlobal = handlers.openGlobalPalette;
+    list.push({
+      id: "cockpit:global-palette",
+      category: "Cockpit",
+      label: "Open Global Workbench Palette",
+      description: "Search threads, models, themes & global commands",
+      shortcut: "Ctrl+Shift+K",
+      keywords: ["global", "palette", "threads", "models", "themes"],
+      iconKey: "search",
+      priority: 3,
+      onSelect: () => {
+        close();
+        openGlobal();
+      },
+    });
+  }
+
+  for (const run of (context.recentCelestiaRuns || []).slice(0, 5)) {
+    list.push({
+      id: `celestia-run:${run.runId}`,
+      category: "Recent Celestia Runs",
+      label: `${run.label} (${run.phase})`,
+      description: run.statusDetail,
+      keywords: ["celestia", "run", "operation", run.phase, run.label].filter(Boolean),
+      iconKey: "activity",
+      priority: 4,
+      onSelect: () => {
+        close();
+        handlers.openCelestia("throne");
+      },
+    });
+  }
+
+  return list;
+}
+
+export function resolveCommandPaletteKeyAction(
+  ev: PaletteKeyboardEventLike,
+  isOpen: boolean
+): PaletteKeyAction | null {
+  const mod = Boolean(ev.ctrlKey || ev.metaKey);
+  const k = String(ev.key || "").toLowerCase();
+  const isK = ev.code === "KeyK" || k === "k";
+
+  if (mod && !ev.altKey && !ev.shiftKey && isK) {
+    return isOpen ? { type: "close" } : { type: "open" };
+  }
+  if (mod && !ev.altKey && ev.shiftKey && isK) {
+    return isOpen ? { type: "close_for_global" } : null;
+  }
+  if (!isOpen) return null;
+
+  if (ev.key === "Escape") return { type: "close" };
+  if (ev.key === "ArrowDown") return { type: "move", delta: 1 };
+  if (ev.key === "ArrowUp") return { type: "move", delta: -1 };
+  if (ev.key === "Home") return { type: "first" };
+  if (ev.key === "End") return { type: "last" };
+  if (ev.key === "Enter") return { type: "select" };
+  return null;
+}
+
+export function stepCommandPaletteIndex(
+  currentIdx: number,
+  count: number,
+  delta: 1 | -1
+): number {
+  if (count <= 0) return 0;
+  return (((currentIdx + delta) % count) + count) % count;
+}
+
+export function dispatchCommandPaletteSelection(
+  matches: readonly CommandCenterPaletteMatch[],
+  activeIdx: number
+): CommandCenterPaletteItem | null {
+  if (matches.length === 0) return null;
+  if (!Number.isInteger(activeIdx) || activeIdx < 0 || activeIdx >= matches.length) {
+    return null;
+  }
+  const item = matches[activeIdx].item;
+  item.onSelect();
+  return item;
+}
+// --- PURE COMMAND PALETTE HELPERS END ---
 
 const RAG_STAGE_ORDER = ["retrieval_start", "chunks_fetched", "citation_ready"] as const;
 
@@ -1042,6 +1960,261 @@ function formatActivityTime(ts: number): string {
   }
 }
 
+const PALETTE_ICON_MAP: Record<CommandPaletteIconKey, typeof Search> = {
+  runs: Cpu,
+  memory: Database,
+  capabilities: Workflow,
+  celestia: Crown,
+  throne: Crown,
+  conclaves: Users,
+  ouroboros: InfinityIcon,
+  steward: Shield,
+  chat: MessageSquare,
+  search: Search,
+  camera: Camera,
+  refresh: RefreshCw,
+  shield: Shield,
+  sparkles: Sparkles,
+  settings: Smartphone,
+  activity: Activity,
+};
+
+function renderPaletteHighlightedLabel(
+  label: string,
+  spans: readonly FuzzyHighlightSpan[]
+): ReactNode {
+  if (!spans || spans.length === 0) return label;
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  for (let i = 0; i < spans.length; i += 1) {
+    const start = Math.max(cursor, Math.min(label.length, spans[i][0]));
+    const end = Math.max(start, Math.min(label.length, spans[i][1]));
+    if (start > cursor) {
+      parts.push(label.slice(cursor, start));
+    }
+    if (end > start) {
+      parts.push(
+        <mark
+          key={`${start}-${end}`}
+          className="rounded-[2px] px-[1px] bg-[var(--accent-soft)] text-[var(--accent)] font-semibold"
+        >
+          {label.slice(start, end)}
+        </mark>
+      );
+    }
+    cursor = end;
+  }
+  if (cursor < label.length) {
+    parts.push(label.slice(cursor));
+  }
+  return parts;
+}
+
+interface CommandCenterPaletteModalProps {
+  open: boolean;
+  onClose: () => void;
+  registry: CommandCenterPaletteRegistry;
+}
+
+function CommandCenterPaletteModal({
+  open,
+  onClose,
+  registry,
+}: CommandCenterPaletteModalProps) {
+  const [query, setQuery] = useState("");
+  const [activeIdx, setActiveIdx] = useState(0);
+  const inputRef = useRef<HTMLInputElement | null>(null);
+  const optionRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+
+  useEffect(() => {
+    if (!open) return;
+    setQuery("");
+    setActiveIdx(0);
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 0);
+    return () => window.clearTimeout(timer);
+  }, [open]);
+
+  const matches = useMemo(() => registry.filter(query), [registry, query]);
+  const isSearching = query.trim().length > 0;
+
+  useEffect(() => {
+    setActiveIdx(0);
+  }, [query]);
+
+  useEffect(() => {
+    if (matches.length === 0) {
+      if (activeIdx !== 0) setActiveIdx(0);
+    } else if (activeIdx >= matches.length) {
+      setActiveIdx(matches.length - 1);
+    }
+  }, [activeIdx, matches.length]);
+
+  const activeMatch = matches[activeIdx];
+
+  useEffect(() => {
+    if (!open || !activeMatch) return;
+    const el = optionRefs.current.get(activeMatch.item.id);
+    el?.scrollIntoView?.({ block: "nearest" });
+  }, [open, activeMatch]);
+
+  if (!open) return null;
+
+  const grouped = new Map<string, Array<{ entry: CommandCenterPaletteMatch; idx: number }>>();
+  if (!isSearching) {
+    matches.forEach((entry, idx) => {
+      const arr = grouped.get(entry.item.category) || [];
+      arr.push({ entry, idx });
+      grouped.set(entry.item.category, arr);
+    });
+  }
+
+  const renderOption = (
+    entry: CommandCenterPaletteMatch,
+    idx: number,
+    showCategoryBadge: boolean
+  ) => {
+    const { item, labelSpans } = entry;
+    const Icon = item.iconKey ? PALETTE_ICON_MAP[item.iconKey] : Orbit;
+    const active = idx === activeIdx;
+    return (
+      <button
+        key={item.id}
+        id={`cc-pal-opt-${item.id}`}
+        ref={(el) => {
+          if (el) optionRefs.current.set(item.id, el);
+          else optionRefs.current.delete(item.id);
+        }}
+        type="button"
+        role="option"
+        aria-selected={active}
+        onMouseEnter={() => setActiveIdx(idx)}
+        onClick={item.onSelect}
+        className={`w-full px-3 py-2 rounded-xl flex items-center justify-between gap-3 text-left text-xs transition ${
+          active
+            ? "bg-[var(--accent-soft)] text-[var(--text-primary)]"
+            : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)]"
+        }`}
+      >
+        <div className="flex items-center gap-2.5 min-w-0">
+          <Icon
+            className={`w-3.5 h-3.5 shrink-0 ${
+              active ? "text-[var(--accent)]" : "text-[var(--text-muted)]"
+            }`}
+          />
+          <div className="min-w-0">
+            <div className="truncate font-medium">
+              {renderPaletteHighlightedLabel(item.label, labelSpans)}
+            </div>
+            {item.description && (
+              <div className="truncate text-[10.5px] text-[var(--text-muted)]">
+                {item.description}
+              </div>
+            )}
+          </div>
+        </div>
+        <div className="flex items-center gap-1.5 shrink-0">
+          {showCategoryBadge && (
+            <span className="px-1.5 py-0.5 rounded-md bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[9.5px] font-mono uppercase tracking-wider text-[var(--text-muted)]">
+              {item.category}
+            </span>
+          )}
+          {item.shortcut && (
+            <kbd className="px-1.5 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[10px] font-mono text-[var(--text-muted)]">
+              {item.shortcut}
+            </kbd>
+          )}
+        </div>
+      </button>
+    );
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-50 bg-black/60 backdrop-blur-[2px] flex items-start justify-center pt-[11vh] px-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Command Center Command Palette"
+      onClick={onClose}
+    >
+      <div
+        className="w-full max-w-xl rounded-2xl glass-modal overflow-hidden flex flex-col max-h-[70vh]"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <div className="px-4 py-3 border-b border-[var(--border-subtle)] flex items-center gap-2.5">
+          <Search className="w-4 h-4 text-[var(--accent)] shrink-0" />
+          <input
+            ref={inputRef}
+            role="combobox"
+            aria-expanded={open}
+            aria-controls="cc-command-palette-list"
+            aria-autocomplete="list"
+            aria-activedescendant={activeMatch ? `cc-pal-opt-${activeMatch.item.id}` : undefined}
+            value={query}
+            onChange={(e) => setQuery(e.target.value)}
+            onKeyDown={(e) => {
+              const action = resolveCommandPaletteKeyAction(e, true);
+              if (!action) return;
+              if (action.type === "close") {
+                e.preventDefault();
+                e.stopPropagation();
+                onClose();
+              } else if (action.type === "move") {
+                e.preventDefault();
+                setActiveIdx((i) => stepCommandPaletteIndex(i, matches.length, action.delta));
+              } else if (action.type === "first") {
+                e.preventDefault();
+                setActiveIdx(0);
+              } else if (action.type === "last") {
+                e.preventDefault();
+                setActiveIdx(Math.max(0, matches.length - 1));
+              } else if (action.type === "select") {
+                e.preventDefault();
+                dispatchCommandPaletteSelection(matches, activeIdx);
+              }
+            }}
+            placeholder="Jump to Runs, Memory Journal, Capabilities, Celestia, Steward, Shade Conclave..."
+            className="flex-1 bg-transparent text-sm text-[var(--text-primary)] placeholder:text-[var(--text-muted)] outline-none"
+          />
+          <kbd className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-[var(--bg-panel)] border border-[var(--border-subtle)] text-[var(--text-muted)]">
+            Esc
+          </kbd>
+        </div>
+
+        <div
+          id="cc-command-palette-list"
+          role="listbox"
+          aria-label="Command Center commands"
+          className="flex-1 overflow-y-auto p-2 space-y-2"
+        >
+          {matches.length === 0 ? (
+            <div className="py-8 text-center text-xs text-[var(--text-muted)]">
+              No matching Command Center targets.
+            </div>
+          ) : isSearching ? (
+            <div className="space-y-0.5">
+              {matches.map((entry, idx) => renderOption(entry, idx, true))}
+            </div>
+          ) : (
+            Array.from(grouped.entries()).map(([categoryName, entries]) => (
+              <div key={categoryName} className="space-y-0.5">
+                <div className="px-2.5 py-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
+                  {categoryName}
+                </div>
+                {entries.map(({ entry, idx }) => renderOption(entry, idx, false))}
+              </div>
+            ))
+          )}
+        </div>
+
+        <div className="px-4 py-2 border-t border-[var(--border-subtle)] bg-[var(--bg-panel)] flex items-center justify-between gap-2 text-[10px] font-mono text-[var(--text-muted)] select-none shrink-0">
+          <span>↑↓ Navigate · ↵ Jump · Esc Close</span>
+          <span>Ctrl+K Toggle · Ctrl+Shift+K Global</span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function CommandCenterView() {
   const setNav = useWorkbenchStore((s) => s.setNav);
   const setCapabilitiesTab = useWorkbenchStore((s) => s.setCapabilitiesTab);
@@ -1053,6 +2226,9 @@ export function CommandCenterView() {
   const openArtifact = useWorkbenchStore((s) => s.openArtifact);
   const refreshCheckpoints = useWorkbenchStore((s) => s.refreshCheckpoints);
   const activeWorkspace = useWorkbenchStore((s) => s.runtime.active_workspace_path);
+  const celestiaRuns = useWorkbenchStore((s) => s.celestiaRuns);
+  const celestiaRunOrder = useWorkbenchStore((s) => s.celestiaRunOrder);
+  const setCommandPaletteOpen = useWorkbenchStore((s) => s.setCommandPaletteOpen);
 
   const [data, setData] = useState<CommandCenterOverview | null>(null);
   const [foresight, setForesight] = useState<ForesightPrediction[]>([]);
@@ -1075,6 +2251,13 @@ export function CommandCenterView() {
   const [ragPanelCollapsed, setRagPanelCollapsed] = useState(false);
   const [expandedTraceIds, setExpandedTraceIds] = useState<Record<string, boolean>>({});
   const [activeCitation, setActiveCitation] = useState<CitationPreviewState | null>(null);
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const paletteActionsRef = useRef({
+    load: () => {},
+    runStewardSweep: () => {},
+    toggleStewardEnabled: () => {},
+    createQuickSnapshot: () => {},
+  });
 
   const hydrateRagTracesFromSnapshot = useCallback((snap: ActivitySnapshotPayload) => {
     if (Array.isArray(snap.rag_traces)) {
@@ -1608,6 +2791,117 @@ export function CommandCenterView() {
     },
   ];
 
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      const action = resolveCommandPaletteKeyAction(e, paletteOpen);
+      if (!action) return;
+      if (action.type === "open") {
+        e.preventDefault();
+        e.stopPropagation();
+        if (useWorkbenchStore.getState().commandPaletteOpen) {
+          setCommandPaletteOpen(false);
+        }
+        setPaletteOpen(true);
+      } else if (action.type === "close") {
+        e.preventDefault();
+        e.stopPropagation();
+        setPaletteOpen(false);
+      } else if (action.type === "close_for_global") {
+        setPaletteOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [paletteOpen, setCommandPaletteOpen]);
+
+  const stewardEnabled = Boolean(steward?.enabled);
+  const pendingProposalCount = steward?.pending_proposals?.length ?? 0;
+
+  paletteActionsRef.current = {
+    load: () => void load(),
+    runStewardSweep: () => void runStewardSweep(),
+    toggleStewardEnabled: () => void toggleStewardFlag("enabled"),
+    createQuickSnapshot: () => void createQuickSnapshot(),
+  };
+
+  const paletteRegistry = useMemo(() => {
+    const recentCelestiaRuns = (celestiaRunOrder || [])
+      .slice(0, 5)
+      .map((rid) => celestiaRuns?.[rid])
+      .filter((r): r is NonNullable<typeof r> => Boolean(r))
+      .map((r) => ({
+        runId: r.runId,
+        label: r.label,
+        phase: r.phase,
+        statusDetail: r.statusDetail,
+      }));
+
+    const commands = buildCommandCenterPaletteCommands(
+      {
+        stewardEnabled,
+        ragPanelCollapsed,
+        activeMissions,
+        pendingProposals: pendingProposalCount,
+        recentCelestiaRuns,
+      },
+      {
+        closePalette: () => setPaletteOpen(false),
+        openRuns: () => setNav("runs"),
+        openMemoryJournal: () => setNav("memory"),
+        openCapabilities: (tab) => {
+          if (tab) setCapabilitiesTab(tab);
+          setNav("capabilities");
+        },
+        openChat: () => setNav("chat"),
+        openCelestia: (tab) => {
+          if (tab) {
+            if (openCelestiaTab) openCelestiaTab(tab);
+            else {
+              setCelestiaTab(tab);
+              setNav("celestia");
+            }
+          } else {
+            setNav("celestia");
+          }
+        },
+        openShadeConclave: () => {
+          if (openCelestiaTab) openCelestiaTab("conclaves");
+          else {
+            setCelestiaTab("conclaves");
+            setNav("celestia");
+          }
+        },
+        runStewardSweep: () => paletteActionsRef.current.runStewardSweep(),
+        toggleStewardEnabled: () => paletteActionsRef.current.toggleStewardEnabled(),
+        createSnapshot: () => paletteActionsRef.current.createQuickSnapshot(),
+        refreshCockpit: () => paletteActionsRef.current.load(),
+        toggleRagTraces: () => setRagPanelCollapsed((c) => !c),
+        toggleCouncilMode: () => {
+          setCouncilMode(true);
+          setNav("chat");
+        },
+        openSettings: (tab) => openSettingsModal(tab ?? "general"),
+        openGlobalPalette: () => setCommandPaletteOpen(true),
+      }
+    );
+
+    return createCommandCenterPaletteRegistry(commands);
+  }, [
+    activeMissions,
+    celestiaRunOrder,
+    celestiaRuns,
+    openCelestiaTab,
+    openSettingsModal,
+    pendingProposalCount,
+    ragPanelCollapsed,
+    setCapabilitiesTab,
+    setCelestiaTab,
+    setCommandPaletteOpen,
+    setCouncilMode,
+    setNav,
+    stewardEnabled,
+  ]);
+
   return (
     <div className="flex-1 flex flex-col min-h-0 bg-[var(--bg-base)]">
       {/* Header */}
@@ -1627,6 +2921,18 @@ export function CommandCenterView() {
               {toast}
             </span>
           )}
+          <button
+            type="button"
+            onClick={() => setPaletteOpen(true)}
+            aria-keyshortcuts="Control+K Meta+K"
+            className="h-7 px-2.5 rounded-lg bg-[var(--bg-panel)] border border-[var(--border-subtle)] hover:border-[var(--accent)]/50 hover:bg-[var(--bg-hover)] text-xs text-[var(--text-secondary)] hover:text-[var(--text-primary)] inline-flex items-center gap-1.5 transition"
+          >
+            <Search className="w-3.5 h-3.5 text-[var(--accent)]" />
+            <span>Command Palette</span>
+            <kbd className="px-1 py-0 rounded bg-[var(--bg-base)] border border-[var(--border-subtle)] text-[10px] font-mono text-[var(--text-muted)]">
+              Ctrl+K
+            </kbd>
+          </button>
           <button
             type="button"
             onClick={() => void load()}
@@ -2572,6 +3878,12 @@ export function CommandCenterView() {
           </div>
         </section>
       </div>
+
+      <CommandCenterPaletteModal
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        registry={paletteRegistry}
+      />
     </div>
   );
 }
