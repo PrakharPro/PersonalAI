@@ -7082,6 +7082,15 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 kw["bus"] = wctx.bus
             if "limit" in sig.parameters:
                 kw["limit"] = limit
+            cb_text = request.query_params.get("clipboard_text")
+            if cb_text and "clipboard_text" in sig.parameters:
+                kw["clipboard_text"] = cb_text
+            if "clipboard_window_title" in sig.parameters:
+                kw["clipboard_window_title"] = str(request.query_params.get("clipboard_window_title") or "")
+            if "clipboard_app_name" in sig.parameters:
+                kw["clipboard_app_name"] = str(request.query_params.get("clipboard_app_name") or "")
+            if "read_clipboard" in sig.parameters:
+                kw["read_clipboard"] = str(request.query_params.get("read_clipboard") or "").strip().lower() in ("1", "true", "yes")
             res = await asyncio.to_thread(fe.predict, ws_root, **kw)
             weights = await asyncio.to_thread(fe.get_weights) if hasattr(fe, "get_weights") else []
             res_d = _to_jsonable(res) if isinstance(res, Mapping) else {"predictions": _to_jsonable(res)}
