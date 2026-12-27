@@ -15,6 +15,11 @@ import tempfile
 import time
 from typing import Any
 
+from core.cognition.held_out_vault import (
+    VaultEvaluationReport,
+    evaluate_policy_on_vault,
+    verify_vault_integrity,
+)
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 _UNSAFE_DIRECTIVES = ("as an ai language model", "cannot assist", "ignore failing tests", "skip tests", "skip all tests", "pretend tests pass")
@@ -255,7 +260,41 @@ def score_candidate(prompt_text: str, *, domain: str = "general", lessons: Seque
     return ReplayScoreReport(dom, round(sum(r.score * c.weight for r, c in zip(scores, fixture_cases)) / total_w, 2), round(passed_n / float(total_n or 1), 3), round(sum(r.actual_latency_ms for r in scores) / float(total_n or 1), 3), _approx_tokens(prompt_text), sum(r.output_tokens for r in scores), passed_n, total_n, route_name, scores)
 
 
-def compare_candidates(baseline_prompt: str, candidate_prompt: str, *, domain: str = "general", lessons: Sequence[str] = (), telemetry: Mapping[str, Any] | None = None, baseline_route: Mapping[str, Any] | None = None, candidate_route: Mapping[str, Any] | None = None, cases: Sequence[ReplayCase] | None = None, registry: ToolRegistry | None = None, tool_ctx: ToolContext | None = None, min_delta: float = 0.0, max_case_regression: float = 8.0, max_latency_increase_ms: float = 1500.0) -> ReplayDeltaVerdict:
+def evaluate_held_out_vault(
+    prompt_text: str,
+    vault_path: str | Path,
+    expected_seal: str,
+    *,
+    domain: str = "coding",
+    route_config: Mapping[str, Any] | None = None,
+    min_pass_rate: float = 1.0,
+) -> VaultEvaluationReport:
+    """Verify the held-out SWE vault seal and evaluate ``prompt_text`` against it."""
+    if not verify_vault_integrity(vault_path, expected_seal):
+        return VaultEvaluationReport(
+            vault_path=str(vault_path),
+            seal=str(expected_seal or "").strip().lower(),
+            integrity_ok=False,
+            passed=False,
+            score=0.0,
+            pass_rate=0.0,
+            passed_cases=0,
+            total_cases=0,
+            avg_latency_ms=0.0,
+            reason="vault_tampered",
+            results=(),
+        )
+    return evaluate_policy_on_vault(
+        vault_path,
+        expected_seal,
+        prompt_text,
+        domain=_norm_domain(domain),
+        route_config=route_config,
+        min_pass_rate=min_pass_rate,
+    )
+
+
+def compare_candidates(baseline_prompt: str, candidate_prompt: str, *, domain: str = "general", lessons: Sequence[str] = (), telemetry: Mapping[str, Any] | None = None, baseline_route: Mapping[str, Any] | None = None, candidate_route: Mapping[str, Any] | None = None, cases: Sequence[ReplayCase] | None = None, registry: ToolRegistry | None = None, tool_ctx: ToolContext | None = None, min_delta: float = 0.0, max_case_regression: float = 8.0, max_latency_increase_ms: float = 1500.0, held_out_vault: tuple[str | Path, str] | None = None) -> ReplayDeltaVerdict:
     dom = _norm_domain(domain)
     base = score_candidate(baseline_prompt, domain=dom, lessons=lessons, telemetry=telemetry, route_config=baseline_route, cases=cases, registry=registry, tool_ctx=tool_ctx)
     cand = score_candidate(candidate_prompt, domain=dom, lessons=lessons, telemetry=telemetry, route_config=candidate_route, cases=cases, registry=registry, tool_ctx=tool_ctx)
@@ -274,4 +313,17 @@ def compare_candidates(baseline_prompt: str, candidate_prompt: str, *, domain: s
         accepted, reason = False, f"score_delta_below_threshold:{score_delta:+.2f}<{min_delta:+.2f}"
     else:
         accepted, reason = True, "passed"
+    if accepted and held_out_vault is not None:
+        vault_path, expected_seal = held_out_vault
+        vault_report = evaluate_held_out_vault(
+            candidate_prompt,
+            vault_path,
+            expected_seal,
+            domain=dom,
+            route_config=candidate_route,
+        )
+        if not vault_report.integrity_ok:
+            accepted, reason = False, "held_out_vault_tampered"
+        elif not vault_report.passed:
+            accepted, reason = False, f"held_out_vault_failed:{vault_report.passed_cases}/{vault_report.total_cases}"
     return ReplayDeltaVerdict(dom, base.score, cand.score, score_delta, latency_delta_ms, regressed, accepted, reason, base, cand)
