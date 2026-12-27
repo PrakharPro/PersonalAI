@@ -282,6 +282,25 @@ def register_forge_tools(
                 output=json.dumps({"ok": deleted, "deleted": name}),
                 summary=f"delete {name}",
             )
+        if action == "register_skill":
+            params = args.get("parameters") if isinstance(args.get("parameters"), Mapping) else None
+            raw_cases = args.get("test_cases") if isinstance(args.get("test_cases"), list) else None
+            ws_root = Path(ctx.active_workspace_path) if getattr(ctx, "active_workspace_path", None) else None
+            res = await asyncio.to_thread(
+                eng.register_skill,
+                name,
+                str(args.get("description") or f"Skill {name}"),
+                str(args.get("code") or ""),
+                parameters=params,
+                test_cases=raw_cases,
+                workspace_root=ws_root,
+                test_code=str(args.get("test_code") or ""),
+            )
+            return ToolResult(
+                ok=bool(res.get("ok")),
+                output=json.dumps(res, ensure_ascii=False),
+                summary=f"register_skill {name} {'ok' if res.get('ok') else res.get('stage', 'fail')}",
+            )
         return ToolResult(
             ok=False,
             output=json.dumps({"ok": False, "error": f"Unknown forge_manage action: {action!r}"}),
@@ -325,12 +344,16 @@ def register_forge_tools(
     registry.register(
         ToolSpec(
             name="forge_manage",
-            description="Manage forged runtime tools: list, inspect (with source code), test, toggle enabled/disabled, or delete.",
+            description="Manage forged runtime tools: list, inspect (with source code), test, toggle enabled/disabled, delete, or register_skill.",
             parameters={
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "inspect", "test", "toggle", "delete"]},
+                    "action": {"type": "string", "enum": ["list", "inspect", "test", "toggle", "delete", "register_skill"]},
                     "name": {"type": ["string", "null"]},
+                    "description": {"type": ["string", "null"]},
+                    "code": {"type": ["string", "null"]},
+                    "parameters": {"type": ["object", "null"]},
+                    "test_cases": {"type": ["array", "null"]},
                     "enabled": {"type": ["boolean", "null"]},
                     "test_code": {"type": ["string", "null"]},
                 },

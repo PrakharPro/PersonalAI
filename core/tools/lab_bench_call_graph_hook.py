@@ -1,7 +1,12 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Sequence
+import json
 from pathlib import Path
+import subprocess
+import sys
+import time
 from typing import Any, Final
 
 from core.synapses import code_intel_synapse
@@ -130,5 +135,97 @@ def run_ast_experiment(
             "lab_experiment": lab_exp,
             "venv_introspection": exp.get("venv_introspection")
             or {"ok": True, "skipped": True, "signatures": []},
+        }
+    )
+
+
+def execute_contained(
+    script_path: Path,
+    *,
+    workspace_root: Path,
+    script_args: Sequence[str] | None = None,
+    stdin_text: str = "",
+    timeout_s: float = 3.0,
+    deadline: float | None = None,
+    max_output_chars: int = 16_000,
+) -> dict[str, Any]:
+    """Execute a contained Python script inside ``workspace_root`` with secret redaction."""
+    from core.tools.lab_bench import LabContainmentError, redact_secrets
+    from core.tools.workspace import build_sanitized_subprocess_env, hidden_window_creationflags
+
+    t0 = time.monotonic()
+    ws_root = Path(workspace_root).resolve(strict=False)
+    target = Path(script_path).resolve(strict=False)
+    try:
+        rel = target.relative_to(ws_root)
+    except ValueError as exc:
+        raise LabContainmentError(f"Script escapes workspace root: {script_path}") from exc
+    if target.name == ".env" or target.name.startswith(".env."):
+        raise LabContainmentError(f"Access to .env file is blocked: {target.name}")
+    if not target.exists() or not target.is_file():
+        raise FileNotFoundError(f"Script not found inside workspace: {script_path}")
+    if target.suffix.lower() != ".py":
+        raise ValueError(f"Contained execution only supports .py scripts, got: {target.name}")
+
+    rem = (deadline - t0) if deadline is not None else float(timeout_s or 3.0)
+    eff_timeout = max(0.05, min(4.9, float(timeout_s or 3.0), rem))
+    cap = max(256, int(max_output_chars or 16_000))
+    cmd = [sys.executable, str(target), *[str(a) for a in (script_args or ())]]
+    env = build_sanitized_subprocess_env(
+        extra_env={"PYTHONNOUSERSITE": "1"},
+        scrub_assistant_keys_only=True,
+    )
+
+    try:
+        proc = subprocess.run(
+            cmd,
+            input=stdin_text if stdin_text else None,
+            capture_output=True,
+            text=True,
+            timeout=eff_timeout,
+            cwd=str(ws_root),
+            env=env,
+            **hidden_window_creationflags(),
+        )
+    except subprocess.TimeoutExpired as exc:
+        out_raw = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else str(exc.stdout or "")
+        err_raw = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else str(exc.stderr or "")
+        return redact_secrets(
+            {
+                "ok": False,
+                "mode": "script",
+                "script_rel": rel.as_posix(),
+                "exit_code": -1,
+                "timed_out": True,
+                "stdout": out_raw[:cap],
+                "stderr": err_raw[:cap],
+                "parsed_json": None,
+                "error": f"Contained script timed out after {eff_timeout:.2f}s.",
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+            }
+        )
+
+    stdout_s = (proc.stdout or "")[:cap]
+    stderr_s = (proc.stderr or "")[:cap]
+    parsed_json: Any = None
+    stripped_out = stdout_s.strip()
+    if stripped_out and stripped_out[0] in "{[":
+        try:
+            parsed_json = json.loads(stripped_out)
+        except json.JSONDecodeError:
+            parsed_json = None
+
+    rc = int(proc.returncode)
+    return redact_secrets(
+        {
+            "ok": rc == 0,
+            "mode": "script",
+            "script_rel": rel.as_posix(),
+            "exit_code": rc,
+            "timed_out": False,
+            "stdout": stdout_s,
+            "stderr": stderr_s,
+            "parsed_json": parsed_json,
+            "duration_ms": int((time.monotonic() - t0) * 1000),
         }
     )
