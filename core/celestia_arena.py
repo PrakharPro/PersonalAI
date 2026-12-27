@@ -15,7 +15,11 @@ from typing import Any
 import uuid
 
 from core.bus import Event, Priority
-from core.cognition import arena_claim_avoidance_synapse, nemesis_arena
+from core.cognition import (
+    arena_autopsy_admission_sibling,
+    arena_claim_avoidance_synapse,
+    nemesis_arena,
+)
 from core.security import (
     arena_claim_bridge,
     arena_failure_isolation_hook,
@@ -235,6 +239,96 @@ class SimulationArena:
 
     def get_nemesis_vault(self) -> nemesis_arena.NemesisVault:
         return self._nemesis_vault
+
+    def run_exam(
+        self,
+        exam: Mapping[str, Any] | None = None,
+        *,
+        oracle_passed: bool = True,
+        baseline_passed: bool = False,
+        elapsed_s: float = 0.0,
+        has_external_io: bool = False,
+        max_elapsed_s: float = nemesis_arena.DEFAULT_MAX_ELAPSED_S,
+        exam_id: str = "",
+        title: str = "",
+        code_snippet: str = "",
+        admit: bool = True,
+        autopsy_engine: Any = None,
+        tool_errors: Sequence[Mapping[str, Any] | str] | None = None,
+        user_corrections: Sequence[str] | None = None,
+        verified_only: bool = False,
+        bus: Any = None,
+    ) -> dict[str, Any]:
+        """Consult FailureAutopsy avoidance rules before Nemesis dual-oracle admission."""
+        exam_map = exam if isinstance(exam, Mapping) else {}
+        eff_exam_id = str(exam_id or exam_map.get("exam_id") or "").strip()
+        eff_title = str(title or exam_map.get("title") or eff_exam_id or "Nemesis Exam").strip()
+        eff_code = str(code_snippet or exam_map.get("code_snippet") or exam_map.get("probe_template") or "")
+        eff_bus = bus if bus is not None else self._bus
+
+        admission = arena_autopsy_admission_sibling.apply_autopsy_admission_rules(
+            exam=exam_map or None,
+            exam_id=eff_exam_id,
+            title=eff_title,
+            code_snippet=eff_code,
+            autopsy_engine=autopsy_engine,
+            autopsy_bridge=self._autopsy_bridge,
+            tool_errors=tool_errors,
+            user_corrections=user_corrections,
+            verified_only=verified_only,
+        )
+        if admission["blocked"]:
+            gate = arena_autopsy_admission_sibling.build_blocked_dual_oracle_gate(
+                admission,
+                exam_id=eff_exam_id,
+                oracle_passed=bool(oracle_passed),
+                baseline_passed=bool(baseline_passed),
+                elapsed_s=float(elapsed_s),
+                max_elapsed_s=float(max_elapsed_s),
+                has_external_io=bool(has_external_io),
+            )
+            payload = {
+                "ok": True,
+                "admitted": False,
+                "blocked": True,
+                "verdict": "BLOCKED",
+                "rule_id": admission["rule_id"],
+                "matched_rule_ids": list(admission["matched_rule_ids"]),
+                "reason": admission["reason"],
+                "gate": gate,
+                "admitted_exam": None,
+                "autopsy_admission": admission,
+            }
+            self._emit(eff_bus, "arena.exam.blocked", payload, priority=Priority.HIGH)
+            return payload
+
+        gate = nemesis_arena.evaluate_dual_oracle_exam(
+            oracle_passed=bool(oracle_passed),
+            baseline_passed=bool(baseline_passed),
+            elapsed_s=float(elapsed_s),
+            has_external_io=bool(has_external_io),
+            max_elapsed_s=float(max_elapsed_s),
+            exam_id=eff_exam_id,
+            code_snippet=eff_code,
+        )
+        admitted_record: dict[str, Any] | None = None
+        if admit and gate["admitted"]:
+            raw_exam = dict(exam_map) if exam_map else {"exam_id": gate["exam_id"], "title": eff_title}
+            admitted_record = self._nemesis_vault.admit_exam(raw_exam, gate_result=gate)
+        payload = {
+            "ok": True,
+            "admitted": bool(gate["admitted"]),
+            "blocked": False,
+            "verdict": gate["verdict"],
+            "rule_id": "",
+            "matched_rule_ids": [],
+            "reason": gate["reason"],
+            "gate": gate,
+            "admitted_exam": admitted_record,
+            "autopsy_admission": admission,
+        }
+        self._emit(eff_bus, "arena.exam.evaluated", payload, priority=Priority.NORMAL)
+        return payload
 
     def list_avoidance_rules(self, *, active_only: bool = True) -> list[dict[str, Any]]:
         return self._autopsy_bridge.list_rules(active_only=active_only)
@@ -944,21 +1038,22 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
     )
 
     async def _handle_nemesis_dual_oracle(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        gate = nemesis_arena.evaluate_dual_oracle_exam(
+        raw_exam = args.get("exam") if isinstance(args.get("exam"), Mapping) else None
+        res = _resolve(ctx).run_exam(
+            raw_exam,
             oracle_passed=bool(args.get("oracle_passed")),
             baseline_passed=bool(args.get("baseline_passed")),
             elapsed_s=float(args.get("elapsed_s", 0.0)),
             has_external_io=bool(args.get("has_external_io", False)),
             max_elapsed_s=float(args.get("max_elapsed_s", nemesis_arena.DEFAULT_MAX_ELAPSED_S)),
             exam_id=str(args.get("exam_id") or ""),
+            title=str(args.get("title") or ""),
             code_snippet=str(args.get("code_snippet") or ""),
+            admit=bool(args.get("admit", False)),
+            bus=ctx.bus,
         )
-        admitted_record: dict[str, Any] | None = None
-        if args.get("admit") and gate["admitted"]:
-            raw_exam = args.get("exam") if isinstance(args.get("exam"), Mapping) else {"exam_id": gate["exam_id"], "title": str(args.get("title") or gate["exam_id"] or "Nemesis Exam")}
-            admitted_record = _resolve(ctx).get_nemesis_vault().admit_exam(raw_exam, gate_result=gate)
-        payload = {"ok": True, "gate": gate, "admitted_exam": admitted_record}
-        return ToolResult(ok=True, output=json.dumps(payload, ensure_ascii=False), summary=f"nemesis gate {gate['verdict']}")
+        payload = {"ok": True, "gate": res["gate"], "admitted_exam": res["admitted_exam"]}
+        return ToolResult(ok=True, output=json.dumps(payload, ensure_ascii=False), summary=f"nemesis gate {payload['gate']['verdict']}")
 
     async def _handle_nemesis_vault(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         vault = _resolve(ctx).get_nemesis_vault()

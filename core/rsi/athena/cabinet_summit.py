@@ -110,7 +110,7 @@ _SUMMIT_SYSTEM_PROMPT = (
     "2. **Athena's Ruthless Triage & Verdict:** Athena evaluates every pitch against:\n"
     "   - Active `user_executive_directives` (TOP PRIORITY!),\n"
     "   - The de-baited `codebase_health` report, **`noosphere_frontiers`** (`cognitive_catalysts` & `instrument_blueprints`), **`synaptogenesis_catalysts`**, and **`iq_gauntlet`** (behavioral + anti-stub Red-Queen capability probes),\n"
-    "   - The **Noosphere 45/35/15/5 Evolution Genome** `track_quotas` (`cognitive_intelligence` 45% test-time compute, failure autopsy, REM memory consolidation, claim falsification, real executable synthesis; `new_instruments` 35% AST call-graph, belief ledger, lab bench, venv introspector, secret-redacted local senses; `iq_gauntlet` 15% behavioral IQ probes; `monolith_split` 5% HARD CAP <=1 active split),\n"
+    "   - The **Noosphere 45/35/15/5 Evolution Genome** `track_quotas` (`cognitive_intelligence` 45% test-time compute, failure autopsy, REM memory consolidation, claim falsification, real executable synthesis; `new_instruments` 35% AST call-graph, belief ledger, lab bench, venv introspector, secret-redacted local senses; `iq_gauntlet` 15% behavioral IQ probes; `monolith_split` 5% normal <=1 active split; Auto-25% MDL Diet <=2 active splits when health_score < 60),\n"
     "   - Strict bans: **NO self-refactoring `core/rsi/*`**, **NO echo-only forged tools returning static dicts**, **NO passive read-only telemetry-badge / status-pill / decorative markdown-preview UI panes**, "
     "MANDATORY **secret-redaction contract** on any new local sense (strip API keys, Bearer/JWT tokens, `.env` assignments, passwords; skip password managers), "
     "NO bloating >=2,000-line monoliths by >+120 net LOC, NO bloating 800-1,999-line files by >+180 net LOC, "
@@ -390,9 +390,11 @@ class UpgradeCabinetSummitRunner:
 
         batch_target = min(max(1, slots_needed), max(1, int(max_new_per_summit)))
         health_map = await asyncio.to_thread(scan_codebase_health, self.repo_root, max_monoliths=10, max_islands=12)
+        mdl_diet_active = int(health_map.get("health_score") or 100) < 60
+        max_active_splits = 2 if mdl_diet_active else 1
         eff_weights = (
             {"cognitive_intelligence": 0.40, "new_instruments": 0.20, "iq_gauntlet": 0.15, "monolith_split": 0.25}
-            if int(health_map.get("health_score") or 100) < 60
+            if mdl_diet_active
             else track_weights
         )
         track_quotas = compute_track_quotas(active_items, slots_to_fill=batch_target, weights=eff_weights)
@@ -629,8 +631,8 @@ class UpgradeCabinetSummitRunner:
                             gate_note = "no_files_in_scope"
                         elif _is_self_refactor_rsi_split(prop, track):
                             gate_note = "self_refactor_banned:core/rsi/* cannot be scheduled for monolith_split"
-                        elif track == "monolith_split" and active_split_count >= 1:
-                            gate_note = "split_quota_full:max 1 active monolith_split allowed in queue"
+                        elif track == "monolith_split" and active_split_count >= max_active_splits:
+                            gate_note = f"split_quota_full:max {max_active_splits} active monolith_split allowed in queue"
                         elif track in ("feature", "wiring_polish", "new_instruments") and _is_cosmetic_badge_fluff(prop):
                             gate_note = "cosmetic_badge_rejected:passive badge/indicator fluff without active action"
                         elif not user_pitch.strip() and _is_decorative_ui_pane(prop):
@@ -780,8 +782,44 @@ class UpgradeCabinetSummitRunner:
             elif err_p2 and not last_err:
                 last_err = err_p2
 
-        # Pass 3: Deterministic AST Evergreen Synthesizer fallback so open queue never stays empty!
+        # Auto-MDL Diet injection: when health_score < 60 and queue has 0 active splits, inject 1 deterministic extraction
         evergreen_synthesized_count = 0
+        if (
+            mdl_diet_active
+            and active_split_count == 0
+            and len(stocked_items) < max_new_per_summit
+            and packet.get("unsplit_monolith_clusters")
+        ):
+            mdl_bps = await asyncio.to_thread(
+                synthesize_evergreen_blueprints,
+                self.repo_root,
+                packet=packet,
+                existing_fps=set(existing_fps),
+                existing_titles_low=set(existing_titles),
+                known_titles=list(known_titles),
+                needed=6,
+            )
+            mdl_splits = [bp for bp in mdl_bps if bp.get("track") == "monolith_split"][:1]
+            if mdl_splits:
+                before_mdl = len(stocked_items)
+                await _evaluate_and_stock_pitches(
+                    [
+                        {
+                            "speaker_id": "athena",
+                            "speaker_name": "Athena (Auto-MDL Diet)",
+                            "pitch_dialogue": f"Auto-MDL Diet extraction: {bp['title']}",
+                            "track": "monolith_split",
+                            "verdict": "APPROVED",
+                            "score": 8.4,
+                            "athena_response": "Injected under Auto-25% MDL Diet because codebase health_score < 60 and 0 monolith splits were queued.",
+                            "blueprint": bp,
+                        }
+                        for bp in mdl_splits
+                    ]
+                )
+                evergreen_synthesized_count += len(stocked_items) - before_mdl
+
+        # Pass 3: Deterministic AST Evergreen Synthesizer fallback so open queue never stays empty!
         if len(open_items) + len(stocked_items) == 0 and slots_needed > 0:
             synth_bps = await asyncio.to_thread(
                 synthesize_evergreen_blueprints,
@@ -808,7 +846,7 @@ class UpgradeCabinetSummitRunner:
                 ]
                 before_cnt = len(stocked_items)
                 await _evaluate_and_stock_pitches(synth_pitches)
-                evergreen_synthesized_count = len(stocked_items) - before_cnt
+                evergreen_synthesized_count += len(stocked_items) - before_cnt
 
         if not isinstance(raw_summit, Mapping) and not stocked_items:
             return {
