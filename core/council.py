@@ -13,6 +13,7 @@ import uuid
 
 from core.bus import Event, Priority
 from core.cognition import claim_verifier
+from core.synapses.council_belief_synapse import CouncilBeliefSynapse, register_council_belief_tools
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.council")
@@ -312,10 +313,45 @@ def _render_decision_matrix_html(
 class CouncilEngine:
     """Multi-Model Cognitive Council & Cross-Critique Deliberation Engine."""
 
-    def __init__(self, *, brain: Any = None, bus: Any = None) -> None:
+    def __init__(
+        self,
+        *,
+        brain: Any = None,
+        bus: Any = None,
+        belief_synapse: CouncilBeliefSynapse | None = None,
+        belief_db_path: Path | str | None = None,
+    ) -> None:
         self._brain = brain
         self._bus = bus
+        self._belief_synapse = belief_synapse
+        self._belief_db_path = belief_db_path
         self._history: list[dict[str, Any]] = []
+
+    def get_belief_synapse(self) -> CouncilBeliefSynapse:
+        if self._belief_synapse is None:
+            self._belief_synapse = CouncilBeliefSynapse(db_path=self._belief_db_path)
+        return self._belief_synapse
+
+    def query_belief_hypotheses(
+        self,
+        *,
+        topic: str | None = None,
+        hypothesis_id: str | None = None,
+        include_disproven: bool = True,
+        include_ast_edges: bool = True,
+        status_filter: str = "",
+        min_confidence: float = 0.0,
+        limit: int = 20,
+    ) -> dict[str, Any]:
+        return self.get_belief_synapse().query_hypotheses(
+            topic=topic,
+            hypothesis_id=hypothesis_id,
+            include_disproven=include_disproven,
+            include_ast_edges=include_ast_edges,
+            status_filter=status_filter,
+            min_confidence=min_confidence,
+            limit=limit,
+        )
 
     def list_deliberations(self, limit: int = 20) -> list[dict[str, Any]]:
         return list(reversed(self._history[-max(1, int(limit)) :]))
@@ -444,6 +480,8 @@ class CouncilEngine:
         bus: Any = None,
         on_artifact: Callable[[dict[str, Any]], Any] | None = None,
         thread_id: str = "default",
+        belief_synapse: CouncilBeliefSynapse | None = None,
+        record_beliefs: bool = True,
     ) -> dict[str, Any]:
         clean_q = str(question or "").strip()
         if not clean_q:
@@ -459,6 +497,13 @@ class CouncilEngine:
         t0 = time.monotonic()
 
         active_seats = self._resolve_seats(eff_brain, seats)
+        eff_syn = belief_synapse if belief_synapse is not None else (
+            self._belief_synapse if self._belief_synapse is not None else (
+                self.get_belief_synapse() if (record_beliefs and self._belief_db_path is not None) else None
+            )
+        )
+        epistemic_ctx = eff_syn.build_epistemic_context(clean_q) if eff_syn is not None else {"context_block": ""}
+        ctx_suffix = f"\n\n{epistemic_ctx['context_block']}" if epistemic_ctx.get("context_block") else ""
 
         # Round 1: Parallel Proposals
         self._emit(
@@ -478,7 +523,7 @@ class CouncilEngine:
                 f"[COUNCIL ROUND 1 — {seat.name}]\n"
                 f"Mode: {eff_mode}\n"
                 f"Your Mandate: {seat.system_prompt or seat.perspective}\n"
-                f"Question:\n{clean_q}\n\n"
+                f"Question:\n{clean_q}{ctx_suffix}\n\n"
                 "Provide your concrete position, key reasoning, and recommended approach."
             )
             txt = await self._invoke_seat(
@@ -682,6 +727,18 @@ class CouncilEngine:
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "created_at": time.time(),
         }
+        if eff_syn is not None and record_beliefs:
+            result["belief_ledger"] = eff_syn.record_deliberation_outcome(
+                question=clean_q,
+                delib_id=delib_id,
+                mode=eff_mode,
+                agreement_score=agreement_score,
+                consensus_md=consensus_md,
+                seat_outputs=seat_outputs,
+                claim_verification=claim_verification_dict,
+                workspace_root=verify_root,
+                bus=eff_bus,
+            )
         self._history.append({k: v for k, v in result.items() if k != "html_report"})
         self._history = self._history[-40:]
         self._emit(eff_bus, "council.finished", {k: v for k, v in result.items() if k != "html_report"}, priority=Priority.HIGH)
@@ -695,6 +752,7 @@ class CouncilEngine:
         seats: Sequence[Any] | None = None,
         repo_root: Path | str | None = None,
         bus: Any = None,
+        belief_synapse: CouncilBeliefSynapse | None = None,
     ) -> dict[str, Any]:
         """Run a deterministic, zero-latency Council counter-argument stress test on a proposal."""
         t0 = time.monotonic()
@@ -857,6 +915,16 @@ class CouncilEngine:
                 "Document how the change degrades gracefully and stays deterministic under unexpected input.",
             )
 
+        eff_syn = belief_synapse if belief_synapse is not None else (
+            self._belief_synapse if self._belief_synapse is not None else (
+                self.get_belief_synapse() if self._belief_db_path is not None else None
+            )
+        )
+        belief_gov: dict[str, Any] | None = None
+        if eff_syn is not None:
+            belief_gov = eff_syn.govern_proposal(proposal, workspace_root=root_path)
+            findings.extend(belief_gov["counter_arguments"])
+
         weights = {"high": 0.28, "medium": 0.14, "low": 0.06}
         raw_risk = sum(weights.get(f["severity"], 0.06) for f in findings)
         risk_score = round(min(1.0, raw_risk), 3)
@@ -889,6 +957,8 @@ class CouncilEngine:
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "created_at": time.time(),
         }
+        if belief_gov is not None:
+            result["belief_governance"] = belief_gov
         self._history.append(result)
         self._history = self._history[-40:]
         self._emit(eff_bus, "council.counter_argument.checked", result, priority=Priority.LOW)
@@ -960,3 +1030,4 @@ def register_council_tools(registry: ToolRegistry, engine: CouncilEngine | None 
             worker_allowed=True,
         )
     )
+    register_council_belief_tools(registry, _resolve)
