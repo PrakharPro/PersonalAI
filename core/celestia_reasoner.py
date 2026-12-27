@@ -292,6 +292,8 @@ class CelestiaReasoner:
         *,
         compute_gear: str | None = None,
         route_recommendation: Mapping[str, Any] | None = None,
+        autofix_test_cmd: Sequence[str] | str | None = None,
+        apply_autofix: bool = False,
         branches: int | None = None,
         depth: int | None = None,
         verify_code: bool | None = None,
@@ -384,6 +386,9 @@ class CelestiaReasoner:
         belief_graph: BeliefGraph | None = None,
         max_hops: int = 4,
         topic: str = "",
+        synthesize_fix: bool = False,
+        test_cmd: Sequence[str] | str | None = None,
+        apply_fix: bool = False,
     ) -> dict[str, Any]:
         """Run multi-hop bug-hunt localization and emit completion event."""
         eff_root = Path(repo_root).resolve() if repo_root is not None else PROJECT_ROOT
@@ -394,8 +399,13 @@ class CelestiaReasoner:
             belief_graph=eff_bg,
             max_hops=max_hops,
             topic=topic,
+            synthesize_fix=synthesize_fix,
+            test_cmd=test_cmd,
+            apply_fix=apply_fix,
         )
         self._emit(self._bus, "celestia.bughunt.completed", report, priority=Priority.NORMAL)
+        if synthesize_fix and isinstance(report.get("autofix"), dict):
+            self._emit(self._bus, "celestia.autofix.completed", report["autofix"], priority=Priority.NORMAL)
         return report
 
     async def _run_branch(
@@ -493,6 +503,8 @@ class CelestiaReasoner:
         cancel_event: asyncio.Event | None = None,
         compute_gear: str | None = None,
         route_recommendation: Mapping[str, Any] | None = None,
+        autofix_test_cmd: Sequence[str] | str | None = None,
+        apply_autofix: bool = False,
         escalator: compute_escalator.ComputeEscalator | None = None,
         belief_graph: BeliefGraph | None = None,
         tool_errors: Sequence[Mapping[str, Any] | str] | None = None,
@@ -787,11 +799,20 @@ class CelestiaReasoner:
             "workspace_sense": plan.get("workspace_sense"),
         }
         if bughunt_investigator.has_traceback(clean_problem):
-            result["bughunt_investigation"] = bughunt_investigator.investigate_failure(
+            ws_root = Path(eff_ws).resolve() if eff_ws else PROJECT_ROOT
+            should_autofix = bool(autofix_test_cmd) or (bool(eff_ws) and any(ws_root.glob("test_*.py")))
+            bh = bughunt_investigator.investigate_failure(
                 eff_ws or PROJECT_ROOT,
                 traceback_text=clean_problem,
                 belief_graph=eff_belief_graph,
+                synthesize_fix=should_autofix,
+                test_cmd=autofix_test_cmd,
+                apply_fix=apply_autofix,
             )
+            result["bughunt_investigation"] = bh
+            if should_autofix and isinstance(bh.get("autofix"), dict):
+                result["autofix"] = bh["autofix"]
+                self._emit(eff_bus, "celestia.autofix.completed", bh["autofix"], priority=Priority.NORMAL)
         self._runs.append(result)
         self._runs = self._runs[-self._max_history :]
         self._persist()
