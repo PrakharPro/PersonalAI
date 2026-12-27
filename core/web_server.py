@@ -3180,6 +3180,14 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 if not is_active_rr
                 else None
             )
+            raw_prop = rr.get("proposal")
+            prop_map = raw_prop if isinstance(raw_prop, Mapping) else {}
+            live_bundle = getattr(ctx_obj, "bundle_meta", None) if ctx_obj is not None else None
+            bundle_info = (
+                dict(live_bundle)
+                if isinstance(live_bundle, Mapping) and live_bundle
+                else (dict(prop_map["bundle"]) if isinstance(prop_map.get("bundle"), Mapping) and prop_map.get("bundle") else None)
+            )
             rsi_runs.append(
                 {
                     "id": rr_id,
@@ -3191,6 +3199,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                     "diff_stat": str(rr.get("diff_stat") or ""),
                     "error": str(rr.get("error") or ""),
                     "failure_analysis": failure_diag,
+                    "bundle": bundle_info,
                     "builder_backend": str(rr.get("builder_backend") or ""),
                     "campaign_id": rr.get("campaign_id"),
                     "thread_id": str(live_tid or "default"),
@@ -7252,6 +7261,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                             backlog_by_title=ov_bl_by_title,
                             pr_review=ov_pr_map.get(rid_ov) if rid_ov is not None else None,
                         )
+                        ov_prop = r.get("proposal") if isinstance(r.get("proposal"), Mapping) else {}
+                        ov_bundle = dict(ov_prop["bundle"]) if isinstance(ov_prop.get("bundle"), Mapping) and ov_prop.get("bundle") else None
                         recent_rsi_runs.append(
                             {
                                 "id": r.get("id"),
@@ -7260,6 +7271,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                                 "status": r.get("status"),
                                 "error": r.get("error"),
                                 "failure_analysis": fdiag,
+                                "bundle": ov_bundle,
                                 "builder_backend": r.get("builder_backend"),
                                 "ts": r.get("updated_at") or r.get("created_at"),
                             }

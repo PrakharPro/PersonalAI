@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import logging
 from pathlib import Path
@@ -42,6 +42,8 @@ class _MergeQueueEntry:
     backlog_id: int | None
     conv_id: str | None
     future: asyncio.Future[dict[str, Any]]
+    backlog_ids: tuple[int, ...] = ()
+    merge_credit: int = 1
 
 
 class LocalMergeQueue:
@@ -81,6 +83,7 @@ class LocalMergeQueue:
         self._queued_ids: list[int] = []
         self._merging_run_id: int | None = None
         self._merged_in_batch: list[int] = []
+        self._merged_credits_in_batch: int = 0
         self._batch_rollback_sha: str | None = None
         self._pending_restart: bool = False
         self._unsub_deferred: list[Callable[[], None]] = []
@@ -114,6 +117,7 @@ class LocalMergeQueue:
             "pending_count": self.pending_count(),
             "merged_in_batch": list(self._merged_in_batch),
             "merged_run_ids": list(self._merged_in_batch),
+            "merged_sub_upgrades_in_batch": int(self._merged_credits_in_batch or len(self._merged_in_batch)),
             "pending_restart": self._pending_restart,
             "batch_rollback_sha": self._batch_rollback_sha,
         }
@@ -173,11 +177,17 @@ class LocalMergeQueue:
         thread_id: str = "default",
         campaign_id: int | None = None,
         backlog_id: int | None = None,
+        backlog_ids: Sequence[int] = (),
+        merge_credit: int | None = None,
         conv_id: str | None = None,
     ) -> dict[str, Any]:
         """Enqueue a Stage-1-verified worktree run and await its serialized merge result."""
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[dict[str, Any]] = loop.create_future()
+        eff_bids = tuple(dict.fromkeys(int(x) for x in (backlog_ids or ()) if x is not None and int(x) > 0))
+        if not eff_bids and backlog_id is not None and int(backlog_id) > 0:
+            eff_bids = (int(backlog_id),)
+        eff_credit = max(1, int(merge_credit if merge_credit is not None else (len(eff_bids) or 1)))
         entry = _MergeQueueEntry(
             run_id=int(run_id),
             wt_path=Path(wt_path).resolve(),
@@ -190,6 +200,8 @@ class LocalMergeQueue:
             backlog_id=backlog_id,
             conv_id=conv_id,
             future=fut,
+            backlog_ids=eff_bids,
+            merge_credit=eff_credit,
         )
         self._queued_ids.append(entry.run_id)
         await asyncio.to_thread(self.memory.update_rsi_run, entry.run_id, status="queued_for_merge")
@@ -542,17 +554,20 @@ class LocalMergeQueue:
             return {"ok": False, "run_id": entry.run_id, "status": "ready_to_merge", "merged": False, "error": err_msg}
 
         self._merged_in_batch.append(entry.run_id)
+        self._merged_credits_in_batch += max(1, int(entry.merge_credit))
         self._pending_restart = True
-        if entry.backlog_id is not None and hasattr(self.memory, "update_rsi_backlog_item"):
-            try:
-                await asyncio.to_thread(
-                    self.memory.update_rsi_backlog_item,
-                    entry.backlog_id,
-                    status="resolved",
-                    linked_run_id=entry.run_id,
-                )
-            except Exception:
-                pass
+        bids_to_resolve = entry.backlog_ids or ((entry.backlog_id,) if entry.backlog_id is not None else ())
+        if bids_to_resolve and hasattr(self.memory, "update_rsi_backlog_item"):
+            for bid in bids_to_resolve:
+                try:
+                    await asyncio.to_thread(
+                        self.memory.update_rsi_backlog_item,
+                        int(bid),
+                        status="resolved",
+                        linked_run_id=entry.run_id,
+                    )
+                except Exception:
+                    pass
         return {
             "ok": True,
             "run_id": entry.run_id,
@@ -603,6 +618,7 @@ class LocalMergeQueue:
 
         self._pending_restart = False
         self._merged_in_batch.clear()
+        self._merged_credits_in_batch = 0
         self._batch_rollback_sha = None
         if self.deployer is not None and hasattr(self.deployer, "request_deferred_restart"):
             res = await self.deployer.request_deferred_restart()

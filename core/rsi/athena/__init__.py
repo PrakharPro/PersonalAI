@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from core.rsi.athena.bundle_coalescer import (
+    build_bundled_proposal,
+    classify_subsystem_lobe,
+    coalesce_wave_bundles,
+)
 from core.rsi.athena.cabinet_summit import (
     CABINET_ATTENDEES,
     UpgradeCabinetSummitRunner,
@@ -45,7 +50,13 @@ from core.rsi.athena.pr_reviewer import (
     PRReviewConfig,
     PRReviewVerdict,
     build_athena_review_repair_prompt,
+    compute_effective_net_loc_cap,
     inspect_diff_engineering_gates,
+)
+from core.rsi.athena.ratchet_salvage import (
+    inspect_worktree_ratchet_state,
+    salvage_green_ratchet_prefix,
+    slice_bundled_proposal,
 )
 from core.rsi.athena.routes import (
     build_athena_routes,
@@ -71,13 +82,20 @@ __all__ = [
     "append_fitness_snapshot",
     "build_athena_review_repair_prompt",
     "build_athena_routes",
+    "build_bundled_proposal",
     "build_summit_frontier_packet",
     "classify_engineering_track",
+    "classify_subsystem_lobe",
+    "coalesce_wave_bundles",
     "compile_athena_contract",
+    "compute_effective_net_loc_cap",
     "compute_track_quotas",
     "detect_echo_only_templates_in_source",
     "detect_hollow_stub_module",
     "diagnose_rsi_failure",
+    "inspect_worktree_ratchet_state",
+    "salvage_green_ratchet_prefix",
+    "slice_bundled_proposal",
     "evaluate_red_queen_gauntlet",
     "format_athena_contract_for_prompt",
     "handle_athena_chamber_conversation",

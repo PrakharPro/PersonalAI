@@ -25,6 +25,7 @@ import { api } from "../api";
 import { DiffLinesView } from "../components/CodeBlock";
 import { GoalPlannerPanel } from "../components/GoalPlannerPanel";
 import { MarkdownRenderer } from "../components/MarkdownRenderer";
+import { RsiBundleBadge, RsiBundleInlinePills, RsiBundleRatchetCard } from "../components/RsiBundleRatchetBar";
 import { RsiFailureDiagnosisCard } from "../components/RsiFailureDiagnosisCard";
 import { TelemetryDashboard } from "../components/TelemetryDashboard";
 import {
@@ -35,7 +36,7 @@ import {
   isWorkerJobActive,
   useWorkbenchStore,
 } from "../store";
-import type { RsiFailureAnalysis, RunFilterKind, TeamBoardMessage, TeamRunInfo } from "../types";
+import type { RsiBundleInfo, RsiFailureAnalysis, RunFilterKind, TeamBoardMessage, TeamRunInfo } from "../types";
 import { KiriRunsViewLivePanel, RunStatusBadge } from "./KiriRunsViewLivePanel";
 import {
   AUTO_REFRESH_INTERVAL_MS,
@@ -61,6 +62,7 @@ interface UnifiedRun {
   output?: string;
   error?: string;
   failureAnalysis?: RsiFailureAnalysis | null;
+  bundle?: RsiBundleInfo | null;
   diffStat?: string;
   changedFiles?: string[];
   builderBackend?: string;
@@ -319,6 +321,7 @@ export function RunsView() {
         sortMs: toMs(r.updated_at ?? r.created_at),
         error: r.error,
         failureAnalysis: r.failure_analysis || null,
+        bundle: r.bundle || null,
         diffStat: r.diff_stat,
         builderBackend: r.builder_backend,
         phase: r.phase,
@@ -838,9 +841,11 @@ export function RunsView() {
                       <span className="text-xs font-medium text-[var(--text-primary)] truncate font-mono">
                         {r.title}
                       </span>
+                      <RsiBundleBadge bundle={r.bundle} />
                     </div>
                     <RunStatusBadge status={r.status} active={r.active} isError={r.isError} size="sm" />
                   </div>
+                  <RsiBundleInlinePills bundle={r.bundle} />
                   {r.subtitle && (
                     <div className="text-[11px] text-[var(--text-secondary)] truncate pl-5">
                       {r.subtitle}
@@ -865,6 +870,7 @@ export function RunsView() {
                   <div className="flex items-center gap-2">
                     {renderKindIcon(selected.kind)}
                     <h3 className="text-sm font-semibold font-mono truncate">{selected.title}</h3>
+                    <RsiBundleBadge bundle={selected.bundle} />
                     <RunStatusBadge
                       status={selected.status}
                       active={selected.active}
@@ -957,6 +963,7 @@ export function RunsView() {
                   </div>
                 ) : (
                   <>
+                    <RsiBundleRatchetCard bundle={selected.bundle} />
                     {selected.failureAnalysis ? (
                       <RsiFailureDiagnosisCard diagnosis={selected.failureAnalysis} />
                     ) : (

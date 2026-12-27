@@ -576,7 +576,7 @@ class RSIConfig:
     agy_effort: str = ""
     agy_orchestrator_planner: str = ""
     agy_orchestrator_executor: str = ""
-    agy_turn_timeout_s: float = 600.0
+    agy_turn_timeout_s: float = 900.0
     cooldown_minutes: int = 0
     analyzer_reasoning_effort: str = "medium"
     worktrees_parent_dir: str = ""

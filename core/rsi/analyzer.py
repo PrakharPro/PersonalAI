@@ -71,6 +71,21 @@ class RSIProposal:
     touches_overlay: bool = False
     backlog_id: int | None = None
     entry_point_wiring: str = ""
+    backlog_ids: tuple[int, ...] = ()
+    bundle: dict[str, Any] | None = None
+
+    @property
+    def bundle_size(self) -> int:
+        if isinstance(self.bundle, Mapping):
+            raw_sz = self.bundle.get("bundle_size")
+            if isinstance(raw_sz, int) and raw_sz > 0:
+                return raw_sz
+            steps = self.bundle.get("steps")
+            if isinstance(steps, (list, tuple)) and steps:
+                return len(steps)
+        if self.backlog_ids:
+            return max(1, len(self.backlog_ids))
+        return 1
 
     def to_dict(self) -> dict[str, Any]:
         out: dict[str, Any] = {
@@ -85,8 +100,12 @@ class RSIProposal:
         }
         if self.backlog_id is not None:
             out["backlog_id"] = int(self.backlog_id)
+        if self.backlog_ids:
+            out["backlog_ids"] = [int(x) for x in self.backlog_ids if int(x) > 0]
         if self.entry_point_wiring:
             out["entry_point_wiring"] = self.entry_point_wiring
+        if isinstance(self.bundle, Mapping) and self.bundle:
+            out["bundle"] = dict(self.bundle)
         return out
 
     @classmethod
@@ -100,18 +119,29 @@ class RSIProposal:
         slug = normalize_slug(str(data.get("slug", "") or title))
         if not title:
             title = slug.replace("-", " ").title()
-        problem = sanitize_rsi_text(data.get("problem_statement", ""), max_len=4000)
+        problem = sanitize_rsi_text(data.get("problem_statement", ""), max_len=8000)
         if not problem and fallback_problem:
-            problem = sanitize_rsi_text(fallback_problem, max_len=4000)
-        value = sanitize_rsi_text(data.get("user_value", ""), max_len=2000)
-        arch = sanitize_rsi_text(data.get("proposed_architecture", ""), max_len=12000)
-        files = _as_str_tuple(data.get("files_in_scope", ()), max_items=30, max_item_len=260)
-        criteria = _as_str_tuple(data.get("acceptance_criteria", ()), max_items=20, max_item_len=600)
+            problem = sanitize_rsi_text(fallback_problem, max_len=8000)
+        value = sanitize_rsi_text(data.get("user_value", ""), max_len=2400)
+        arch = sanitize_rsi_text(data.get("proposed_architecture", ""), max_len=16000)
+        files = _as_str_tuple(data.get("files_in_scope", ()), max_items=36, max_item_len=260)
+        criteria = _as_str_tuple(data.get("acceptance_criteria", ()), max_items=24, max_item_len=600)
         touches_overlay = bool(data.get("touches_overlay", False)) or any(
             f.replace("\\", "/").strip().lower() == "ui/overlay.py" for f in files
         )
         backlog_id = _parse_optional_pos_int(data.get("backlog_id"))
-        entry_point_wiring = sanitize_rsi_text(data.get("entry_point_wiring", ""), max_len=600, single_line=True)
+        raw_bids = data.get("backlog_ids")
+        parsed_bids: list[int] = []
+        if isinstance(raw_bids, Iterable) and not isinstance(raw_bids, (str, bytes, Mapping)):
+            for rb in raw_bids:
+                pb = _parse_optional_pos_int(rb)
+                if pb is not None and pb not in parsed_bids:
+                    parsed_bids.append(pb)
+        if not parsed_bids and backlog_id is not None:
+            parsed_bids.append(backlog_id)
+        raw_bundle = data.get("bundle")
+        bundle_dict = dict(raw_bundle) if isinstance(raw_bundle, Mapping) and raw_bundle else None
+        entry_point_wiring = sanitize_rsi_text(data.get("entry_point_wiring", ""), max_len=900, single_line=True)
         if not problem:
             raise ValueError("RSIProposal missing problem_statement and no fallback_problem provided")
         if not arch:
@@ -127,6 +157,8 @@ class RSIProposal:
             touches_overlay=touches_overlay,
             backlog_id=backlog_id,
             entry_point_wiring=entry_point_wiring,
+            backlog_ids=tuple(parsed_bids),
+            bundle=bundle_dict,
         )
 
 

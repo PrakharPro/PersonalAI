@@ -2202,9 +2202,18 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get, storeApi) => 
         }
       } else if (t === "rsi_run_diff" || t === "rsi.run.diff") {
         const runId = msg.run_id ?? msg.id;
-        if (runId !== undefined && runId !== null && msg.diff) {
+        if (runId !== undefined && runId !== null) {
           set((s) => ({
-            runDiffsByKey: { ...s.runDiffsByKey, [`rsi:${runId}`]: String(msg.diff) },
+            ...(msg.diff ? { runDiffsByKey: { ...s.runDiffsByKey, [`rsi:${runId}`]: String(msg.diff) } } : {}),
+            ...(msg.bundle && typeof msg.bundle === "object"
+              ? {
+                  rsiRuns: s.rsiRuns.map((r) =>
+                    String(r.run_id ?? r.id) === String(runId)
+                      ? { ...r, bundle: msg.bundle as RsiRunInfo["bundle"] }
+                      : r
+                  ),
+                }
+              : {}),
           }));
         }
       } else if (t === "shell_job_update") {
@@ -2314,6 +2323,10 @@ export const useWorkbenchStore = create<WorkbenchStore>((set, get, storeApi) => 
               msg.builder_backend !== undefined ? String(msg.builder_backend) : prev.builder_backend,
             campaign_id:
               msg.campaign_id !== undefined ? (msg.campaign_id as number | null) : prev.campaign_id,
+            bundle:
+              msg.bundle && typeof msg.bundle === "object"
+                ? (msg.bundle as RsiRunInfo["bundle"])
+                : prev.bundle,
             thread_id: tid || prev.thread_id,
           };
           const nextRuns = [...s.rsiRuns];

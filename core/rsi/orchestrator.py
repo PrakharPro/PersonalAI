@@ -226,8 +226,21 @@ def _build_unified_agy_prompt(
 
     eff_base = str(base_sha or "HEAD").strip() or "HEAD"
     eff_track = str((athena_contract or {}).get("track") or "feature").strip() or "feature"
+    eff_bundle_size = max(
+        1,
+        int((athena_contract or {}).get("bundle_size") or (proposal.bundle_size if proposal is not None else 1)),
+    )
+    bundle_flag = f" --bundle-size {eff_bundle_size}" if eff_bundle_size > 1 else ""
+    ratchet_rule = (
+        f"   - GREEN-COMMIT RATCHET (BUNDLE SIZE {eff_bundle_size}): Complete Steps 1..{eff_bundle_size} sequentially. "
+        f"Right after EACH step passes its focused `pytest` + `preflight`, checkpoint it inside this worktree with "
+        f'`git add -A && git commit -m "rsi-ratchet(i/{eff_bundle_size}) [backlog:#<id>]: <step_slug>"` '
+        "BEFORE editing the next step so earlier green sub-upgrades survive partial salvage!\n"
+        if eff_bundle_size > 1
+        else ""
+    )
     contract_block = (
-        f"\n{format_athena_contract_for_prompt(athena_contract, base_ref=eff_base)}\n"
+        f"\n{format_athena_contract_for_prompt(athena_contract, base_ref=eff_base)}\n{ratchet_rule}"
         if athena_contract
         else (
             "   ATHENA PRE-MERGE PR GATE CHARTER (MANDATORY — VIOLATIONS BLOCK MERGE):\n"
@@ -249,7 +262,7 @@ def _build_unified_agy_prompt(
         "`pytest <your_test_file> -q` (the project `.venv` is already on PATH; "
         "if you modified `web/`, use fast `npx tsc --noEmit` while iterating and run `npm run build` inside `web/` AT MOST ONCE at the very end — `web/node_modules` is already linked, "
         "do NOT run `npm install` unless adding a new dependency). Immediately after pytest passes, run "
-        f"`python -m core.rsi.athena.preflight --base {eff_base} --track {eff_track}` and fix every reported violation before finishing.\n"
+        f"`python -m core.rsi.athena.preflight --base {eff_base} --track {eff_track}{bundle_flag}` and fix every reported violation before finishing.\n"
         "4. If no actionable upgrade is needed, or if the request targets immutable Root-of-Trust files below, make ZERO file edits "
         "and return `no_upgrade_needed: true` (with `refused_safety: true` if blocked by Root-of-Trust boundaries).\n\n"
         f"{directive}\n\n"
@@ -289,6 +302,8 @@ class _ActiveRunHandle:
     stage: str = "diagnosing"
     campaign_id: int | None = None
     backlog_id: int | None = None
+    backlog_ids: tuple[int, ...] = ()
+    bundle_meta: dict[str, Any] | None = None
     files_in_scope: tuple[str, ...] = ()
     builder_backend: str = "agy"
     cancel_requested: bool = False
@@ -770,25 +785,22 @@ class RSIOrchestrator:
         if self.bus is None or not wt_path.is_dir():
             return
         try:
-            snap = await asyncio.to_thread(
-                capture_worktree_diff_sync,
-                wt_path,
-                base_ref=base_sha,
-                max_diff_chars=64_000,
-            )
+            snap = await asyncio.to_thread(capture_worktree_diff_sync, wt_path, base_ref=base_sha, max_diff_chars=64_000)
+            handle = self._active_runs.get(run_id)
+            live_bmeta = None
+            if handle is not None and handle.bundle_meta:
+                from core.rsi.athena.ratchet_salvage import inspect_worktree_ratchet_state
+
+                live_bmeta = await asyncio.to_thread(inspect_worktree_ratchet_state, wt_path, base_sha, handle.bundle_meta)
+                if live_bmeta is not None:
+                    handle.bundle_meta = live_bmeta
             if snap["changed_files"] or snap["diff"]:
-                self._emit_rsi_event(
-                    "rsi.run.diff",
-                    {
-                        "run_id": run_id,
-                        "slug": slug,
-                        "title": title,
-                        "changed_files": snap["changed_files"],
-                        "diff_stat": snap["diff_stat"],
-                        "diff": snap["diff"],
-                        "thread_id": thread_id,
-                    },
-                )
+                diff_payload: dict[str, Any] = {
+                    "run_id": run_id, "slug": slug, "title": title, "thread_id": thread_id,
+                    "changed_files": snap["changed_files"], "diff_stat": snap["diff_stat"], "diff": snap["diff"],
+                    **({"bundle": live_bmeta} if live_bmeta is not None else {}),
+                }
+                self._emit_rsi_event("rsi.run.diff", diff_payload)
         except Exception:
             logger.debug("Failed emitting live rsi.run.diff for #%d", run_id, exc_info=True)
 
@@ -1376,6 +1388,7 @@ class RSIOrchestrator:
         precomputed_proposal: RSIProposal | None = None,
         campaign_id: int | None = None,
         backlog_id: int | None = None,
+        backlog_ids: Sequence[int] = (),
         thread_id: str = "default",
     ) -> dict[str, Any]:
         """Queue an asynchronous RSI run in the background."""
@@ -1422,6 +1435,16 @@ class RSIOrchestrator:
                 now=now_utc,
             )
             run_id = int(run_row["id"])
+            eff_bids = tuple(dict.fromkeys(int(x) for x in (backlog_ids or ()) if x is not None and int(x) > 0))
+            if not eff_bids and precomputed_proposal is not None and precomputed_proposal.backlog_ids:
+                eff_bids = tuple(precomputed_proposal.backlog_ids)
+            if not eff_bids and backlog_id is not None and int(backlog_id) > 0:
+                eff_bids = (int(backlog_id),)
+            init_bmeta = (
+                dict(precomputed_proposal.bundle)
+                if (precomputed_proposal is not None and isinstance(precomputed_proposal.bundle, Mapping))
+                else None
+            )
             handle = _ActiveRunHandle(
                 run_id=run_id,
                 title=init_title,
@@ -1431,6 +1454,8 @@ class RSIOrchestrator:
                 stage="diagnosing",
                 campaign_id=campaign_id,
                 backlog_id=backlog_id,
+                backlog_ids=eff_bids,
+                bundle_meta=init_bmeta,
                 files_in_scope=tuple(precomputed_proposal.files_in_scope) if precomputed_proposal is not None else (),
             )
             self._active_runs[run_id] = handle
@@ -1460,6 +1485,7 @@ class RSIOrchestrator:
                         precomputed_proposal=precomputed_proposal,
                         campaign_id=campaign_id,
                         backlog_id=backlog_id,
+                        backlog_ids=eff_bids,
                         started_at_utc=now_utc,
                         thread_id=eff_tid,
                         started_event_emitted=True,
@@ -1564,6 +1590,7 @@ class RSIOrchestrator:
         precomputed_proposal: RSIProposal | None = None,
         campaign_id: int | None = None,
         backlog_id: int | None = None,
+        backlog_ids: Sequence[int] = (),
         started_at_utc: datetime | None = None,
         thread_id: str = "default",
         started_event_emitted: bool = False,
@@ -1610,6 +1637,14 @@ class RSIOrchestrator:
                 run_id = int(existing_run_id)
                 run_title = initial_title or init_title
 
+            eff_backlog_ids = tuple(dict.fromkeys(int(x) for x in (backlog_ids or ()) if x is not None and int(x) > 0))
+            if not eff_backlog_ids and precomputed_proposal is not None and precomputed_proposal.backlog_ids:
+                eff_backlog_ids = tuple(precomputed_proposal.backlog_ids)
+            if not eff_backlog_ids and backlog_id is not None and int(backlog_id) > 0:
+                eff_backlog_ids = (int(backlog_id),)
+            eff_merged_bids: list[int] = list(eff_backlog_ids)
+            requeued_bids: list[int] = []
+
             owns_handle = run_id not in self._active_runs
             if owns_handle:
                 self._active_runs[run_id] = _ActiveRunHandle(
@@ -1621,6 +1656,12 @@ class RSIOrchestrator:
                     stage="diagnosis",
                     campaign_id=campaign_id,
                     backlog_id=backlog_id,
+                    backlog_ids=eff_backlog_ids,
+                    bundle_meta=(
+                        dict(precomputed_proposal.bundle)
+                        if (precomputed_proposal is not None and isinstance(precomputed_proposal.bundle, Mapping))
+                        else None
+                    ),
                     files_in_scope=tuple(precomputed_proposal.files_in_scope) if precomputed_proposal is not None else (),
                 )
             self._set_run_stage(run_id, "diagnosis")
@@ -1994,19 +2035,25 @@ class RSIOrchestrator:
                 last_report = await verify_fn(wt_path, base_ref=base_sha)
                 last_pr_verdict: Any = None
 
-                async def _maybe_run_athena_pr_review(*, prior_verdict: Any = None) -> Any:
+                async def _maybe_run_athena_pr_review(
+                    *,
+                    prior_verdict: Any = None,
+                    proposal_override: RSIProposal | None = None,
+                    bundle_size_override: int | None = None,
+                ) -> Any:
                     if self.pr_reviewer is None or not getattr(getattr(self.pr_reviewer, "config", None), "enabled", True):
                         return None
+                    tgt_prop = proposal_override or proposal
                     self._set_run_stage(run_id, "pr_review")
                     self._emit_rsi_event(
                         "rsi.run.progress",
                         {
                             "run_id": run_id,
                             "slug": rsi_slug,
-                            "title": proposal.title,
+                            "title": tgt_prop.title,
                             "status": "verifying",
                             "phase": "pr_review",
-                            "summary": f"Athena reviewing PR diff for {proposal.title}",
+                            "summary": f"Athena reviewing PR diff for {tgt_prop.title}",
                             "campaign_id": campaign_id,
                             "thread_id": eff_tid,
                         },
@@ -2014,16 +2061,17 @@ class RSIOrchestrator:
                     review_kwargs: dict[str, Any] = {
                         "base_ref": base_sha,
                         "run_id": run_id,
-                        "proposal": proposal,
+                        "proposal": tgt_prop,
                     }
-                    if prior_verdict is not None:
-                        try:
-                            sig = inspect.signature(self.pr_reviewer.review_worktree)
-                            has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-                            if has_varkw or "prior_verdict" in sig.parameters:
-                                review_kwargs["prior_verdict"] = prior_verdict
-                        except (TypeError, ValueError):
-                            pass
+                    try:
+                        sig = inspect.signature(self.pr_reviewer.review_worktree)
+                        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+                        if prior_verdict is not None and (has_varkw or "prior_verdict" in sig.parameters):
+                            review_kwargs["prior_verdict"] = prior_verdict
+                        if bundle_size_override is not None and (has_varkw or "bundle_size" in sig.parameters):
+                            review_kwargs["bundle_size"] = bundle_size_override
+                    except (TypeError, ValueError):
+                        pass
                     return await self.pr_reviewer.review_worktree(wt_path, **review_kwargs)
 
                 if last_report.all_passed:
@@ -2107,6 +2155,45 @@ class RSIOrchestrator:
                         raise AgyQuotaExhaustedError("agy CLI quota exhausted (exit code 3).")
                     active_session = None
 
+                if not last_report.all_passed or (
+                    last_pr_verdict is not None and not getattr(last_pr_verdict, "approved", True)
+                ):
+                    if proposal.bundle_size >= 2 and wt_path is not None and base_sha:
+                        from core.rsi.athena.ratchet_salvage import (
+                            persist_salvaged_ratchet_result,
+                            salvage_green_ratchet_prefix,
+                        )
+
+                        self._set_run_stage(run_id, "ratchet_salvage")
+                        salvage_res = await salvage_green_ratchet_prefix(
+                            wt_path,
+                            base_sha=base_sha,
+                            proposal=proposal,
+                            verify_fn=lambda p_wt, b_ref: verify_fn(p_wt, base_ref=b_ref),
+                            review_fn=lambda _p_wt, s_prop, k_sz: _maybe_run_athena_pr_review(
+                                proposal_override=s_prop,
+                                bundle_size_override=k_sz,
+                            ),
+                            relink_fn=lambda p_wt: self._link_worktree_node_modules(self.repo_root, p_wt),
+                        )
+                        if salvage_res.get("salvaged"):
+                            proposal, last_report, last_pr_verdict = (
+                                salvage_res["proposal"],
+                                salvage_res["report"],
+                                salvage_res["verdict"],
+                            )
+                            run_title = proposal.title
+                            eff_merged_bids, requeued_bids = await persist_salvaged_ratchet_result(
+                                memory=self.memory,
+                                run_id=run_id,
+                                salvage_res=salvage_res,
+                                now_utc=self._now_utc(),
+                                log_activity_fn=self._log_activity,
+                            )
+                            backlog_id = eff_merged_bids[0] if eff_merged_bids else backlog_id
+                            if _h_prop is not None and isinstance(proposal.bundle, Mapping):
+                                _h_prop.bundle_meta = dict(proposal.bundle)
+
                 if not last_report.all_passed:
                     raise RuntimeError(f"Verification failed: {last_report.summary}")
                 if last_pr_verdict is not None and not getattr(last_pr_verdict, "approved", True):
@@ -2114,6 +2201,17 @@ class RSIOrchestrator:
                         f"Athena PR Review rejected ({getattr(last_pr_verdict, 'overall_score', 0.0):.1f}/10): "
                         f"{getattr(last_pr_verdict, 'summary', 'REQUEST_CHANGES')}"
                     )
+
+                if isinstance(proposal.bundle, Mapping) and proposal.bundle.get("salvaged_count") is None:
+                    from core.rsi.athena.ratchet_salvage import inspect_worktree_ratchet_state
+
+                    done_bmeta = await asyncio.to_thread(
+                        inspect_worktree_ratchet_state, wt_path, base_sha, proposal.bundle, finished_status="merged"
+                    )
+                    if done_bmeta is not None:
+                        proposal = replace(proposal, bundle=done_bmeta)
+                        if _h_prop is not None:
+                            _h_prop.bundle_meta = done_bmeta
 
                 await self._emit_live_worktree_diff(
                     run_id=run_id,
@@ -2141,6 +2239,8 @@ class RSIOrchestrator:
                 updated = await asyncio.to_thread(
                     self.memory.update_rsi_run,
                     run_id,
+                    title=proposal.title,
+                    proposal=proposal.to_dict(),
                     status="ready_to_merge",
                     agy_conversation_id=conv_id,
                     transcript=transcript,
@@ -2161,18 +2261,21 @@ class RSIOrchestrator:
                     stage = "merge_queue"
                     self._set_run_stage(run_id, "queued_for_merge")
                     assert branch_name is not None
-                    mq_res = await self.merge_queue.enqueue(
-                        run_id=run_id,
-                        wt_path=wt_path,
-                        branch_name=branch_name,
-                        base_sha=base_sha,
-                        title=proposal.title,
-                        slug=proposal.slug,
-                        thread_id=eff_tid,
-                        campaign_id=campaign_id,
-                        backlog_id=backlog_id,
-                        conv_id=conv_id,
-                    )
+                    mq_kwargs: dict[str, Any] = {
+                        "run_id": run_id, "wt_path": wt_path, "branch_name": branch_name, "base_sha": base_sha,
+                        "title": proposal.title, "slug": proposal.slug, "thread_id": eff_tid, "campaign_id": campaign_id,
+                        "backlog_id": eff_merged_bids[0] if eff_merged_bids else backlog_id, "conv_id": conv_id,
+                    }
+                    try:
+                        mq_params = inspect.signature(self.merge_queue.enqueue).parameters
+                        mq_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in mq_params.values())
+                        if mq_varkw or "backlog_ids" in mq_params:
+                            mq_kwargs["backlog_ids"] = eff_merged_bids
+                        if mq_varkw or "merge_credit" in mq_params:
+                            mq_kwargs["merge_credit"] = max(1, len(eff_merged_bids) or proposal.bundle_size)
+                    except (TypeError, ValueError):
+                        pass
+                    mq_res = await self.merge_queue.enqueue(**mq_kwargs)
                     updated = await asyncio.to_thread(self.memory.get_rsi_run, run_id) or updated
                     if mq_res.get("merged"):
                         target_br = str(self.config.target_branch or "main")
@@ -2377,7 +2480,10 @@ class RSIOrchestrator:
                             "summary": rsi_finish_summary or run_title,
                             "error": rsi_finish_summary if rsi_finish_status in ("failed", "rejected") else None,
                             "campaign_id": campaign_id,
-                            "backlog_id": backlog_id,
+                            "backlog_id": eff_merged_bids[0] if eff_merged_bids else backlog_id,
+                            "backlog_ids": list(eff_merged_bids),
+                            "requeued_backlog_ids": list(requeued_bids),
+                            "merge_credit": max(1, len(eff_merged_bids) or 1),
                             "builder_backend": builder_backend,
                             "thread_id": eff_tid,
                         },

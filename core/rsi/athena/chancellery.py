@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import inspect
 import json
 import logging
 import os
@@ -15,6 +16,7 @@ import uuid
 
 from core.bus import Event, EventBus, Priority
 from core.rsi.analyzer import RSIProposal
+from core.rsi.athena.bundle_coalescer import coalesce_wave_bundles
 from core.rsi.athena.cabinet_summit import UpgradeCabinetSummitRunner
 from core.rsi.athena.codebase_map import (
     VALID_ENGINEERING_TRACKS,
@@ -78,9 +80,11 @@ class AthenaChancelleryConfig:
     auto_drain: bool = True
     low_watermark: int = 6
     high_watermark: int = 12
-    max_parallel_per_wave: int = 4
+    max_parallel_per_wave: int = 3
     max_frontend_per_wave: int = 1
     max_merges_before_hotswap: int = 4
+    enable_bundling: bool = True
+    max_items_per_bundle: int = 3
     post_run_topup_delay_s: float = 2.0
     max_item_strikes: int = 2
     max_consecutive_failed_waves: int = 3
@@ -108,6 +112,8 @@ class AthenaChancelleryConfig:
             "max_parallel_per_wave": int(self.max_parallel_per_wave),
             "max_frontend_per_wave": int(self.max_frontend_per_wave),
             "max_merges_before_hotswap": int(self.max_merges_before_hotswap),
+            "enable_bundling": bool(self.enable_bundling),
+            "max_items_per_bundle": int(self.max_items_per_bundle),
             "max_item_strikes": int(self.max_item_strikes),
             "max_consecutive_failed_waves": int(self.max_consecutive_failed_waves),
             "summit_check_interval_s": float(self.summit_check_interval_s),
@@ -201,6 +207,7 @@ class AthenaChancelleryDaemon:
         self._evergreen_buffer_migrated: bool = False
         self._synaptogenesis_genome_migrated: bool = False
         self._noosphere_genome_migrated: bool = False
+        self._balanced_express_bundling_migrated: bool = False
         self.horizon_theme_cursor: int = 0
         self.consecutive_empty_summits: int = 0
         self._summit_lock = asyncio.Lock()
@@ -266,6 +273,10 @@ class AthenaChancelleryDaemon:
             self.config.max_frontend_per_wave = max(1, min(2, int(cfg["max_frontend_per_wave"])))
         if "max_merges_before_hotswap" in cfg:
             self.config.max_merges_before_hotswap = max(1, min(12, int(cfg["max_merges_before_hotswap"])))
+        if "enable_bundling" in cfg:
+            self.config.enable_bundling = bool(cfg["enable_bundling"])
+        if "max_items_per_bundle" in cfg:
+            self.config.max_items_per_bundle = max(1, min(4, int(cfg["max_items_per_bundle"])))
         if "min_review_score" in cfg:
             self.config.min_review_score = max(5.0, min(9.5, float(cfg["min_review_score"])))
         if isinstance(cfg.get("track_weights"), Mapping):
@@ -322,6 +333,15 @@ class AthenaChancelleryDaemon:
         else:
             self._noosphere_genome_migrated = True
 
+        if not bool(raw.get("balanced_express_bundling_migrated", False)):
+            if self.config.max_parallel_per_wave >= 4:
+                self.config.max_parallel_per_wave = 3
+            self.config.enable_bundling = True
+            self.config.max_items_per_bundle = 3
+            self._balanced_express_bundling_migrated = True
+        else:
+            self._balanced_express_bundling_migrated = True
+
         stats = raw.get("stats") if isinstance(raw.get("stats"), Mapping) else {}
         self.horizon_theme_cursor = int(stats.get("horizon_theme_cursor") or 0)
         self.consecutive_empty_summits = int(stats.get("consecutive_empty_summits") or 0)
@@ -359,6 +379,7 @@ class AthenaChancelleryDaemon:
             "evergreen_buffer_migrated": True,
             "synaptogenesis_genome_migrated": True,
             "noosphere_genome_migrated": True,
+            "balanced_express_bundling_migrated": True,
             "config": self.config.to_dict(),
             "stats": {
                 "horizon_theme_cursor": self.horizon_theme_cursor,
@@ -1070,12 +1091,13 @@ class AthenaChancelleryDaemon:
                 if not force and mq is not None:
                     pending_rst = bool(getattr(mq, "_pending_restart", False))
                     merged_batch = getattr(mq, "_merged_in_batch", ())
-                    if pending_rst and len(merged_batch) >= int(self.config.max_merges_before_hotswap):
+                    merged_credit = int(getattr(mq, "_merged_credits_in_batch", 0) or len(merged_batch))
+                    if pending_rst and merged_credit >= int(self.config.max_merges_before_hotswap):
                         return {
                             "ok": True,
                             "skipped": True,
                             "reason": "draining_for_hotswap",
-                            "merged_pending_restart": len(merged_batch),
+                            "merged_pending_restart": merged_credit,
                         }
 
                 orch_cap = max(
@@ -1105,9 +1127,12 @@ class AthenaChancelleryDaemon:
 
                 active_claimed_files: set[str] = set()
                 active_fe_rids: set[int] = set()
+                active_epic_ids: set[str] = set()
                 for rid, info in self._active_slot_runs.items():
                     fset = info.get("files") or set()
                     active_claimed_files.update(fset)
+                    if info.get("epic_id"):
+                        active_epic_ids.add(str(info["epic_id"]))
                     if bool(info.get("touches_fe")) or any(str(f).startswith("web/src/") for f in fset):
                         active_fe_rids.add(int(rid))
                 if callable(getattr(self.orchestrator, "active_run_scopes", None)):
@@ -1140,79 +1165,109 @@ class AthenaChancelleryDaemon:
                         return bt, br
                     blocked_titles, blocked_rids = await asyncio.to_thread(_load_blocked_runs)
 
-                wave_items, wave_props = self.select_next_2wide_wave(
-                    open_items,
-                    max_items=free_slots,
-                    claimed_files=active_claimed_files,
-                    active_fe_count=active_fe_count,
-                    blocked_titles=blocked_titles,
-                    blocked_run_ids=blocked_rids,
-                )
-                if not wave_items:
-                    return {
-                        "ok": True,
-                        "skipped": True,
-                        "reason": "no_disjoint_items",
-                        "active_slots": active_count,
-                        "max_slots": slot_cap,
-                    }
-
                 now_utc = self._now_utc()
                 use_sliding_bg = callable(getattr(self.orchestrator, "start_background_run", None))
                 if use_sliding_bg:
+                    wave_bundles = await asyncio.to_thread(
+                        coalesce_wave_bundles,
+                        self.repo_root,
+                        open_items,
+                        max_slots=free_slots,
+                        max_items_per_bundle=(
+                            int(self.config.max_items_per_bundle) if self.config.enable_bundling else 1
+                        ),
+                        max_fe=int(self.config.max_frontend_per_wave),
+                        claimed_files=active_claimed_files,
+                        active_fe_count=active_fe_count,
+                        blocked_titles=blocked_titles,
+                        blocked_run_ids=blocked_rids,
+                        active_epic_ids=active_epic_ids,
+                        enable_bundling=bool(self.config.enable_bundling),
+                        memory=self.memory,
+                        now_utc=now_utc,
+                    )
+                    if not wave_bundles:
+                        return {
+                            "ok": True,
+                            "skipped": True,
+                            "reason": "no_disjoint_items",
+                            "active_slots": active_count,
+                            "max_slots": slot_cap,
+                        }
+
                     launched_run_ids: list[int] = []
                     launched_bids: list[int] = []
+                    bundle_summaries: list[str] = []
                     last_err = ""
-                    for it in wave_items:
-                        bid = int(it["id"])
-                        prop = _proposal_from_backlog_item(it)
-                        scope = _normalize_scope_set(
-                            prop.files_in_scope if prop is not None else (it.get("suggested_files") or ())
+                    supports_bids_kw = False
+                    try:
+                        sb_sig = inspect.signature(self.orchestrator.start_background_run)
+                        supports_bids_kw = (
+                            "backlog_ids" in sb_sig.parameters
+                            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sb_sig.parameters.values())
                         )
-                        await asyncio.to_thread(
-                            self.memory.update_rsi_backlog_item,
-                            bid,
-                            status="in_progress",
-                            now=now_utc,
-                        )
-                        user_goal = (
-                            prop.problem_statement
-                            if prop is not None
-                            else str(it.get("problem_statement") or it.get("title") or "")
-                        )
-                        start_res = await self.orchestrator.start_background_run(
-                            trigger_source="self_diagnosis",
-                            user_goal=user_goal,
-                            precomputed_proposal=prop,
-                            backlog_id=bid,
-                            thread_id="athena_chancellery",
-                        )
-                        if start_res.get("ok") and start_res.get("run_id"):
-                            rid = int(start_res["run_id"])
-                            self._active_slot_runs[rid] = {
-                                "backlog_id": bid,
-                                "files": set(scope),
-                                "touches_fe": any(f.startswith("web/src/") for f in scope),
-                                "title": str(it.get("title") or ""),
-                            }
+                    except (TypeError, ValueError):
+                        supports_bids_kw = False
+
+                    for b_spec in wave_bundles:
+                        b_ids = [int(x) for x in (b_spec.get("backlog_ids") or ()) if int(x) > 0]
+                        if not b_ids:
+                            continue
+                        lead_bid = b_ids[0]
+                        prop = b_spec["proposal"]
+                        scope = set(b_spec.get("files_in_scope") or ())
+                        for bid in b_ids:
                             await asyncio.to_thread(
                                 self.memory.update_rsi_backlog_item,
                                 bid,
                                 status="in_progress",
-                                linked_run_id=rid,
                                 now=now_utc,
                             )
+                        start_kwargs: dict[str, Any] = {
+                            "trigger_source": "self_diagnosis",
+                            "user_goal": prop.problem_statement,
+                            "precomputed_proposal": prop,
+                            "backlog_id": lead_bid,
+                            "thread_id": "athena_chancellery",
+                        }
+                        if supports_bids_kw:
+                            start_kwargs["backlog_ids"] = b_ids
+                        start_res = await self.orchestrator.start_background_run(**start_kwargs)
+                        if start_res.get("ok") and start_res.get("run_id"):
+                            rid = int(start_res["run_id"])
+                            self._active_slot_runs[rid] = {
+                                "backlog_id": lead_bid,
+                                "backlog_ids": list(b_ids),
+                                "bundle_size": int(b_spec.get("bundle_size") or len(b_ids)),
+                                "bundle_kind": str(b_spec.get("bundle_kind") or "single"),
+                                "epic_id": str(b_spec.get("epic_id") or ""),
+                                "files": set(scope),
+                                "touches_fe": bool(b_spec.get("touches_fe")),
+                                "title": prop.title,
+                            }
+                            for bid in b_ids:
+                                await asyncio.to_thread(
+                                    self.memory.update_rsi_backlog_item,
+                                    bid,
+                                    status="in_progress",
+                                    linked_run_id=rid,
+                                    now=now_utc,
+                                )
                             launched_run_ids.append(rid)
-                            launched_bids.append(bid)
+                            launched_bids.extend(b_ids)
+                            bundle_summaries.append(
+                                f"[{'+'.join(f'#{b}' for b in b_ids)}]" if len(b_ids) > 1 else f"#{lead_bid}"
+                            )
                         else:
                             last_err = str(start_res.get("error") or "start_background_run rejected")
-                            await asyncio.to_thread(
-                                self.memory.update_rsi_backlog_item,
-                                bid,
-                                status="open",
-                                linked_run_id=None,
-                                now=self._now_utc(),
-                            )
+                            for bid in b_ids:
+                                await asyncio.to_thread(
+                                    self.memory.update_rsi_backlog_item,
+                                    bid,
+                                    status="open",
+                                    linked_run_id=None,
+                                    now=self._now_utc(),
+                                )
 
                     if not launched_bids:
                         return {"ok": False, "error": last_err or "Failed to launch any slot"}
@@ -1222,7 +1277,7 @@ class AthenaChancelleryDaemon:
                     self.last_wave_at = _now_iso(now_utc)
                     self.last_wave_summary = (
                         f"Sliding pool ({new_active}/{slot_cap} active): launched "
-                        + ", ".join(f"#{b}" for b in launched_bids)
+                        + ", ".join(bundle_summaries)
                     )
                     self._persist_state()
                     self._emit(
@@ -1241,6 +1296,24 @@ class AthenaChancelleryDaemon:
                         "launched_run_ids": launched_run_ids,
                         "backlog_ids": launched_bids,
                         "active_slots": new_active,
+                        "max_slots": slot_cap,
+                    }
+
+                wave_items, wave_props = self.select_next_2wide_wave(
+                    open_items,
+                    max_items=free_slots,
+                    claimed_files=active_claimed_files,
+                    active_fe_count=active_fe_count,
+                    blocked_titles=blocked_titles,
+                    blocked_run_ids=blocked_rids,
+                    active_epic_ids=active_epic_ids,
+                )
+                if not wave_items:
+                    return {
+                        "ok": True,
+                        "skipped": True,
+                        "reason": "no_disjoint_items",
+                        "active_slots": active_count,
                         "max_slots": slot_cap,
                     }
 
@@ -1288,13 +1361,21 @@ class AthenaChancelleryDaemon:
             finally:
                 self._drainer_busy = False
 
-    async def _record_item_failure_strike(self, backlog_id: int, error_msg: str) -> dict[str, Any] | None:
+    async def _record_item_failure_strike(
+        self,
+        backlog_id: int,
+        error_msg: str,
+        *,
+        unbundle_next: bool = False,
+    ) -> dict[str, Any] | None:
         if self.memory is None or not hasattr(self.memory, "get_rsi_backlog_item"):
             return None
         item = await asyncio.to_thread(self.memory.get_rsi_backlog_item, backlog_id)
         if item is None:
             return None
         ev = dict(item.get("evidence") or {}) if isinstance(item.get("evidence"), Mapping) else {}
+        if unbundle_next:
+            ev["unbundle_next"] = True
         err_low = str(error_msg or "").lower()
         if "cancellederror" in err_low or "cancelled during" in err_low or "cancelled by user" in err_low:
             ev["last_cancelled_at"] = _now_iso(self._now_utc())
@@ -1370,19 +1451,47 @@ class AthenaChancelleryDaemon:
             except (TypeError, ValueError):
                 bid = None
 
+        raw_bids_list = p.get("backlog_ids")
+        if not isinstance(raw_bids_list, (list, tuple)) and slot_info is not None:
+            raw_bids_list = slot_info.get("backlog_ids")
+        bids: list[int] = []
+        if isinstance(raw_bids_list, (list, tuple)):
+            for rb in raw_bids_list:
+                if rb is not None and not isinstance(rb, bool):
+                    try:
+                        pv = int(rb)
+                        if pv > 0 and pv not in bids:
+                            bids.append(pv)
+                    except (TypeError, ValueError):
+                        pass
+        if not bids and bid is not None:
+            bids.append(bid)
+
+        requeued_bids: list[int] = []
+        if isinstance(p.get("requeued_backlog_ids"), (list, tuple)):
+            for rb in p["requeued_backlog_ids"]:
+                if rb is not None and not isinstance(rb, bool):
+                    try:
+                        pv = int(rb)
+                        if pv > 0 and pv not in requeued_bids:
+                            requeued_bids.append(pv)
+                    except (TypeError, ValueError):
+                        pass
+
         if status == "merged":
-            self.upgrades_merged_total += 1
+            credit = max(1, len(bids) or int(p.get("merge_credit") or 1))
+            self.upgrades_merged_total += credit
             self.consecutive_failed_runs = 0
             self.consecutive_failed_waves = 0
             self.consecutive_empty_summits = 0
             self._health_cache = None  # invalidate codebase map after merge
-            if bid is not None:
-                if bid in self._active_wave_backlog_ids:
-                    self._active_wave_merged_ids.add(bid)
+            for m_bid in bids:
+                if m_bid in self._active_wave_backlog_ids:
+                    self._active_wave_merged_ids.add(m_bid)
                 if self.memory is not None and hasattr(self.memory, "update_rsi_backlog_item"):
                     await asyncio.to_thread(
                         self.memory.update_rsi_backlog_item,
-                        bid,
+                        m_bid,
                         status="resolved",
                         linked_run_id=raw_rid,
                         now=self._now_utc(),
@@ -1391,6 +1500,15 @@ class AthenaChancelleryDaemon:
                 await asyncio.to_thread(self.summit_runner.revalidate_pile_against_head, now_utc=self._now_utc())
             except Exception:
                 pass
+            for rq_bid in requeued_bids:
+                if self.memory is not None and hasattr(self.memory, "update_rsi_backlog_item"):
+                    await asyncio.to_thread(
+                        self.memory.update_rsi_backlog_item,
+                        rq_bid,
+                        status="open",
+                        linked_run_id=None,
+                        now=self._now_utc(),
+                    )
             merged_rid = raw_rid
             merged_title = str(p.get("summary") or "")
 
@@ -1429,11 +1547,14 @@ class AthenaChancelleryDaemon:
             self._spawn_bg(_record_fitness(), name="athena.record_fitness")
             self._persist_state()
         elif status in ("failed", "rejected"):
-            if bid is not None:
-                if bid in self._active_wave_backlog_ids:
-                    self._active_wave_failed_ids.add(bid)
-                err = str(p.get("error") or p.get("summary") or f"RSI run {status}")
-                await self._record_item_failure_strike(bid, err)
+            err = str(p.get("error") or p.get("summary") or f"RSI run {status}")
+            was_multi_bundle = len(bids) >= 2
+            for f_bid in bids:
+                if f_bid in requeued_bids:
+                    continue
+                if f_bid in self._active_wave_backlog_ids:
+                    self._active_wave_failed_ids.add(f_bid)
+                await self._record_item_failure_strike(f_bid, err, unbundle_next=was_multi_bundle)
             self.consecutive_failed_runs += 1
             self.consecutive_failed_waves = self.consecutive_failed_runs // max(
                 2,
@@ -1451,14 +1572,15 @@ class AthenaChancelleryDaemon:
                 )
             self._persist_state()
         elif status == "cancelled":
-            if bid is not None and self.memory is not None and hasattr(self.memory, "update_rsi_backlog_item"):
-                await asyncio.to_thread(
-                    self.memory.update_rsi_backlog_item,
-                    bid,
-                    status="open",
-                    linked_run_id=None,
-                    now=self._now_utc(),
-                )
+            for c_bid in bids:
+                if self.memory is not None and hasattr(self.memory, "update_rsi_backlog_item"):
+                    await asyncio.to_thread(
+                        self.memory.update_rsi_backlog_item,
+                        c_bid,
+                        status="open",
+                        linked_run_id=None,
+                        now=self._now_utc(),
+                    )
 
         if self.config.enabled and not self.circuit_breaker_tripped:
             self._schedule_sliding_topup()
@@ -1532,6 +1654,8 @@ class AthenaChancelleryDaemon:
         max_parallel_per_wave: int | None = None,
         max_frontend_per_wave: int | None = None,
         max_merges_before_hotswap: int | None = None,
+        enable_bundling: bool | None = None,
+        max_items_per_bundle: int | None = None,
         min_review_score: float | None = None,
         reset_circuit_breaker: bool = False,
         **_ignored: Any,
@@ -1553,6 +1677,10 @@ class AthenaChancelleryDaemon:
             self.config.max_frontend_per_wave = max(1, min(2, int(max_frontend_per_wave)))
         if max_merges_before_hotswap is not None:
             self.config.max_merges_before_hotswap = max(1, min(12, int(max_merges_before_hotswap)))
+        if enable_bundling is not None:
+            self.config.enable_bundling = bool(enable_bundling)
+        if max_items_per_bundle is not None:
+            self.config.max_items_per_bundle = max(1, min(4, int(max_items_per_bundle)))
         if min_review_score is not None:
             self.config.min_review_score = max(5.0, min(9.5, float(min_review_score)))
             self.pr_reviewer.config.min_overall_score = float(self.config.min_review_score)
@@ -1665,11 +1793,10 @@ class AthenaChancelleryDaemon:
             if (self.orchestrator is not None and callable(getattr(self.orchestrator, "active_run_count", None)))
             else len(self._active_slot_runs)
         )
-        slot_bids = [
-            int(info["backlog_id"])
-            for info in self._active_slot_runs.values()
-            if info.get("backlog_id") is not None
-        ]
+        slot_bids: list[int] = []
+        for info in self._active_slot_runs.values():
+            for sb in (info.get("backlog_ids") or ([info["backlog_id"]] if info.get("backlog_id") is not None else ())):
+                slot_bids.append(int(sb))
         merged_active_bids = list(dict.fromkeys([*self._active_wave_backlog_ids, *slot_bids]))
         return {
             **self.config.to_dict(),

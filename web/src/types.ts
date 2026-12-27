@@ -249,6 +249,27 @@ export interface RsiFailureAnalysis {
   raw_error?: string;
 }
 
+export interface RsiBundleStep {
+  index: number;
+  backlog_id?: number | null;
+  slug: string;
+  title: string;
+  track?: string;
+  files_in_scope?: string[];
+  commit_sha?: string;
+  status: "pending" | "in_progress" | "done" | "salvaged" | "requeued" | "failed" | string;
+}
+
+export interface RsiBundleInfo {
+  bundle_size: number;
+  bundle_kind?: "feature_capsule" | "sweep_pack" | "single" | string;
+  primary_track?: string;
+  backlog_ids?: number[];
+  salvaged_count?: number | null;
+  ratcheted_count?: number;
+  steps?: RsiBundleStep[];
+}
+
 export interface RsiRunInfo {
   id?: number | string;
   run_id: number | string;
@@ -283,6 +304,7 @@ export interface RsiRunInfo {
   updated_at?: string | number;
   cancellable?: boolean;
   failure_analysis?: RsiFailureAnalysis | null;
+  bundle?: RsiBundleInfo | null;
 }
 
 export interface RsiFailureAnalysis {

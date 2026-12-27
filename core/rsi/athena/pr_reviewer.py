@@ -73,6 +73,8 @@ class PRReviewConfig:
     enabled: bool = True
     max_net_non_test_loc: int = 550
     max_monolith_split_net_loc: int = 900
+    bundle_extra_net_loc_per_item: int = 300
+    max_bundle_net_non_test_loc: int = 1250
     monolith_file_threshold_loc: int = MONOLITH_WARN_LOC
     max_monolith_append_loc: int = 120
     large_file_threshold_loc: int = 800
@@ -83,6 +85,27 @@ class PRReviewConfig:
     min_axis_score: float = 6.0
     enable_llm_review: bool = True
     max_diff_chars_for_llm: int = 48_000
+    max_bundle_diff_chars_for_llm: int = 72_000
+
+
+def compute_effective_net_loc_cap(
+    cfg: PRReviewConfig,
+    *,
+    track: str = "feature",
+    bundle_size: int = 1,
+    monolith_shrink_loc: int = 0,
+    is_contract: bool = False,
+) -> int:
+    """Scale total net non-test LOC budget with bundle size while per-file caps remain strict."""
+    base_cap = (
+        cfg.max_monolith_split_net_loc
+        if (track == "monolith_split" and (is_contract or monolith_shrink_loc >= 100))
+        else cfg.max_net_non_test_loc
+    )
+    k = max(1, int(bundle_size or 1))
+    if k <= 1:
+        return int(base_cap)
+    return int(min(cfg.max_bundle_net_non_test_loc, base_cap + cfg.bundle_extra_net_loc_per_item * (k - 1)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -242,12 +265,14 @@ def inspect_diff_engineering_gates(
     *,
     base_ref: str = "HEAD",
     track: str = "feature",
+    bundle_size: int = 1,
     config: PRReviewConfig | None = None,
 ) -> dict[str, Any]:
     """Run Athena's deterministic Stage-A engineering gates (LOC, monolith bloat, island code, collisions)."""
     cfg = config or PRReviewConfig()
     wt = Path(worktree_path).resolve()
     deltas = _collect_worktree_file_deltas(wt, base_ref)
+    eff_bundle_size = max(1, int(bundle_size or 1))
 
     violations: list[str] = []
     repair_hints: list[str] = []
@@ -260,15 +285,17 @@ def inspect_diff_engineering_gates(
         if int(d["pre_loc"]) >= cfg.monolith_file_threshold_loc
     )
 
-    # Gate 1: Net non-test LOC budget
-    eff_cap = (
-        cfg.max_monolith_split_net_loc
-        if (track == "monolith_split" and monolith_shrink_loc >= 100)
-        else cfg.max_net_non_test_loc
+    # Gate 1: Net non-test LOC budget (scales with bundle_size while per-file Gate 2 stays strict)
+    eff_cap = compute_effective_net_loc_cap(
+        cfg,
+        track=track,
+        bundle_size=eff_bundle_size,
+        monolith_shrink_loc=monolith_shrink_loc,
     )
     if net_non_test_loc > eff_cap:
+        bundle_note = f", bundle_size={eff_bundle_size}" if eff_bundle_size > 1 else ""
         violations.append(
-            f"Diff exceeds lean net non-test LOC cap (+{net_non_test_loc} > +{eff_cap} LOC for track={track!r})."
+            f"Diff exceeds lean net non-test LOC cap (+{net_non_test_loc} > +{eff_cap} LOC for track={track!r}{bundle_note})."
         )
         repair_hints.append(
             f"Trim net non-test additions from +{net_non_test_loc} LOC down to <= +{eff_cap} LOC by removing boilerplate, "
@@ -976,8 +1003,14 @@ class AthenaPRReviewer:
         wt: Path,
         base_ref: str,
         per_file_deltas: Mapping[str, Mapping[str, int]] | None = None,
+        *,
+        bundle_size: int = 1,
     ) -> str:
-        budget = int(self.config.max_diff_chars_for_llm)
+        budget = (
+            max(int(self.config.max_diff_chars_for_llm), int(self.config.max_bundle_diff_chars_for_llm))
+            if int(bundle_size or 1) > 1
+            else int(self.config.max_diff_chars_for_llm)
+        )
         parts: list[str] = []
         used = 0
 
@@ -1048,11 +1081,30 @@ class AthenaPRReviewer:
         run_id: int | None = None,
         proposal: RSIProposal | Mapping[str, Any] | None = None,
         track: str | None = None,
+        bundle_size: int | None = None,
         prior_verdict: PRReviewVerdict | Mapping[str, Any] | None = None,
     ) -> PRReviewVerdict:
         """Run Stage A static engineering gates + Stage B Athena Staff-Engineer LLM diff review."""
         wt = Path(worktree_path).resolve()
         prop_dict = proposal.to_dict() if isinstance(proposal, RSIProposal) else (dict(proposal) if isinstance(proposal, Mapping) else {})
+        raw_bmeta = prop_dict.get("bundle") if isinstance(prop_dict.get("bundle"), Mapping) else {}
+        eff_bundle_size = max(
+            1,
+            int(
+                bundle_size
+                if bundle_size is not None
+                else (
+                    proposal.bundle_size
+                    if isinstance(proposal, RSIProposal)
+                    else (
+                        raw_bmeta.get("bundle_size")
+                        or len(raw_bmeta.get("steps") or ())
+                        or len(prop_dict.get("backlog_ids") or ())
+                        or 1
+                    )
+                )
+            ),
+        )
         title = str(prop_dict.get("title") or "")
         slug = str(prop_dict.get("slug") or "")
         eff_track = track or classify_engineering_track(
@@ -1060,7 +1112,7 @@ class AthenaPRReviewer:
             problem_statement=str(prop_dict.get("problem_statement") or ""),
             proposed_architecture=str(prop_dict.get("proposed_architecture") or ""),
             files_in_scope=prop_dict.get("files_in_scope") or (),
-            explicit_track=str(prop_dict.get("track") or ""),
+            explicit_track=str(prop_dict.get("track") or raw_bmeta.get("primary_track") or ""),
         )
 
         # Stage A: Hard deterministic static engineering gates
@@ -1069,6 +1121,7 @@ class AthenaPRReviewer:
             wt,
             base_ref=base_ref,
             track=eff_track,
+            bundle_size=eff_bundle_size,
             config=self.config,
         )
         net_loc = int(static_res["net_non_test_loc"])
@@ -1122,7 +1175,11 @@ class AthenaPRReviewer:
             return verdict
 
         diff_excerpt = await asyncio.to_thread(
-            self._capture_diff_excerpt, wt, base_ref, static_res["per_file_deltas"]
+            self._capture_diff_excerpt,
+            wt,
+            base_ref,
+            static_res["per_file_deltas"],
+            bundle_size=eff_bundle_size,
         )
         verified_imports, verified_import_tokens = await asyncio.to_thread(
             _collect_verified_existing_imports, wt, static_res["per_file_deltas"]
@@ -1143,8 +1200,9 @@ class AthenaPRReviewer:
             "title": title,
             "user_value_claimed": prop_dict.get("user_value") or "",
             "proposed_architecture": prop_dict.get("proposed_architecture") or "",
-            "acceptance_criteria": list(prop_dict.get("acceptance_criteria") or [])[:6],
+            "acceptance_criteria": list(prop_dict.get("acceptance_criteria") or [])[:12],
             "net_non_test_loc": net_loc,
+            "bundle_size": eff_bundle_size,
             "compiler_and_tests_already_verified": {
                 "py_compile_passed": True,
                 "pytest_passed": True,
@@ -1160,6 +1218,22 @@ class AthenaPRReviewer:
             },
             "diff_excerpt": diff_excerpt,
         }
+        if eff_bundle_size > 1:
+            review_payload["bundle_contract"] = {
+                "bundle_size": eff_bundle_size,
+                "bundle_kind": str(raw_bmeta.get("bundle_kind") or "sweep_pack"),
+                "salvaged_count": raw_bmeta.get("salvaged_count"),
+                "sub_upgrades": [
+                    {"index": s.get("index"), "title": s.get("title"), "files_in_scope": s.get("files_in_scope")}
+                    for s in list(raw_bmeta.get("steps") or ())[: eff_bundle_size]
+                    if isinstance(s, Mapping)
+                ],
+                "rule": (
+                    "This PR intentionally bundles multiple cohesive sub-upgrades under a scaled total LOC budget "
+                    "while strictly preserving <=360 LOC per new module and <=120 LOC monolith hooks. "
+                    "Do NOT penalize multi-step scope when every sub-upgrade is cleanly wired."
+                ),
+            }
         if epic_contract is not None:
             review_payload["epic_stage_contract"] = epic_contract
         if prior_verdict is not None:

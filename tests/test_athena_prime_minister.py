@@ -454,7 +454,8 @@ def test_athena_rest_routes_directives_and_chamber_chat(tmp_path: Path) -> None:
     r_st = client.get("/api/athena/status")
     assert r_st.status_code == 200
     assert r_st.json()["athena"]["name"] == "Athena"
-    assert r_st.json()["athena"]["max_parallel_per_wave"] == 4
+    assert r_st.json()["athena"]["max_parallel_per_wave"] == 3
+    assert r_st.json()["athena"]["enable_bundling"] is True
 
     r_cfg = client.patch("/api/athena/config", json={"min_review_score": 8.0, "high_watermark": 6})
     assert r_cfg.status_code == 200
@@ -584,7 +585,7 @@ def test_athena_pr_reviewer_eliminates_false_compile_claims_and_plugins_toml_spe
     cfg_raw = tomllib.loads((Path(__file__).resolve().parent.parent / "plugins.toml").read_text(encoding="utf-8"))
     rsi_cfg = RSIConfig.from_mapping(cfg_raw.get("rsi"))
     assert rsi_cfg.max_repair_turns == 1
-    assert rsi_cfg.agy_turn_timeout_s == 720.0
+    assert rsi_cfg.agy_turn_timeout_s == 900.0
     assert rsi_cfg.build_agy_settings_override() == {
         "orchestrator": {
             "planner": "gemini-4-neon-medium",
@@ -1044,6 +1045,8 @@ def test_athena_4slot_continuous_sliding_pool_backfills_on_run_finish(tmp_path: 
             enabled=True,
             auto_drain=True,
             auto_summit=False,
+            max_parallel_per_wave=4,
+            enable_bundling=False,
             post_run_topup_delay_s=0.0,
         ),
         state_path=tmp_path / "athena_pool.json",

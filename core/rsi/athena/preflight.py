@@ -9,7 +9,12 @@ from typing import Any
 
 from core.rsi.analyzer import RSIProposal
 from core.rsi.athena.codebase_map import classify_engineering_track
-from core.rsi.athena.pr_reviewer import PRReviewConfig, _is_test_path, inspect_diff_engineering_gates
+from core.rsi.athena.pr_reviewer import (
+    PRReviewConfig,
+    _is_test_path,
+    compute_effective_net_loc_cap,
+    inspect_diff_engineering_gates,
+)
 
 _TOKEN_SPLIT_RE = re.compile(r"[^a-zA-Z0-9]+")
 
@@ -61,6 +66,7 @@ def compile_athena_contract(
     proposal: RSIProposal | Mapping[str, Any] | None,
     *,
     track: str | None = None,
+    bundle_size: int | None = None,
     config: PRReviewConfig | None = None,
 ) -> dict[str, Any]:
     """Compile a deterministic pre-spawn Athena engineering contract from `proposal` against `repo_root`."""
@@ -70,6 +76,24 @@ def compile_athena_contract(
         proposal.to_dict()
         if isinstance(proposal, RSIProposal)
         else (dict(proposal) if isinstance(proposal, Mapping) else {})
+    )
+    raw_bmeta = prop_dict.get("bundle") if isinstance(prop_dict.get("bundle"), Mapping) else {}
+    eff_bundle_size = max(
+        1,
+        int(
+            bundle_size
+            if bundle_size is not None
+            else (
+                proposal.bundle_size
+                if isinstance(proposal, RSIProposal)
+                else (
+                    raw_bmeta.get("bundle_size")
+                    or len(raw_bmeta.get("steps") or ())
+                    or len(prop_dict.get("backlog_ids") or ())
+                    or 1
+                )
+            )
+        ),
     )
     title = str(prop_dict.get("title") or "")
     slug = str(prop_dict.get("slug") or title or "upgrade")
@@ -83,10 +107,15 @@ def compile_athena_contract(
         problem_statement=str(prop_dict.get("problem_statement") or ""),
         proposed_architecture=str(prop_dict.get("proposed_architecture") or ""),
         files_in_scope=raw_files,
-        explicit_track=str(prop_dict.get("track") or ""),
+        explicit_track=str(prop_dict.get("track") or raw_bmeta.get("primary_track") or ""),
     )
     eff_new_cap = cfg.max_monolith_split_new_module_loc if eff_track == "monolith_split" else cfg.max_new_module_loc
-    eff_total_cap = cfg.max_monolith_split_net_loc if eff_track == "monolith_split" else cfg.max_net_non_test_loc
+    eff_total_cap = compute_effective_net_loc_cap(
+        cfg,
+        track=eff_track,
+        bundle_size=eff_bundle_size,
+        is_contract=True,
+    )
 
     per_file_budgets: list[dict[str, Any]] = []
     has_new_sibling = False
@@ -161,6 +190,7 @@ def compile_athena_contract(
 
     return {
         "track": eff_track,
+        "bundle_size": eff_bundle_size,
         "max_net_non_test_loc": eff_total_cap,
         "max_monolith_append_loc": cfg.max_monolith_append_loc,
         "max_large_file_append_loc": cfg.max_large_file_append_loc,
@@ -178,6 +208,7 @@ def format_athena_contract_for_prompt(
 ) -> str:
     """Format a compiled Athena contract + mandatory preflight CLI invocation for the builder prompt."""
     track = str(contract.get("track") or "feature")
+    bundle_size = max(1, int(contract.get("bundle_size") or 1))
     total_cap = int(contract.get("max_net_non_test_loc") or 550)
     mono_cap = int(contract.get("max_monolith_append_loc") or 120)
     large_cap = int(contract.get("max_large_file_append_loc") or 180)
@@ -185,11 +216,13 @@ def format_athena_contract_for_prompt(
     budgets = list(contract.get("per_file_budgets") or ())
     ext_target = str(contract.get("recommended_extraction_target") or "").strip()
     wiring = str(contract.get("entry_point_wiring") or "").strip()
+    bundle_flag = f" --bundle-size {bundle_size}" if bundle_size > 1 else ""
+    bundle_hdr = f", bundle_size={bundle_size}" if bundle_size > 1 else ""
 
     lines = [
-        f"ATHENA PRE-SPAWN ENGINEERING CONTRACT (track={track}):",
+        f"ATHENA PRE-SPAWN ENGINEERING CONTRACT (track={track}{bundle_hdr}):",
         f"- Total net non-test cap: <= +{total_cap} LOC | Monolith (>=2,000 LOC) append: <= +{mono_cap} LOC | "
-        f"Large file (800-1,999 LOC) append: <= +{large_cap} LOC | Any new module: <= {new_cap} LOC.",
+        f"Large file (800-1,999 LOC) append: <= +{large_cap} LOC | Any new module: <= {new_cap} LOC (STRICT per-file modularity!).",
     ]
     if budgets:
         lines.append("- Per-file budgets on HEAD:")
@@ -216,7 +249,7 @@ def format_athena_contract_for_prompt(
     )
     lines.append(
         f"- MANDATORY PREFLIGHT CLI (run right after pytest inside Turn 1 and fix every violation before finishing): "
-        f"`python -m core.rsi.athena.preflight --base {base_ref} --track {track}`"
+        f"`python -m core.rsi.athena.preflight --base {base_ref} --track {track}{bundle_flag}`"
     )
     return "\n".join(lines)
 
@@ -232,12 +265,18 @@ def run_preflight_cli(argv: Sequence[str] | None = None) -> int:
         default="feature",
         help="Engineering track (cognitive_intelligence, new_instruments, iq_gauntlet, synaptogenesis, feature, wiring_polish, monolith_split).",
     )
+    parser.add_argument("--bundle-size", type=int, default=1, dest="bundle_size", help="Number of bundled sub-upgrades (scales total net LOC cap).")
     parser.add_argument("--worktree", default=".", help="Path to the worktree root.")
     parser.add_argument("--json", action="store_true", dest="as_json", help="Emit JSON output.")
     args = parser.parse_args(list(argv) if argv is not None else None)
 
     wt = Path(args.worktree).resolve()
-    res = inspect_diff_engineering_gates(wt, base_ref=str(args.base), track=str(args.track))
+    res = inspect_diff_engineering_gates(
+        wt,
+        base_ref=str(args.base),
+        track=str(args.track),
+        bundle_size=max(1, int(args.bundle_size or 1)),
+    )
 
     if args.as_json:
         serializable = {
