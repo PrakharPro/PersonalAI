@@ -11,6 +11,7 @@ import time
 from typing import Any
 import uuid
 
+from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from core.cognition import plan_fanout_executor
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
@@ -234,14 +235,43 @@ class GoalPlannerEngine:
         brain: Any = None,
         registry: ToolRegistry | None = None,
         state: Any = None,
+        belief_graph: BeliefGraph | None = None,
+        belief_db_path: Path | str | None = None,
     ) -> None:
         self._plans_path = Path(plans_path)
         self._bus = bus
         self._brain = brain
         self._registry = registry
         self._state = state
+        self._belief_graph = belief_graph
+        self._belief_db_path = Path(belief_db_path) if belief_db_path is not None else None
         self._plans: dict[str, GoalPlan] = {}
         self._load()
+
+    def _get_belief_graph(self) -> BeliefGraph:
+        if self._belief_graph is not None:
+            return self._belief_graph
+        if self._state is not None:
+            cand = getattr(self._state, "belief_graph", None)
+            if isinstance(cand, BeliefGraph):
+                return cand
+        db_path = self._belief_db_path or (self._plans_path.parent / "belief_graph.sqlite3")
+        self._belief_graph = BeliefGraph(db_path=db_path)
+        return self._belief_graph
+
+    def get_plan_belief_ranking(self, plan_id: str, *, include_disproven: bool = True) -> dict[str, Any]:
+        """Return BeliefGraph branch ranking and summary for ``plan_id``."""
+        topic = f"goal_plan:{str(plan_id or '').strip()}"
+        bg = self._get_belief_graph()
+        return {
+            "belief_topic": topic,
+            "belief_ranking": plan_fanout_executor.score_and_rank_branches(
+                bg,
+                topic=topic,
+                include_disproven=include_disproven,
+            ),
+            "belief_summary": bg.summarize_topic(topic),
+        }
 
     def _load(self) -> None:
         if not self._plans_path.is_file():
@@ -482,6 +512,8 @@ class GoalPlannerEngine:
         verifier: MilestoneVerifierFn | None = None,
         max_parallel: int = 3,
         max_replans: int = 3,
+        belief_graph: BeliefGraph | None = None,
+        prune_disproven: bool = True,
     ) -> dict[str, Any]:
         plan = self._plans.get(str(plan_id or "").strip())
         if plan is None:
@@ -489,6 +521,8 @@ class GoalPlannerEngine:
 
         runner = task_runner or self._default_task_runner
         eff_max_parallel = max(1, int(max_parallel))
+        active_bg = belief_graph or self._get_belief_graph()
+        belief_topic = f"goal_plan:{plan.id}"
         plan.status = "running"
         plan.updated_at = time.time()
         self._persist()
@@ -496,9 +530,11 @@ class GoalPlannerEngine:
 
         replanned_sources: set[str] = set()
         wave_summaries: list[dict[str, Any]] = []
+        pruned_ids_all: list[str] = []
 
         async def _run_single_task(milestone: PlanMilestone, task: PlanTask) -> dict[str, Any]:
             max_attempts = 1 + max(0, int(task.max_retries))
+            last_falsifier = False
             while task.attempts < max_attempts:
                 task.attempts += 1
                 task.status = "running"
@@ -512,10 +548,12 @@ class GoalPlannerEngine:
                     ok = bool(res.get("ok", False))
                     out = str(res.get("output") or "").strip()
                     err = str(res.get("error") or "").strip()
+                    last_falsifier = bool(res.get("is_falsifier", False)) if (isinstance(res, Mapping) and not ok) else False
                 except Exception as exc:
                     ok = False
                     out = ""
                     err = f"{type(exc).__name__}: {exc}"
+                    last_falsifier = False
                 task.duration_ms = int((time.monotonic() - t0) * 1000)
                 if ok:
                     task.status = "completed"
@@ -548,10 +586,11 @@ class GoalPlannerEngine:
             self._emit_plan_update(plan, event_note=f"task:{task.id}:{task.status}")
             return {
                 "id": task.id,
-                "ok": task.status in ("completed", "skipped"),
+                "ok": False,
                 "status": task.status,
                 "output": task.output_preview,
                 "error": task.error,
+                "is_falsifier": last_falsifier,
             }
 
         async def _run_wave_pair(pair: tuple[PlanMilestone, PlanTask]) -> dict[str, Any]:
@@ -584,12 +623,31 @@ class GoalPlannerEngine:
                 max_concurrency=eff_max_parallel,
                 completed_ids=done_ids,
                 wave_index=len(wave_summaries),
+                belief_graph=active_bg,
+                belief_topic=belief_topic,
+                prune_disproven=prune_disproven,
             )
+            for pruned_tid in wave_res.get("pruned_ids") or []:
+                entry = task_map.get(pruned_tid)
+                if entry is not None:
+                    _, pruned_task = entry
+                    pruned_task.status = "skipped"
+                    pruned_task.error = pruned_task.error or "Pruned by BeliefGraph (disproven branch)"
+                    pruned_ids_all.append(pruned_tid)
+                    self._refresh_plan_rollups(plan)
+                    plan.updated_at = time.time()
+                    self._persist()
+                    self._emit_plan_update(plan, event_note=f"task:{pruned_tid}:pruned")
             wave_summaries.append(wave_res)
             self._emit_plan_update(
                 plan,
                 event_note=f"wave:{len(wave_summaries)}:completed",
-                extra={"wave": wave_res, "merged_summary": wave_res.get("merged_summary", "")},
+                extra={
+                    "wave": wave_res,
+                    "merged_summary": wave_res.get("merged_summary", ""),
+                    "belief_ranking": wave_res.get("belief_ranking", []),
+                    "pruned_ids": list(wave_res.get("pruned_ids") or []),
+                },
             )
 
         # Check milestone acceptance criteria if verifier provided
@@ -612,16 +670,33 @@ class GoalPlannerEngine:
         plan.updated_at = time.time()
         self._persist()
         merged_summary = "\n".join(w["merged_summary"] for w in wave_summaries if w.get("merged_summary"))
+        belief_ranking = plan_fanout_executor.score_and_rank_branches(
+            active_bg,
+            topic=belief_topic,
+            include_disproven=True,
+        )
+        belief_summary = active_bg.summarize_topic(belief_topic)
         self._emit_plan_update(
             plan,
             event_note=f"finished:{plan.status}",
-            extra={"waves": wave_summaries, "merged_summary": merged_summary},
+            extra={
+                "waves": wave_summaries,
+                "merged_summary": merged_summary,
+                "belief_topic": belief_topic,
+                "belief_ranking": belief_ranking,
+                "belief_summary": belief_summary,
+                "pruned_ids": pruned_ids_all,
+            },
         )
         return {
             "ok": plan.status == "completed",
             "plan": plan.to_dict(),
             "waves": wave_summaries,
             "merged_summary": merged_summary,
+            "belief_topic": belief_topic,
+            "belief_ranking": belief_ranking,
+            "belief_summary": belief_summary,
+            "pruned_ids": pruned_ids_all,
         }
 
 
@@ -664,11 +739,20 @@ def register_planner_tools(registry: ToolRegistry, engine: GoalPlannerEngine | N
             return ToolResult(ok=True, output=json.dumps({"ok": True, "plans": items}, ensure_ascii=False), summary=f"{len(items)} plans")
         if action == "get":
             p = eng.get_plan(pid)
-            return ToolResult(ok=p is not None, output=json.dumps({"ok": p is not None, "plan": p}, ensure_ascii=False), summary=f"plan {pid}")
+            payload: dict[str, Any] = {"ok": p is not None, "plan": p}
+            if p is not None:
+                payload.update(eng.get_plan_belief_ranking(pid))
+            return ToolResult(ok=p is not None, output=json.dumps(payload, ensure_ascii=False), summary=f"plan {pid}")
         if action == "execute":
-            res = await eng.execute_plan(pid, max_parallel=int(args.get("max_parallel") or 3))
+            res = await eng.execute_plan(
+                pid,
+                max_parallel=int(args.get("max_parallel") or 3),
+                prune_disproven=bool(args.get("prune_disproven", True)),
+            )
             wave_lines = [ln for ln in str(res.get("merged_summary") or "").splitlines() if ln.strip()]
             summary = f"exec {pid} ({len(res.get('waves') or [])} waves): {wave_lines[-1]}" if wave_lines else f"exec {pid}"
+            if res.get("pruned_ids"):
+                summary = f"{summary} | pruned={len(res['pruned_ids'])}"
             return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=False), summary=summary[:240])
         if action in ("skip", "retry", "complete"):
             tid = str(args.get("task_id") or "").strip()
@@ -715,6 +799,7 @@ def register_planner_tools(registry: ToolRegistry, engine: GoalPlannerEngine | N
                     "plan_id": {"type": "string", "description": "Goal plan ID."},
                     "task_id": {"type": "string", "description": "Task ID (for skip/retry/complete)."},
                     "max_parallel": {"type": "integer", "description": "Max concurrent DAG tasks (default 3)."},
+                    "prune_disproven": {"type": "boolean", "description": "Skip tasks already disproven in BeliefGraph (default true)."},
                 },
                 "required": ["action"],
             },
