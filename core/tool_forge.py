@@ -653,7 +653,12 @@ def get_tool_forge() -> ToolForge:
     return _sibling_get_tool_forge(ToolForge)
 
 
-def register_forge_tools(registry: ToolRegistry, forge: ToolForge | None = None) -> ToolForge:
+def register_forge_tools(
+    registry: ToolRegistry,
+    forge: ToolForge | None = None,
+    *,
+    registration_rule: str = "",
+) -> ToolForge:
     """Register `forge_tool` and `forge_manage` into ToolRegistry and bind the forge."""
     eng = forge or get_tool_forge()
-    return eng.register_forge_tools(registry)
+    return eng.register_forge_tools(registry, registration_rule=registration_rule)

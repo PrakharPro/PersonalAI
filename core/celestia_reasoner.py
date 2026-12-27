@@ -22,7 +22,7 @@ from core.cognition.celestia_compute_sibling import (
 from core.recall import DEFAULT_RECALL_DB_PATH, TemporalRecallEngine
 from core.synapses.celestia_reasoner_cognition_synapse import CelestiaReasonerCognitionSynapse
 from core.synapses import celestia_reasoner_reasoning_synapse as _rsyn
-from core.tools import code_graph_index
+from core.tools import code_graph_exec_synth_sibling, code_graph_index
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_reasoner")
@@ -649,6 +649,67 @@ class CelestiaReasoner:
             },
             tier=ToolTier.READ_ONLY,
             handler=_handle_code_graph,
+            source="builtin",
+            worker_allowed=True,
+        ))
+
+        async def _handle_code_graph_synthesize(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+            target = str(args.get("target") or "").strip()
+            mode = str(args.get("mode") or "who_calls").strip().lower()
+            max_variants = max(1, min(4, int(args.get("max_variants") or 2)))
+            raw_graph = args.get("graph_data")
+            if isinstance(raw_graph, Mapping) and raw_graph:
+                eff_graph_data: dict[str, Any] = dict(raw_graph)
+            else:
+                ws_root = Path(ctx.active_workspace_path) if getattr(ctx, "active_workspace_path", None) else index_root
+                idx_graph = await asyncio.to_thread(code_graph_index.build_call_graph, ws_root)
+                paths_info = code_graph_index.query_call_paths(idx_graph, target, direction="both", max_hops=3)
+                matches = [
+                    {"qualname": s, "rel_path": idx_graph["symbols"][s]["rel_path"]}
+                    for s in paths_info["matched_symbols"]
+                    if s in idx_graph["symbols"]
+                ]
+                edge_records = [
+                    {
+                        "caller_qual": e["caller"],
+                        "caller_rel": e["caller_rel"],
+                        "callee_qual": e["callee"],
+                        "callee_rel": e["callee_rel"],
+                    }
+                    for e in idx_graph["edges"]
+                ]
+                eff_graph_data = {
+                    "matches": matches,
+                    "callers": edge_records,
+                    "callees": edge_records,
+                    "executable_edges": edge_records,
+                }
+            synth = code_graph_exec_synth_sibling.synthesize_executable_from_graph(
+                eff_graph_data,
+                target=target,
+                mode=mode,
+                max_variants=max_variants,
+            )
+            return ToolResult(
+                ok=bool(synth.get("ok")),
+                output=json.dumps(synth, ensure_ascii=False),
+                summary=f"celestia_code_graph_synthesize target={target} verified={synth.get('verified_count', 0)}",
+            )
+
+        registry.register(ToolSpec(
+            name="celestia_code_graph_synthesize",
+            description="Synthesize and behaviorally verify executable Python analysis probes from AST call-graph data or the active workspace graph.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Symbol name, qualname, or relative .py file path."},
+                    "mode": {"type": "string", "enum": ["who_calls", "callees", "blast_radius", "hotspots", "stats"]},
+                    "max_variants": {"type": "integer"},
+                    "graph_data": {"type": ["object", "null"], "description": "Optional precomputed graph payload (matches/callers/callees/executable_edges)."},
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_code_graph_synthesize,
             source="builtin",
             worker_allowed=True,
         ))

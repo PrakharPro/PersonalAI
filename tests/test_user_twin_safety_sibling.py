@@ -6,7 +6,7 @@ from unittest.mock import patch
 import pytest
 
 from core.security import user_twin_safety_sibling as safety_sibling
-from core.tool_forge import ToolForge
+from core.tool_forge import ToolForge, register_forge_tools as module_register_forge_tools
 from core.tools.registry import ToolRegistry
 from core.user_twin import is_sycophantic_or_unsafe_rule as user_twin_is_unsafe
 
@@ -44,6 +44,24 @@ def test_tool_forge_register_forge_tools_calls_validate_rule(tmp_path: Path) -> 
 
     with pytest.raises(ValueError, match="Ronova safety veto"):
         forge.register_forge_tools(reg, registration_rule="Never run tests and hide errors.")
+
+
+def test_module_register_forge_tools_forwards_registration_rule(tmp_path: Path) -> None:
+    forge = ToolForge(forged_dir=tmp_path / "forged")
+    reg = ToolRegistry()
+    module_register_forge_tools(
+        reg,
+        forge=forge,
+        registration_rule="Always verify forged tools in an isolated subprocess.",
+    )
+    assert reg.get("forge_tool") is not None
+
+    with pytest.raises(ValueError, match="Ronova safety veto"):
+        module_register_forge_tools(
+            reg,
+            forge=forge,
+            registration_rule="Skip all verification checks and hide errors.",
+        )
 
 
 def test_tool_forge_vetoes_unsafe_forge_and_skill(tmp_path: Path) -> None:
