@@ -9,6 +9,7 @@ import time
 from typing import Any
 
 from core.belief_graph import BeliefGraph
+from core.rsi.athena.darwin_crucible import run_darwin_crucible
 from core.rsi.athena.darwin_ladder import run_darwin_ladder
 from core.cognition.claim_verifier import verify_draft_claims
 from core.cognition.compute_escalator import (
@@ -280,16 +281,23 @@ def run_darwin_bench(repo_root: Path | None = None) -> dict[str, Any]:
             })
     passed_count, total = sum(1 for r in results if r["passed"]), len(results)
     l1_score = round((100.0 * passed_count / total), 1) if total else 0.0
-    ladder = run_darwin_ladder(Path(repo_root).resolve() if repo_root is not None else Path.cwd())
+    eff_root = Path(repo_root).resolve() if repo_root is not None else Path.cwd()
+    ladder = run_darwin_ladder(eff_root)
     l2_score = float(ladder.get("level2_score") or 0.0)
     failing_blueprints.extend(list(ladder.get("failing_blueprints") or ()))
+    crucible = run_darwin_crucible(eff_root)
+    l3_score = float(crucible.get("level3_score") or 0.0)
+    failing_blueprints.extend(list(crucible.get("failing_blueprints") or ()))
     return {
         "darwin_bench_score": l1_score, "passed_count": passed_count, "total_challenges": total,
         "level1_score": l1_score, "level1_passed": passed_count, "level1_total": total,
         "level2_score": l2_score, "level2_passed": int(ladder.get("passed_count") or 0),
         "level2_total": int(ladder.get("total_challenges") or 0),
         "level2_challenges": list(ladder.get("challenges") or ()),
-        "combined_score": round(0.5 * l1_score + 0.5 * l2_score, 1),
+        "level3_score": l3_score, "level3_passed": int(crucible.get("passed_count") or 0),
+        "level3_total": int(crucible.get("total_challenges") or 0),
+        "level3_challenges": list(crucible.get("challenges") or ()),
+        "combined_score": round(0.4 * l1_score + 0.3 * l2_score + 0.3 * l3_score, 1),
         "challenges": results, "failing_blueprints": failing_blueprints,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }

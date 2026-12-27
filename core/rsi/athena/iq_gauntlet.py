@@ -286,6 +286,9 @@ def evaluate_red_queen_gauntlet(
         l2_score = float(darwin_bench.get("level2_score") or 0.0)
         l2_passed = int(darwin_bench.get("level2_passed") or 0)
         l2_total = int(darwin_bench.get("level2_total") or 0)
+        l3_score = float(darwin_bench.get("level3_score") or 0.0)
+        l3_passed = int(darwin_bench.get("level3_passed") or 0)
+        l3_total = int(darwin_bench.get("level3_total") or 0)
         darwin_failing_blueprints = list(darwin_bench.get("failing_blueprints") or ())
         p7_tier = 1 if d_score < 70.0 else (2 if d_score < 85.0 else 3)
         probes.append(
@@ -309,6 +312,18 @@ def evaluate_red_queen_gauntlet(
                 "files_in_scope": ["core/rsi/athena/darwin_ladder.py", "tests/test_prometheus_epics_and_ladder.py"],
                 "challenge_title": "Darwin-Bench L2: Conquer Next Live Integration Capability",
                 "challenge_arch": "Implement the highest-priority failing Level-2 challenge reported by run_darwin_ladder().",
+            }
+        )
+        p9_tier = 1 if l3_score < 40.0 else (2 if l3_score < 80.0 else 3)
+        probes.append(
+            {
+                "id": "darwin_crucible_l3_adversarial",
+                "tier": p9_tier,
+                "passed": l3_score >= 80.0,
+                "detail": f"darwin_l3={l3_passed}/{l3_total} ({l3_score:.1f}%, T1>=40%, T2>=60%, T3>=80%)",
+                "files_in_scope": ["core/rsi/athena/darwin_crucible.py", "tests/test_darwin_crucible_l3.py"],
+                "challenge_title": "Darwin-Bench L3: Conquer Adversarial Real-Cognition Crucible",
+                "challenge_arch": "Implement the highest-priority failing Level-3 challenge reported by run_darwin_crucible().",
             }
         )
 
@@ -346,7 +361,7 @@ def evaluate_red_queen_gauntlet(
             continue
         frontier_challenges.append(bp)
     for p in probes:
-        if p["id"] in ("darwin_bench_live_fire", "darwin_ladder_l2_capabilities"):
+        if p["id"] in ("darwin_bench_live_fire", "darwin_ladder_l2_capabilities", "darwin_crucible_l3_adversarial"):
             continue
         if p["passed"] and not (p["id"] == "cross_lobe_connectivity" and not p1_tier3):
             continue
@@ -387,6 +402,9 @@ def evaluate_red_queen_gauntlet(
         "darwin_l2_score": float(darwin_bench.get("level2_score") or 0.0) if darwin_bench is not None else None,
         "darwin_l2_passed": int(darwin_bench.get("level2_passed") or 0) if darwin_bench is not None else 0,
         "darwin_l2_total": int(darwin_bench.get("level2_total") or 0) if darwin_bench is not None else 0,
+        "darwin_l3_score": float(darwin_bench.get("level3_score") or 0.0) if darwin_bench is not None else None,
+        "darwin_l3_passed": int(darwin_bench.get("level3_passed") or 0) if darwin_bench is not None else 0,
+        "darwin_l3_total": int(darwin_bench.get("level3_total") or 0) if darwin_bench is not None else 0,
         "darwin_failing_blueprints": darwin_failing_blueprints,
         "darwin_bench": darwin_bench,
         "probe_results": [
@@ -412,6 +430,9 @@ def append_fitness_snapshot(history_path: Path, snapshot: Mapping[str, Any]) -> 
         "darwin_l2_score": snapshot.get("darwin_l2_score"),
         "darwin_l2_passed": int(snapshot.get("darwin_l2_passed") or 0),
         "darwin_l2_total": int(snapshot.get("darwin_l2_total") or 0),
+        "darwin_l3_score": snapshot.get("darwin_l3_score"),
+        "darwin_l3_passed": int(snapshot.get("darwin_l3_passed") or 0),
+        "darwin_l3_total": int(snapshot.get("darwin_l3_total") or 0),
         "unlocked_tier": int(snapshot.get("unlocked_tier") or 1),
         "passed_count": int(snapshot.get("passed_count") or 0),
         "total_probes": int(snapshot.get("total_probes") or 0),

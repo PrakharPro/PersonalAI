@@ -140,21 +140,32 @@ GEN2_SUPERPOWER_EPICS: tuple[dict[str, Any], ...] = (
         ),
     },
     {
-        "epic_id": "epic_live_replay_arena",
-        "title": "Live Prompt & Routing A/B Replay Arena",
-        "stages": (
-            {
-                "slug": "epic5-replay-arena-evaluator", "title": "Epic 5.1: Deterministic Prompt/Routing Replay Arena",
-                "track": "cognitive_intelligence", "domain": "kiri_core", "priority": 9,
-                "parent_files": ("core/prompt_evolver.py",), "done_marker_file": "core/cognition/replay_arena.py",
-                "files_in_scope": ["core/prompt_evolver.py", "core/cognition/replay_arena.py", "tests/test_epic5_replay_arena.py"],
-                "problem_statement": "PromptEvolver mutates prompts without deterministic replay regression scoring.",
-                "user_value": "Scores candidate prompts/routes against benchmark fixtures before promotion.",
-                "proposed_architecture": "Create core/cognition/replay_arena.py (<=280 LOC) scoring candidate configs across deterministic task cases and latency thresholds; wire into core/prompt_evolver.py.",
-                "entry_point_wiring": "Invoke replay_arena.score_candidate(...) inside PromptEvolver evaluation.",
-                "acceptance_criteria": ["Computes score delta and rejects regressing candidates"],
-            },
-        ),
+        "epic_id": "epic_live_replay_arena", "title": "Live Prompt & Routing A/B Replay Arena",
+        "stages": ({
+            "slug": "epic5-replay-arena-evaluator", "title": "Epic 5.1: Deterministic Prompt/Routing Replay Arena",
+            "track": "cognitive_intelligence", "domain": "kiri_core", "priority": 9,
+            "parent_files": ("core/prompt_evolver.py",), "done_marker_file": "core/cognition/replay_arena.py",
+            "files_in_scope": ["core/prompt_evolver.py", "core/cognition/replay_arena.py", "tests/test_epic5_replay_arena.py"],
+            "problem_statement": "PromptEvolver mutates prompts without deterministic replay regression scoring.",
+            "user_value": "Scores candidate prompts/routes against benchmark fixtures before promotion.",
+            "proposed_architecture": "Create core/cognition/replay_arena.py (<=280 LOC) scoring candidate configs across deterministic task cases and latency thresholds; wire into core/prompt_evolver.py.",
+            "entry_point_wiring": "Invoke replay_arena.score_candidate(...) inside PromptEvolver evaluation.",
+            "acceptance_criteria": ["Computes score delta and rejects regressing candidates"],
+        },),
+    },
+    {
+        "epic_id": "epic_autonomous_bughunt_investigator", "title": "Multi-Hop Bug-Hunt Investigator",
+        "stages": ({
+            "slug": "epic6-multihop-bughunt-investigator", "title": "Epic 6.1: Multi-Hop Bug-Hunt Investigator",
+            "track": "cognitive_intelligence", "domain": "kiri_core", "priority": 10,
+            "parent_files": ("core/celestia_reasoner.py",), "done_marker_file": "core/cognition/bughunt_investigator.py",
+            "files_in_scope": ["core/celestia_reasoner.py", "core/cognition/bughunt_investigator.py", "tests/test_epic6_bughunt_investigator.py"],
+            "problem_statement": "Kiri lacks an end-to-end investigator fusing CodeGraph traversal, BeliefGraph falsification, and ClaimVerifier.",
+            "user_value": "Localizes multi-hop root-cause files, disproves decoy hypotheses, and emits zero-hallucination diagnoses.",
+            "proposed_architecture": "Create core/cognition/bughunt_investigator.py (<=320 LOC) with investigate_failure(repo_root, traceback_text, belief_graph=...) wired into core/celestia_reasoner.py.",
+            "entry_point_wiring": "Call bughunt_investigator.investigate_failure(...) from core/celestia_reasoner.py.",
+            "acceptance_criteria": ["Localizes parser.py in top-2 suspects with supported + refuted BeliefGraph rows and 0 falsified claims"],
+        },),
     },
 )
 
@@ -166,11 +177,7 @@ def _pair_key(a: str, b: str) -> tuple[str, str]:
 
 def _recent_git_merge_files(repo_root: Path, limit: int = 15) -> list[list[str]]:
     try:
-        proc = run_git_sync(
-            repo_root,
-            ["log", "--merges", "-m", "--first-parent", "-n", str(limit), "--name-only", "--pretty=format:---"],
-            timeout_s=10.0,
-        )
+        proc = run_git_sync(repo_root, ["log", "--merges", "-m", "--first-parent", "-n", str(limit), "--name-only", "--pretty=format:---"], timeout_s=10.0)
         if proc.returncode != 0:
             return []
     except (subprocess.SubprocessError, OSError):
@@ -180,8 +187,7 @@ def _recent_git_merge_files(repo_root: Path, limit: int = 15) -> list[list[str]]
         line = raw.strip().replace("\\", "/")
         if line == "---":
             if cur:
-                batches.append(cur)
-                cur = []
+                batches.append(cur); cur = []
         elif line:
             cur.append(line)
     if cur:
@@ -190,17 +196,15 @@ def _recent_git_merge_files(repo_root: Path, limit: int = 15) -> list[list[str]]
 
 
 def _probe_dormant_organs(repo_root: Path) -> list[str]:
-    dormant: list[str] = []
     bg_db = repo_root / "data" / "belief_graph.sqlite3"
-    if bg_db.is_file():
-        try:
-            with contextlib.closing(sqlite3.connect(bg_db)) as conn:
-                cnt = int(conn.execute("SELECT COUNT(*) FROM hypotheses").fetchone()[0])
-            if cnt == 0:
-                dormant.append("core/belief_graph.py (0 rows in data/belief_graph.sqlite3)")
-        except sqlite3.Error:
-            dormant.append("core/belief_graph.py (unreadable belief_graph.sqlite3)")
-    return dormant
+    if not bg_db.is_file():
+        return []
+    try:
+        with contextlib.closing(sqlite3.connect(bg_db)) as conn:
+            cnt = int(conn.execute("SELECT COUNT(*) FROM hypotheses").fetchone()[0])
+        return ["core/belief_graph.py (0 rows in data/belief_graph.sqlite3)"] if cnt == 0 else []
+    except sqlite3.Error:
+        return ["core/belief_graph.py (unreadable belief_graph.sqlite3)"]
 
 
 def compute_saturation_ledger(
