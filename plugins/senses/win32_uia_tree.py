@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 import re
 import sys
@@ -299,3 +299,125 @@ def snapshot_semantic_controls(
                 if child is not None and id(child) not in seen_ids:
                     queue.append((child, depth + 1, clean_title, eff_kind))
     return results
+
+
+def uia_tree_to_som_redacted(
+    *,
+    hwnd: int | None = None,
+    controls: Sequence[SemanticControl] | None = None,
+    tree_provider: Callable[[int | None], Any] | None = None,
+    max_depth: int = 4,
+    max_nodes: int = 48,
+    max_elements: int = 48,
+    query: str = "",
+    dialog_only: bool = False,
+    existing_rects: Sequence[tuple[int, int, int, int, str]] | None = None,
+    existing_automation_ids: Iterable[str] | None = None,
+) -> list[dict[str, Any]]:
+    """Convert a Win32/UIA semantic tree into deduplicated, secret-redacted SoM element dicts."""
+    elem_cap = max(1, min(128, int(max_elements)))
+    clean_q = str(query or "").strip().lower()
+    if controls is not None:
+        source_controls = list(controls)
+    else:
+        source_controls = snapshot_semantic_controls(
+            hwnd=hwnd,
+            max_depth=max_depth,
+            max_nodes=max_nodes,
+            tree_provider=tree_provider,
+        )
+
+    default_ctx = ""
+    msg_parts: list[str] = []
+    for ctrl in source_controls:
+        if is_password_or_credential_control(
+            name=ctrl.name,
+            control_type=ctrl.control_type,
+            automation_id=ctrl.automation_id,
+        ):
+            continue
+        clean_title, _ = redact_semantic_text(ctrl.dialog_title)
+        if not default_ctx and ctrl.dialog_kind:
+            default_ctx = f"[{ctrl.dialog_kind}] {clean_title}".strip()
+        if ctrl.role in ("error_toast", "dialog_message"):
+            raw_msg = ctrl.value or ctrl.name
+            clean_msg, _ = redact_semantic_text(raw_msg)
+            if clean_msg and clean_msg not in msg_parts and len(msg_parts) < 3:
+                msg_parts.append(clean_msg)
+    default_msg = " | ".join(msg_parts)[:180]
+
+    seen_rects = list(existing_rects or ())
+    seen_aids = {str(a).strip() for a in (existing_automation_ids or ()) if str(a).strip()}
+    som_rows: list[dict[str, Any]] = []
+
+    for ctrl in source_controls:
+        if is_password_or_credential_control(
+            name=ctrl.name,
+            control_type=ctrl.control_type,
+            automation_id=ctrl.automation_id,
+        ):
+            continue
+        if ctrl.width <= 0 or ctrl.height <= 0:
+            continue
+        if dialog_only and (
+            ctrl.dialog_kind not in ("dialog", "error_dialog", "error_toast")
+            and ctrl.role not in ("dialog_action", "dialog_message", "error_toast", "toast_action")
+        ):
+            continue
+
+        clean_name, r_name = redact_semantic_text(ctrl.name)
+        clean_aid, r_aid = redact_semantic_text(ctrl.automation_id)
+        clean_val, r_val = redact_semantic_text(ctrl.value)
+        clean_title, r_title = redact_semantic_text(ctrl.dialog_title)
+        was_redacted = bool(ctrl.redacted or r_name or r_aid or r_val or r_title)
+
+        if clean_q:
+            haystack = " ".join((clean_name, clean_aid, ctrl.control_type, clean_title, clean_val)).lower()
+            if clean_q not in haystack:
+                continue
+
+        if clean_aid and clean_aid in seen_aids:
+            continue
+        dup = False
+        name_low = clean_name.lower()
+        for sx, sy, sw, sh, sname in seen_rects:
+            if (
+                abs(ctrl.x - sx) <= 3
+                and abs(ctrl.y - sy) <= 3
+                and abs(ctrl.width - sw) <= 4
+                and abs(ctrl.height - sh) <= 4
+            ):
+                if not name_low or name_low == str(sname or "").lower():
+                    dup = True
+                    break
+        if dup:
+            continue
+
+        seen_rects.append((ctrl.x, ctrl.y, ctrl.width, ctrl.height, clean_name))
+        if clean_aid:
+            seen_aids.add(clean_aid)
+
+        dlg_ctx = f"[{ctrl.dialog_kind}] {clean_title}".strip() if ctrl.dialog_kind else default_ctx
+        sem_txt = (clean_val or clean_name) if ctrl.role in ("error_toast", "dialog_message") else default_msg
+        som_rows.append(
+            {
+                "som_id": len(som_rows) + 1,
+                "name": clean_name[:120],
+                "control_type": str(ctrl.control_type or "")[:48],
+                "automation_id": clean_aid[:80],
+                "x": int(ctrl.x),
+                "y": int(ctrl.y),
+                "width": int(ctrl.width),
+                "height": int(ctrl.height),
+                "value": clean_val[:120],
+                "hwnd": int(ctrl.hwnd or hwnd or 0),
+                "focused": False,
+                "semantic_role": ctrl.role,
+                "dialog_context": dlg_ctx[:160],
+                "semantic_text": sem_txt[:180],
+                "redacted": was_redacted,
+            }
+        )
+        if len(som_rows) >= elem_cap:
+            break
+    return som_rows

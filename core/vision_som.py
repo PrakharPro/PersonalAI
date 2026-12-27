@@ -20,6 +20,7 @@ from plugins.senses.win32_uia_tree import (
     is_password_or_credential_control,
     redact_semantic_text,
     snapshot_semantic_controls,
+    uia_tree_to_som_redacted,
 )
 
 logger = logging.getLogger(__name__)
@@ -510,11 +511,13 @@ def enrich_som_anchors(
     default_ctx = ""
     msg_parts: list[str] = []
     for ctrl in controls:
+        clean_title, _ = redact_semantic_text(ctrl.dialog_title)
         if not default_ctx and ctrl.dialog_kind:
-            default_ctx = f"[{ctrl.dialog_kind}] {ctrl.dialog_title}".strip()
+            default_ctx = f"[{ctrl.dialog_kind}] {clean_title}".strip()
         if ctrl.role in ("error_toast", "dialog_message") and ctrl.name:
-            if ctrl.name not in msg_parts and len(msg_parts) < 3:
-                msg_parts.append(ctrl.name)
+            clean_msg, _ = redact_semantic_text(ctrl.name)
+            if clean_msg and clean_msg not in msg_parts and len(msg_parts) < 3:
+                msg_parts.append(clean_msg)
     default_msg = " | ".join(msg_parts)[:180]
 
     enriched: list[UIAElement] = []
@@ -562,6 +565,25 @@ def enrich_som_anchors(
     return enriched
 
 
+def _som_dict_to_uia_element(row: dict[str, Any], som_id: int) -> UIAElement:
+    return UIAElement(
+        som_id=som_id,
+        name=str(row.get("name") or "")[:120],
+        control_type=str(row.get("control_type") or "")[:48],
+        automation_id=str(row.get("automation_id") or "")[:80],
+        x=int(row.get("x") or 0),
+        y=int(row.get("y") or 0),
+        width=max(1, int(row.get("width") or 1)),
+        height=max(1, int(row.get("height") or 1)),
+        value=str(row.get("value") or "")[:120],
+        hwnd=int(row.get("hwnd") or 0),
+        focused=bool(row.get("focused", False)),
+        semantic_role=str(row.get("semantic_role") or ""),
+        dialog_context=str(row.get("dialog_context") or "")[:160],
+        semantic_text=str(row.get("semantic_text") or "")[:180],
+    )
+
+
 async def enumerate_uia_elements(
     *,
     query: str = "",
@@ -601,6 +623,23 @@ async def enumerate_uia_elements(
         target_hwnd=hwnd_val or None,
         semantic_controls=semantic_controls,
     )
+    redacted_uia_rows = uia_tree_to_som_redacted(
+        hwnd=hwnd_val or None,
+        controls=semantic_controls,
+        max_elements=clamped_max,
+        query=clean_q,
+        existing_rects=[(e.x, e.y, e.width, e.height, e.name) for e in elements],
+        existing_automation_ids=[e.automation_id for e in elements if e.automation_id],
+    )
+    if not elements and redacted_uia_rows:
+        elements = [_som_dict_to_uia_element(r, i + 1) for i, r in enumerate(redacted_uia_rows[:clamped_max])]
+    elif redacted_uia_rows and len(elements) < clamped_max:
+        for row in redacted_uia_rows:
+            if row.get("semantic_role") not in ("dialog_action", "toast_action"):
+                continue
+            elements.append(_som_dict_to_uia_element(row, len(elements) + 1))
+            if len(elements) >= clamped_max:
+                break
     set_last_som_elements(elements)
     return elements
 
