@@ -31,6 +31,7 @@ import {
 } from "../store";
 import type { ApprovalRequestPayload, AttachmentMeta, ChatMessage, ShadeMessageMeta } from "../types";
 import { ApprovalCard } from "./ApprovalCard";
+import { ClaimAuditBanner, extractClaimAudit } from "./chat/ClaimAuditBanner";
 import { EntityMedallion } from "./EntityVisuals";
 import { ExecutionTimeline, TodoProgressCard } from "./ExecutionTimeline";
 
@@ -652,6 +653,7 @@ export function ChatStage() {
             const tsLabel = formatTime(m.created_at || m.ts);
             const isEditing = editingIdx === idx;
             const reasoning = m.thinking || m.subvocal || "";
+            const claimAudit = !isUser ? extractClaimAudit(m) : null;
 
             return (
               <div key={msgKey} className="space-y-3">
@@ -731,6 +733,8 @@ export function ChatStage() {
                       )}
 
                       <MarkdownRenderer content={body} />
+
+                      {claimAudit && <ClaimAuditBanner audit={claimAudit} />}
 
                       {(m.model || m.cancelled || tsLabel) && (
                         <div className="pt-1.5 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-muted)]">

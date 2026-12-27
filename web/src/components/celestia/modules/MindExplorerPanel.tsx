@@ -1,0 +1,260 @@
+import { type FormEvent, useCallback, useEffect, useState } from "react";
+import { AlertTriangle, Brain, ChevronDown, ChevronRight, GitBranch, RefreshCw, Search, X } from "lucide-react";
+
+interface EvidenceItem { id: string; polarity: string; weight: number; summary: string; source: string; is_falsifier: boolean; }
+interface HypothesisItem {
+  id: string; topic: string; statement: string; title: string; confidence: number;
+  support_count: number; refute_count: number; status: string; falsification_reason: string; evidence?: EvidenceItem[];
+}
+interface BeliefGraphResponse {
+  ok: boolean; topic: string; total_hypotheses: number; active_count: number;
+  supported_count: number; disproven_count: number; leading_hypothesis_id: string | null;
+  topics: string[]; hypotheses: HypothesisItem[];
+}
+interface BlastRadiusResponse {
+  ok: boolean; target: string; max_hops: number; cached?: boolean; refresh_pending?: boolean;
+  seed_files?: string[]; seed_symbols?: string[];
+  affected_files?: Array<{ rel_path: string; reasons: string[] }>;
+  affected_callers?: Array<Record<string, unknown>>;
+  cochange_partners?: Array<{ seed?: string; rel_path: string; count?: number; score?: number }>;
+  risk_score?: number;
+}
+export interface MindExplorerPanelProps { density?: "comfortable" | "compact"; isCompactStage?: boolean; onClose?: () => void; }
+type MindSubTab = "beliefs" | "blast";
+
+const STATUS_BADGE: Record<string, string> = {
+  supported: "bg-emerald-500/15 text-emerald-300 border-emerald-400/35",
+  active: "bg-sky-500/15 text-sky-300 border-sky-400/35",
+  disproven: "bg-rose-500/15 text-rose-300 border-rose-400/35",
+};
+function riskTone(score: number): string {
+  if (score >= 60) return "text-rose-300 border-rose-400/40 bg-rose-500/15";
+  if (score >= 30) return "text-amber-300 border-amber-400/40 bg-amber-500/15";
+  return "text-emerald-300 border-emerald-400/35 bg-emerald-500/15";
+}
+
+export function MindExplorerPanel({ density = "comfortable", isCompactStage = false, onClose }: MindExplorerPanelProps) {
+  const [subTab, setSubTab] = useState<MindSubTab>("beliefs");
+  const [topicFilter, setTopicFilter] = useState("");
+  const [includeDisproven, setIncludeDisproven] = useState(true);
+  const [beliefData, setBeliefData] = useState<BeliefGraphResponse | null>(null);
+  const [beliefLoading, setBeliefLoading] = useState(false);
+  const [beliefError, setBeliefError] = useState<string | null>(null);
+  const [expandedHypIds, setExpandedHypIds] = useState<Record<string, boolean>>({});
+  const [targetInput, setTargetInput] = useState("core/web_server_mind_routes.py");
+  const [maxHops, setMaxHops] = useState(3);
+  const [blastData, setBlastData] = useState<BlastRadiusResponse | null>(null);
+  const [blastLoading, setBlastLoading] = useState(false);
+  const [blastError, setBlastError] = useState<string | null>(null);
+
+  const loadBeliefs = useCallback(async (signal?: AbortSignal) => {
+    setBeliefLoading(true);
+    setBeliefError(null);
+    try {
+      const params = new URLSearchParams({ include_disproven: includeDisproven ? "true" : "false", include_evidence: "true", limit: "30" });
+      if (topicFilter) params.set("topic", topicFilter);
+      const res = await fetch(`/api/mind/belief-graph?${params.toString()}`, { signal });
+      const json = (await res.json()) as BeliefGraphResponse & { error?: string };
+      if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      setBeliefData(json);
+    } catch (err) {
+      if ((err as Error)?.name !== "AbortError") setBeliefError((err as Error)?.message || "Failed to load belief graph");
+    } finally {
+      setBeliefLoading(false);
+    }
+  }, [topicFilter, includeDisproven]);
+
+  const loadBlastRadius = useCallback(async (target: string, refresh = false, signal?: AbortSignal) => {
+    const clean = target.trim();
+    if (!clean) return;
+    setBlastLoading(true);
+    setBlastError(null);
+    try {
+      const params = new URLSearchParams({ target: clean, max_hops: String(maxHops), limit: "60" });
+      if (refresh) params.set("refresh", "true");
+      const res = await fetch(`/api/mind/code-graph/blast-radius?${params.toString()}`, { signal });
+      const json = (await res.json()) as BlastRadiusResponse & { error?: string };
+      if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      setBlastData(json);
+    } catch (err) {
+      if ((err as Error)?.name !== "AbortError") setBlastError((err as Error)?.message || "Failed to analyze blast radius");
+    } finally {
+      setBlastLoading(false);
+    }
+  }, [maxHops]);
+
+  useEffect(() => {
+    const ctrl = new AbortController();
+    void loadBeliefs(ctrl.signal);
+    return () => ctrl.abort();
+  }, [loadBeliefs]);
+
+  const handleBlastSubmit = (ev: FormEvent) => {
+    ev.preventDefault();
+    void loadBlastRadius(targetInput, false);
+  };
+  const handleRefresh = () => {
+    if (subTab === "beliefs") void loadBeliefs();
+    else void loadBlastRadius(targetInput, true);
+  };
+
+  const pad = density === "compact" || isCompactStage ? "p-2.5 gap-2.5" : "p-4 gap-3.5";
+  const hypotheses = beliefData?.hypotheses ?? [];
+  const affectedFiles = blastData?.affected_files ?? [];
+  const cochanges = blastData?.cochange_partners ?? [];
+  const riskScore = blastData?.risk_score ?? 0;
+
+  return (
+    <section
+      data-mind-explorer-panel="true"
+      className="flex-1 min-h-0 flex flex-col overflow-hidden"
+      style={{ backgroundColor: "var(--cel-deck)", color: "var(--cel-text-1)" }}
+    >
+      <header
+        className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 shrink-0"
+        style={{ backgroundColor: "var(--cel-surface)", borderBottom: "1px solid var(--cel-hairline)" }}
+      >
+        <div className="flex items-center gap-2 min-w-0">
+          <Brain className="w-4 h-4 shrink-0" style={{ color: "var(--cel-cyan)" }} />
+          <span className="text-xs font-semibold tracking-wide">Mind Explorer</span>
+          <div className="flex items-center rounded-md overflow-hidden border" style={{ borderColor: "var(--cel-hairline)" }}>
+            {(["beliefs", "blast"] as const).map((id) => (
+              <button key={id} type="button" onClick={() => setSubTab(id)} className="px-2.5 py-1 text-[11px] font-medium transition" style={{ backgroundColor: subTab === id ? "var(--cel-hover)" : "transparent", color: subTab === id ? "var(--cel-cyan)" : "var(--cel-text-2)" }}>
+                {id === "beliefs" ? "Belief Graph" : "Blast Radius"}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="flex items-center gap-1">
+          <button type="button" onClick={handleRefresh} title="Refresh Mind Explorer" aria-label="Refresh Mind Explorer" className="p-1.5 rounded hover:bg-[var(--cel-hover)]" style={{ color: "var(--cel-text-2)" }}>
+            <RefreshCw className={`w-3.5 h-3.5 ${(beliefLoading || blastLoading) ? "animate-spin" : ""}`} />
+          </button>
+          {onClose && (
+            <button type="button" onClick={onClose} title="Close Mind Explorer" aria-label="Close Mind Explorer" className="p-1.5 rounded hover:bg-[var(--cel-hover)]" style={{ color: "var(--cel-text-3)" }}>
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+      </header>
+
+      <div className={`flex-1 min-h-0 overflow-y-auto flex flex-col ${pad}`}>
+        {subTab === "beliefs" ? (
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {([["Total", beliefData?.total_hypotheses ?? 0], ["Supported", beliefData?.supported_count ?? 0], ["Active", beliefData?.active_count ?? 0], ["Disproven", beliefData?.disproven_count ?? 0]] as const).map(([label, val]) => (
+                <div key={label} className="rounded-lg border px-2.5 py-1.5" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}>
+                  <div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--cel-text-3)" }}>{label}</div>
+                  <div className="text-sm font-semibold font-mono">{val}</div>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+              <select value={topicFilter} onChange={(e) => setTopicFilter(e.target.value)} aria-label="Filter hypotheses by topic" className="rounded-md border px-2 py-1 text-[11.5px] outline-none" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}>
+                <option value="">All topics</option>
+                {(beliefData?.topics ?? []).map((t) => <option key={t} value={t}>{t}</option>)}
+              </select>
+              <label className="inline-flex items-center gap-1.5 cursor-pointer select-none" style={{ color: "var(--cel-text-2)" }}>
+                <input type="checkbox" checked={includeDisproven} onChange={(e) => setIncludeDisproven(e.target.checked)} />
+                Include disproven
+              </label>
+            </div>
+            {beliefError && (
+              <div className="rounded-lg border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />{beliefError}
+              </div>
+            )}
+            <div className="space-y-2">
+              {hypotheses.length === 0 && !beliefLoading && (
+                <div className="rounded-lg border border-dashed p-4 text-center text-xs" style={{ borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}>
+                  No BeliefGraph hypotheses recorded yet.
+                </div>
+              )}
+              {hypotheses.map((h) => {
+                const isOpen = Boolean(expandedHypIds[h.id]);
+                const pct = Math.max(0, Math.min(100, Math.round((h.confidence || 0) * 100)));
+                const evList = h.evidence ?? [];
+                return (
+                  <div key={h.id} className="rounded-lg border p-2.5 space-y-1.5" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className={`px-1.5 py-0.5 rounded border text-[9.5px] uppercase font-mono ${STATUS_BADGE[h.status] ?? "bg-white/5 text-[var(--cel-text-2)] border-white/15"}`}>{h.status}</span>
+                      <span className="text-[11px] font-mono" style={{ color: "var(--cel-text-3)" }}>{h.topic}</span>
+                      <span className="ml-auto text-[11px] font-mono" style={{ color: "var(--cel-cyan)" }}>{pct}%</span>
+                    </div>
+                    <div className="text-xs font-medium">{h.title || h.statement}</div>
+                    <div className="h-1.5 rounded-full overflow-hidden bg-white/10">
+                      <div className="h-full transition-all" style={{ width: `${pct}%`, backgroundColor: h.status === "disproven" ? "#fb7185" : h.status === "supported" ? "#34d399" : "var(--cel-cyan)" }} />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-3 text-[10.5px]" style={{ color: "var(--cel-text-3)" }}>
+                      <span>+{h.support_count} support</span>
+                      <span>-{h.refute_count} refute</span>
+                      {evList.length > 0 && (
+                        <button type="button" onClick={() => setExpandedHypIds((p) => ({ ...p, [h.id]: !isOpen }))} className="ml-auto inline-flex items-center gap-1 hover:underline" style={{ color: "var(--cel-text-2)" }}>
+                          {isOpen ? <ChevronDown className="w-3 h-3" /> : <ChevronRight className="w-3 h-3" />}{evList.length} evidence
+                        </button>
+                      )}
+                    </div>
+                    {h.falsification_reason && <div className="text-[11px] text-rose-300/90">Falsified: {h.falsification_reason}</div>}
+                    {isOpen && evList.length > 0 && (
+                      <div className="pt-1.5 border-t space-y-1" style={{ borderColor: "var(--cel-hairline)" }}>
+                        {evList.map((e) => (
+                          <div key={e.id} className="text-[10.5px] flex items-start gap-2" style={{ color: "var(--cel-text-2)" }}>
+                            <span className={`font-mono uppercase shrink-0 ${e.polarity === "refute" ? "text-rose-300" : "text-emerald-300"}`}>{e.polarity}</span>
+                            <span className="min-w-0 break-words">{e.summary}</span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        ) : (
+          <>
+            <form onSubmit={handleBlastSubmit} className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[180px]">
+                <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2" style={{ color: "var(--cel-text-3)" }} />
+                <input type="text" value={targetInput} onChange={(e) => setTargetInput(e.target.value)} placeholder="Relative path or symbol (e.g. core/web_server_mind_routes.py)" className="w-full pl-8 pr-2.5 py-1.5 rounded-md border text-xs outline-none" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }} />
+              </div>
+              <select value={maxHops} onChange={(e) => setMaxHops(Number(e.target.value))} aria-label="Max traversal hops" className="rounded-md border px-2 py-1.5 text-xs outline-none" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}>
+                {[1, 2, 3, 4, 5, 6].map((h) => <option key={h} value={h}>{h} hops</option>)}
+              </select>
+              <button type="submit" disabled={blastLoading} className="px-3 py-1.5 rounded-md text-xs font-semibold border transition hover:bg-[var(--cel-hover)]" style={{ borderColor: "var(--cel-cyan)", color: "var(--cel-cyan)" }}>
+                {blastLoading ? "Scanning..." : "Analyze"}
+              </button>
+            </form>
+            {blastError && (
+              <div className="rounded-lg border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />{blastError}
+              </div>
+            )}
+            {blastData && (
+              <div className="space-y-3">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`px-2 py-0.5 rounded border font-mono text-[11px] font-semibold ${riskTone(riskScore)}`}>Risk {riskScore.toFixed(1)}</span>
+                  <span className="text-[11px]" style={{ color: "var(--cel-text-2)" }}>{affectedFiles.length} affected files · {(blastData.affected_callers ?? []).length} callers · {cochanges.length} co-changes</span>
+                  {blastData.cached && <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/5" style={{ color: "var(--cel-text-3)" }}>cached</span>}
+                </div>
+                <div className="space-y-1.5">
+                  <div className="text-[10.5px] uppercase tracking-wider font-mono flex items-center gap-1.5" style={{ color: "var(--cel-text-3)" }}>
+                    <GitBranch className="w-3 h-3" /> Affected Files (click to pivot)
+                  </div>
+                  {affectedFiles.length === 0 ? (
+                    <div className="text-xs" style={{ color: "var(--cel-text-3)" }}>No downstream affected files found for {blastData.target}.</div>
+                  ) : (
+                    affectedFiles.map((f) => (
+                      <button key={f.rel_path} type="button" onClick={() => { setTargetInput(f.rel_path); void loadBlastRadius(f.rel_path, false); }} className="w-full text-left rounded-lg border px-2.5 py-1.5 flex flex-wrap items-center justify-between gap-2 hover:bg-[var(--cel-hover)] transition" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}>
+                        <span className="font-mono text-[11px] break-all">{f.rel_path}</span>
+                        <span className="flex items-center gap-1">{(f.reasons ?? []).map((r) => <span key={r} className="px-1.5 py-0.5 rounded bg-white/5 text-[9.5px] font-mono uppercase" style={{ color: "var(--cel-text-2)" }}>{r}</span>)}</span>
+                      </button>
+                    ))
+                  )}
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </section>
+  );
+}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Columns2, X } from "lucide-react";
+import { Brain, Columns2, X } from "lucide-react";
 import { CelestiaActiveOpsStrip } from "../components/celestia/CelestiaActiveOpsStrip";
 import { CelestiaCommandBar } from "../components/celestia/CelestiaCommandBar";
 import { CelestiaInspectorDock } from "../components/celestia/CelestiaInspectorDock";
@@ -14,6 +14,7 @@ import { ArenaWorkspace } from "../components/celestia/modules/ArenaWorkspace";
 import { ConclavesWorkspace } from "../components/celestia/modules/ConclavesWorkspace";
 import { EvolverWorkspace } from "../components/celestia/modules/EvolverWorkspace";
 import { ForesightWorkspace } from "../components/celestia/modules/ForesightWorkspace";
+import { MindExplorerPanel } from "../components/celestia/modules/MindExplorerPanel";
 import { OuroborosWorkspace } from "../components/celestia/modules/OuroborosWorkspace";
 import { ParliamentWorkspace } from "../components/celestia/modules/ParliamentWorkspace";
 import { ThroneWorkspace } from "../components/celestia/modules/ThroneWorkspace";
@@ -72,7 +73,12 @@ export function CelestiaView() {
   const closeMobileDrawers = useCelestiaLayoutStore((s) => s.closeMobileDrawers);
 
   const [viewport, setViewport] = useState(readViewport);
+  const [mindExplorerOpen, setMindExplorerOpen] = useState(false);
   const splitStageRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setMindExplorerOpen(false);
+  }, [tab]);
 
   useEffect(() => {
     const onResize = () => setViewport(readViewport());
@@ -303,13 +309,42 @@ export function CelestiaView() {
           data-celestia-region="main-stage"
           className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden"
         >
+          <div
+            className="h-7 px-3 flex items-center justify-end gap-2 shrink-0 select-none"
+            style={{
+              backgroundColor: "var(--cel-surface)",
+              borderBottom: "1px solid var(--cel-hairline)",
+            }}
+          >
+            <button
+              type="button"
+              data-celestia-mind-toggle="true"
+              onClick={() => setMindExplorerOpen((open) => !open)}
+              className="px-2 py-0.5 rounded-[var(--cel-r-chip)] font-mono text-[10px] uppercase tracking-[0.08em] inline-flex items-center gap-1.5 transition hover:bg-[var(--cel-hover)]"
+              style={{
+                color: mindExplorerOpen ? "var(--cel-cyan)" : "var(--cel-text-2)",
+                backgroundColor: mindExplorerOpen ? "var(--cel-hover)" : "transparent",
+              }}
+            >
+              <Brain className="w-3 h-3" />
+              {mindExplorerOpen ? "Close Mind Explorer" : "Mind Explorer"}
+            </button>
+          </div>
           <div ref={splitStageRef} className="flex-1 flex min-w-0 min-h-0 overflow-hidden">
             {/* Primary Workstage */}
             <div
               className="min-w-0 min-h-0 flex flex-col overflow-hidden"
               style={splitActive ? { width: `${pinnedSplit.ratio * 100}%` } : { flex: "1 1 0%" }}
             >
-              {renderPrimaryModule()}
+              {mindExplorerOpen ? (
+                <MindExplorerPanel
+                  density={density}
+                  isCompactStage={isCompactStage}
+                  onClose={() => setMindExplorerOpen(false)}
+                />
+              ) : (
+                renderPrimaryModule()
+              )}
             </div>
 
             {/* Optional Pinned Split-Stage Slot */}
