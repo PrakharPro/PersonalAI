@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+import json
 from pathlib import Path
 import re
 from typing import Any, Final
@@ -57,6 +59,31 @@ def _is_constant_dict(node: ast.AST | None) -> bool:
     )
 
 
+def _sanitize_source_for_write(source: str) -> str:
+    return str(lab_bench.redact_secrets(str(source or "")))
+
+
+def _write_contained_skill_file(source: str, output_path: Path | str, workspace_root: Path | None) -> Path:
+    raw = str(output_path).strip()
+    if not raw or "\x00" in raw:
+        raise lab_bench.LabContainmentError("output_path must be a non-empty path without null bytes.")
+    target = Path(raw)
+    if workspace_root is not None:
+        ws = Path(workspace_root).resolve(strict=False)
+        target = (target if target.is_absolute() else (ws / target)).resolve(strict=False)
+        try:
+            target.relative_to(ws)
+        except ValueError as exc:
+            raise lab_bench.LabContainmentError(f"output_path escapes workspace root: {raw}") from exc
+    else:
+        target = target.resolve(strict=False)
+    if target.name == ".env" or target.name.startswith(".env."):
+        raise lab_bench.LabContainmentError(f"Writing to .env file is blocked: {target.name}")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(_sanitize_source_for_write(source), encoding="utf-8")
+    return target
+
+
 def _validate_executable_ast(source: str) -> tuple[bool, str]:
     src = str(source or "")
     if not src.strip():
@@ -71,7 +98,8 @@ def _validate_executable_ast(source: str) -> tuple[bool, str]:
     )
     if run_node is None:
         return False, "Compiled tool must define a top-level `def run(args, ctx)` or `async def run(args, ctx)`."
-    if len(run_node.args.args) + len(run_node.args.posonlyargs) + (1 if run_node.args.vararg else 0) < 1:
+    all_pos = list(run_node.args.posonlyargs) + list(run_node.args.args)
+    if len(all_pos) + (1 if run_node.args.vararg else 0) < 1:
         return False, "`run` must accept at least `(args, ctx)` parameters."
     body = [
         stmt for stmt in run_node.body
@@ -289,6 +317,7 @@ def compile_and_verify_skill(
     parameters: Mapping[str, Any] | None = None,
     test_cases: Sequence[Mapping[str, Any]] | None = None,
     workspace_root: Path | None = None,
+    output_path: Path | str | None = None,
     timeout_s: float = 4.5, require_non_echo: bool = True,
 ) -> dict[str, Any]:
     """Compile a skill spec or Python source and verify real input-dependent execution under LabBench containment."""
@@ -320,8 +349,9 @@ def compile_and_verify_skill(
             source=compiled_src, parameters=eff_params, compiler_mode=mode, reason=ct_err,
         ).to_dict()
 
+    sanitized_src = _sanitize_source_for_write(compiled_src)
     bench = forge_bench.verify_forged_tool(
-        compiled_src, parameters=eff_params, test_cases=test_cases,
+        sanitized_src, parameters=eff_params, test_cases=test_cases,
         workspace_root=workspace_root, timeout_s=timeout_s, require_non_echo=require_non_echo,
     )
     results = tuple(dict(r) for r in (bench.get("results") or ()) if isinstance(r, Mapping))
@@ -337,11 +367,71 @@ def compile_and_verify_skill(
                 if missing:
                     fail_reason = f"Output missing required assert_keys: {missing}."
                     break
-    return lab_bench.redact_secrets(
+    written_path = ""
+    if not fail_reason and output_path is not None:
+        try:
+            written_path = str(_write_contained_skill_file(sanitized_src, output_path, workspace_root))
+        except (lab_bench.LabContainmentError, OSError) as exc:
+            fail_reason = str(exc)
+    payload = lab_bench.redact_secrets(
         CompiledSkillResult(
             ok=not fail_reason, stage="forge_bench" if fail_reason else "ok",
-            slug=slug, name=reg_name, description=eff_desc, source=compiled_src,
+            slug=slug, name=reg_name, description=eff_desc, source=sanitized_src,
             parameters=eff_params, compiler_mode=mode, forge_bench=bench,
             stdout=stdout, stderr=stderr, results=results, reason=fail_reason,
         ).to_dict()
+    )
+    if written_path:
+        payload["written_path"] = written_path
+    return payload
+
+
+def register_executable_compiler_tool(registry: Any) -> None:
+    """Register the compile_and_verify_skill tool on a ToolRegistry."""
+    from core.tools.registry import ToolContext, ToolResult, ToolSpec, ToolTier
+
+    async def _handle_compile_and_verify_skill(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        raw_ws = getattr(ctx, "active_workspace_path", None)
+        ws_root = Path(raw_ws) if raw_ws else None
+        res = await asyncio.to_thread(
+            compile_and_verify_skill,
+            str(args.get("name") or ""),
+            str(args.get("description") or ""),
+            code=str(args.get("code") or ""),
+            skill_spec=args.get("skill_spec") if isinstance(args.get("skill_spec"), Mapping) else None,
+            parameters=args.get("parameters") if isinstance(args.get("parameters"), Mapping) else None,
+            test_cases=args.get("test_cases") if isinstance(args.get("test_cases"), Sequence) else None,
+            workspace_root=ws_root,
+            timeout_s=float(args.get("timeout_s") or 4.5),
+            require_non_echo=True if args.get("require_non_echo") is None else bool(args.get("require_non_echo")),
+        )
+        ok = bool(res.get("ok"))
+        summary = f"compile_and_verify_skill({res.get('name', '')}): {'ok' if ok else res.get('stage', 'failed')}"
+        return ToolResult(ok=ok, output=json.dumps(res, ensure_ascii=False), summary=summary, is_dev_tool=True)
+
+    registry.register(
+        ToolSpec(
+            name="compile_and_verify_skill",
+            description="Compile a declarative skill_spec or Python tool module and verify real input-varying non-echo execution inside LabBench containment.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "description": "Tool slug/name."},
+                    "description": {"type": ["string", "null"], "description": "Tool description."},
+                    "code": {"type": ["string", "null"], "description": "Executable Python source defining run(args, ctx)."},
+                    "skill_spec": {"type": ["object", "null"], "description": "Declarative skill specification."},
+                    "parameters": {"type": ["object", "null"], "description": "Optional JSON Schema parameters."},
+                    "test_cases": {"type": ["array", "null"], "description": "Optional behavioral test cases."},
+                    "timeout_s": {"type": ["number", "null"], "description": "Timeout in seconds (0.1..4.9)."},
+                    "require_non_echo": {"type": ["boolean", "null"], "description": "Reject echo/static outputs (default true)."},
+                },
+                "required": ["name"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_compile_and_verify_skill,
+            mutating=False,
+            worker_allowed=True,
+            is_dev_tool=True,
+            source="executable_compiler",
+        )
     )

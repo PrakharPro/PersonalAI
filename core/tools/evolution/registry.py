@@ -266,6 +266,9 @@ def register_tool_evolution_tools(registry: Any) -> None:
             source="builtin",
         )
     )
+    from core.tools.evolution.executable_compiler import register_executable_compiler_tool
+
+    register_executable_compiler_tool(registry)
 
 
 if __name__ == "__main__":

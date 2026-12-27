@@ -13,7 +13,7 @@ import time
 from typing import Any, Final
 
 from core.instruments import claim_verifier_instrument
-from core.tools import lab_bench_call_graph_hook
+from core.tools import lab_bench_call_graph_hook, venv_ast_signature_hook
 from core.tools.workspace import is_reparse_or_junction
 
 _CODE_GEN_MODES: Final[frozenset[str]] = frozenset({"code_gen", "codegen", "claim_verify"})
@@ -323,6 +323,7 @@ def run_lab_experiment(
     t0 = time.monotonic()
     deadline = t0 + eff_timeout
     verification: dict[str, Any] | None = None
+    venv_signatures: dict[str, Any] | None = None
     try:
         if code_gen or eff_mode in _CODE_GEN_MODES or generated_code is not None or claims is not None:
             _check_deadline(deadline)
@@ -335,8 +336,18 @@ def run_lab_experiment(
                 raise LabContainmentError(
                     f"Unverified code-gen claim blocked ({verification.get('verdict', 'blocked')}): {reason}"
                 )
+        if venv_package or venv_symbol or venv_path is not None or eff_mode == "venv_signatures":
+            _check_deadline(deadline)
+            venv_signatures = venv_ast_signature_hook.extract_venv_api_signatures(
+                package=venv_package,
+                symbol=venv_symbol,
+                venv_path=venv_path if venv_path is not None else workspace_root,
+                limit=limit,
+            )
         if eff_mode in _CODE_GEN_MODES:
             res = {"ok": True, "mode": eff_mode, "generated_code": generated_code or "", "claim_verification": verification}
+        elif eff_mode == "venv_signatures":
+            res = {**(venv_signatures or {"ok": False, "signatures": []}), "mode": "venv_signatures"}
         elif eff_mode == "regex": res = _run_regex(workspace_root, pattern, flags, path, samples, fuzz_count, seed, deadline)
         elif eff_mode == "stats": res = _run_stats(workspace_root, path, values, column, bins, fmt, deadline)
         elif eff_mode == "profile": res = _run_profile(workspace_root, path, data, fmt, deadline)
@@ -358,6 +369,8 @@ def run_lab_experiment(
     except (re.error, ValueError, json.JSONDecodeError, FileNotFoundError, OSError) as exc: res = {"ok": False, "mode": eff_mode, "error": str(exc)}
     if verification is not None and "claim_verification" not in res:
         res["claim_verification"] = verification
+    if venv_signatures is not None and "venv_signatures" not in res:
+        res["venv_signatures"] = venv_signatures
     if generated_code is not None and "generated_code" not in res:
         res["generated_code"] = generated_code
     res["duration_ms"], res["timeout_s"] = int((time.monotonic() - t0) * 1000), eff_timeout
