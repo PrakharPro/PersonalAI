@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+from collections.abc import Sequence
 import hashlib
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ import tempfile
 from typing import Any
 
 from core.belief_graph import BeliefGraph
+from core.cognition.autofix_synthesizer import synthesize_and_verify_fix
 from core.cognition.claim_verifier import verify_draft_claims
 from core.tools.code_graph import CodeGraphIndex, module_name
 
@@ -217,6 +219,8 @@ def investigate_failure(
     max_hops: int = 4,
     topic: str = "",
     code_graph_db_path: Path | None = None,
+    synthesize_fix: bool = False,
+    test_cmd: Sequence[str] | str | None = None,
 ) -> dict[str, Any]:
     """Localize multi-hop root-cause files, disprove decoys, and verify the diagnosis."""
     root = Path(repo_root).resolve()
@@ -272,7 +276,7 @@ def investigate_failure(
     diagnosis = _build_diagnosis(suspect_details, decoys, exc_type, exc_message, root)
     verification = verify_draft_claims(diagnosis, repo_root=root)
 
-    return {
+    result = {
         "ok": True,
         "topic": eff_topic,
         "exception_type": exc_type,
@@ -286,3 +290,15 @@ def investigate_failure(
         "claim_verification": verification.to_dict(),
         "hypotheses": hyp_records,
     }
+    if synthesize_fix:
+        result["autofix"] = synthesize_and_verify_fix(
+            root,
+            traceback_text,
+            test_cmd=test_cmd,
+            belief_graph=eff_bg,
+            max_hops=eff_hops,
+            topic=eff_topic,
+            code_graph_db_path=code_graph_db_path,
+            investigation=dict(result),
+        )
+    return result
