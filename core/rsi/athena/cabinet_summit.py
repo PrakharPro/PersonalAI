@@ -21,7 +21,11 @@ from core.rsi.athena.frontier_scanner import (
     synthesize_evergreen_blueprints,
 )
 from core.rsi.athena.preflight import compile_athena_contract
-from core.rsi.athena.saturation_and_epics import is_proposal_saturated
+from core.rsi.athena.saturation_and_epics import (
+    infer_epic_metadata_for_blueprint,
+    is_proposal_saturated,
+    scan_next_epic_stages,
+)
 from core.rsi.capability_scorecard import evaluate_proposal_impact
 from core.rsi.config import extract_json_dict, run_git_sync, sanitize_rsi_text
 from core.rsi.conveyor import (
@@ -304,13 +308,36 @@ class UpgradeCabinetSummitRunner:
                 pruned += 1
                 continue
 
+        head_sha_now = self._current_head_sha()
+        unmet_epic_ids = {str(e.get("epic_id") or "") for e in scan_next_epic_stages(self.repo_root) if e.get("epic_id")}
+        pardoned = 0
+        kept_blocked: list[dict[str, Any]] = []
+        for b_item in blocked_items:
+            b_ev = dict(b_item.get("evidence") or {}) if isinstance(b_item.get("evidence"), Mapping) else {}
+            b_bp = b_ev.get("blueprint") if isinstance(b_ev.get("blueprint"), Mapping) else {}
+            b_files = b_item.get("suggested_files") or b_bp.get("files_in_scope") or ()
+            inferred = infer_epic_metadata_for_blueprint(
+                files_in_scope=b_files,
+                slug=str(b_bp.get("slug") or ""),
+                title=str(b_item.get("title") or ""),
+            )
+            b_epic_id = str(b_ev.get("epic_id") or b_bp.get("epic_id") or (inferred["epic_id"] if inferred else "")).strip()
+            recorded_head = str(b_ev.get("last_failed_head_sha") or b_ev.get("base_head_sha") or b_bp.get("base_head_sha") or "").strip()
+            missing_epic_stamp = bool(inferred and not b_ev.get("epic_id"))
+            if b_epic_id and b_epic_id in unmet_epic_ids and (missing_epic_stamp or (head_sha_now and recorded_head != head_sha_now)):
+                self.memory.update_rsi_backlog_item(int(b_item["id"]), status="dismissed", now=now_utc)
+                pardoned += 1
+                continue
+            kept_blocked.append(b_item)
+        blocked_items = kept_blocked
+
         if len(blocked_items) > 3:
             ordered = sorted(blocked_items, key=lambda x: str(x.get("updated_at") or ""))
             for old_b in ordered[: len(blocked_items) - 3]:
                 self.memory.update_rsi_backlog_item(int(old_b["id"]), status="dismissed", now=now_utc)
                 pruned += 1
 
-        return {"pruned": pruned, "checked": len(open_items)}
+        return {"pruned": pruned, "pardoned": pardoned, "checked": len(open_items)}
 
     async def convene_summit(
         self,
@@ -633,12 +660,30 @@ class UpgradeCabinetSummitRunner:
                                 prio = max(5, min(10, int(raw_bp.get("priority", 8))))
                             except (TypeError, ValueError):
                                 prio = 8
+                            epic_id = raw_bp.get("epic_id")
+                            stage_index = raw_bp.get("stage_index")
+                            stage_total = raw_bp.get("stage_total")
+                            if not epic_id:
+                                inferred_epic = infer_epic_metadata_for_blueprint(
+                                    files_in_scope=prop.files_in_scope,
+                                    slug=prop.slug,
+                                    title=prop.title,
+                                )
+                                if inferred_epic is not None:
+                                    epic_id = inferred_epic["epic_id"]
+                                    stage_index = inferred_epic["stage_index"]
+                                    stage_total = inferred_epic["stage_total"]
+                                    prio = max(prio, 10)
                             bp_dict = prop.to_dict()
                             bp_dict["domain"] = domain
                             bp_dict["track"] = track
                             bp_dict["base_head_sha"] = head_sha
                             bp_dict["summit_id"] = summit_id
                             bp_dict["proposer_id"] = speaker_id
+                            if epic_id:
+                                bp_dict["epic_id"] = epic_id
+                                bp_dict["stage_index"] = stage_index
+                                bp_dict["stage_total"] = stage_total
                             explicit_wiring = prop.entry_point_wiring or sanitize_rsi_text(
                                 raw_bp.get("entry_point_wiring") or "",
                                 max_len=600,
@@ -665,9 +710,9 @@ class UpgradeCabinetSummitRunner:
                                     "athena_score": pitch_score,
                                     "base_head_sha": head_sha,
                                     "strikes": 0,
-                                    "epic_id": raw_bp.get("epic_id"),
-                                    "stage_index": raw_bp.get("stage_index"),
-                                    "stage_total": raw_bp.get("stage_total"),
+                                    "epic_id": epic_id,
+                                    "stage_index": stage_index,
+                                    "stage_total": stage_total,
                                     "blueprint": bp_dict,
                                 },
                                 now=now_utc,

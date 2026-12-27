@@ -330,3 +330,27 @@ def scan_next_epic_stages(repo_root: Path, *, claimed_text: str = "", cursor: in
             })
             break
     return out
+
+
+def infer_epic_metadata_for_blueprint(*, files_in_scope: Sequence[str] = (), slug: str = "", title: str = "") -> dict[str, Any] | None:
+    """Infer `(epic_id, stage_index, stage_total, stage_slug)` for LLM-paraphrased Epic blueprints."""
+    files_set = {str(f).replace("\\", "/").strip().lower() for f in (files_in_scope or ()) if str(f).strip()}
+    stems = {Path(f).stem.lower() for f in files_set}
+    slug_low, title_low = str(slug or "").strip().lower(), str(title or "").strip().lower()
+    for ep in GEN2_SUPERPOWER_EPICS:
+        stages = list(ep["stages"])
+        for idx, st in enumerate(stages, 1):
+            mf = str(st.get("done_marker_file") or "").replace("\\", "/").strip().lower()
+            mt = st.get("done_marker_token")
+            mf_stem = Path(mf).stem.lower() if mf else ""
+            hit = (
+                (slug_low and slug_low == str(st["slug"]).lower())
+                or (mf and (mf in files_set or (len(mf_stem) >= 8 and mf_stem in stems)))
+                or (isinstance(mt, tuple) and len(mt) == 2 and str(mt[0]).lower() in files_set and str(mt[1]).lower() in title_low)
+                or (st["slug"] == "epic1-brain-verify-before-speak" and ("brain_claim_guard" in title_low or ("verify-before-speak" in title_low and "hybridbrain" in title_low)))
+                or (st["slug"] == "epic3-dev-wingman-detector" and ("devwingman" in title_low or "dev_wingman" in title_low))
+                or (st["slug"] == "epic4-mind-explorer-api" and "mind" in title_low and "blast-radius" in title_low and "route" in title_low)
+            )
+            if hit:
+                return {"epic_id": str(ep["epic_id"]), "stage_index": idx, "stage_total": len(stages), "stage_slug": str(st["slug"])}
+    return None

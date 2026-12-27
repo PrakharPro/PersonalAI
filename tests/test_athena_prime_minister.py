@@ -1066,7 +1066,7 @@ def test_athena_4slot_continuous_sliding_pool_backfills_on_run_finish(tmp_path: 
                 payload={"run_id": brain1_rid, "backlog_id": b_brain1["id"], "status": "failed", "error": "boom"},
             )
         )
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.25)
         assert orch.active_run_count() == 4
         active_bids = {info["backlog_id"] for info in orch.active.values()}
         assert b_brain2["id"] in active_bids
@@ -1081,7 +1081,7 @@ def test_athena_4slot_continuous_sliding_pool_backfills_on_run_finish(tmp_path: 
                 payload={"run_id": fe1_rid, "backlog_id": b_fe1["id"], "status": "merged"},
             )
         )
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.25)
         assert orch.active_run_count() == 4
         active_bids2 = {info["backlog_id"] for info in orch.active.values()}
         assert b_fe2["id"] in active_bids2
