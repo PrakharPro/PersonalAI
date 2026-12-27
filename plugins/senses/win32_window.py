@@ -11,6 +11,7 @@ from typing import Any, Callable
 
 from core.bus import Event, Priority
 from core.loader import PluginContext, sense
+from plugins.senses import win32_uia_semantic_sense
 from plugins.senses._win32 import (
     CHILDID_SELF,
     EVENT_SYSTEM_FOREGROUND,
@@ -219,6 +220,7 @@ class Win32WindowSense:
         visible_provider: Callable[[int], bool] = is_window_visible_uncloaked,
         quns_provider: Callable[[], int] = query_user_notification_state,
         shell_checker: Callable[[int, str], bool] = is_shell_or_desktop_window,
+        uia_elements_provider: Callable[[int], Any] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._hook_factory = hook_factory or WinEventHookThread
@@ -231,6 +233,7 @@ class Win32WindowSense:
         self._visible_provider = visible_provider
         self._quns_provider = quns_provider
         self._shell_checker = shell_checker
+        self._uia_elements_provider = uia_elements_provider
         self._clock = clock
 
         self._ctx: PluginContext | None = None
@@ -257,6 +260,8 @@ class Win32WindowSense:
         self._fs_active_process: str = ""
         self._fs_active_title: str = ""
         self._fs_entered_ts: float = 0.0
+        self._last_uia_semantic_sig: tuple[int, str, str] | None = None
+        self._last_uia_tree: win32_uia_semantic_sense.UIASemanticTree | None = None
 
     async def start(self, ctx: PluginContext) -> None:
         self._ctx = ctx
@@ -280,6 +285,8 @@ class Win32WindowSense:
         self._fs_active_process = ""
         self._fs_active_title = ""
         self._fs_entered_ts = 0.0
+        self._last_uia_semantic_sig = None
+        self._last_uia_tree = None
 
         hook_kwargs: dict[str, Any] = {
             "events": (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND),
@@ -433,6 +440,39 @@ class Win32WindowSense:
             primary_monitor_only=self._primary_monitor_only,
             bounds_tolerance_px=self._bounds_tolerance_px,
         )
+        elements: Any = ()
+        if (
+            self._uia_elements_provider is not None
+            and not decision.is_fullscreen
+            and snapshot.hwnd
+            and not snapshot.is_shell_or_desktop
+        ):
+            try:
+                elements = self._uia_elements_provider(snapshot.hwnd) or ()
+            except Exception:
+                logger.debug("UIA elements provider failed", exc_info=True)
+                elements = ()
+        uia_tree = win32_uia_semantic_sense.collect_uia_semantic_tree(
+            snapshot,
+            elements=elements,
+            decision=decision,
+            cache_som=bool(elements),
+        )
+        self._last_uia_tree = uia_tree
+        if uia_tree.is_blocking_dialog:
+            sig = (uia_tree.hwnd, uia_tree.dialog_kind, uia_tree.title)
+            if sig != self._last_uia_semantic_sig:
+                self._last_uia_semantic_sig = sig
+                self._ctx.bus.emit_nowait(
+                    Event(
+                        topic="sense.window.uia_semantic",
+                        payload=uia_tree.to_dict(),
+                        source="win32_window",
+                        priority=Priority.HIGH,
+                    )
+                )
+        else:
+            self._last_uia_semantic_sig = None
         if decision.is_fullscreen and not self._fullscreen_active:
             self._fullscreen_active = True
             self._fs_active_process = snapshot.process
