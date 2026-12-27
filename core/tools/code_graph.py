@@ -13,6 +13,7 @@ import subprocess
 import tempfile
 from typing import Any, Final
 
+from core.synapses import code_intel_ast_call_graph_sibling
 from core.tools.workspace import build_subprocess_env, hidden_window_creationflags
 
 _IGNORED_DIRS: Final[frozenset[str]] = frozenset({
@@ -379,6 +380,25 @@ class CodeGraphIndex:
             return {"files": cnt("SELECT COUNT(*) FROM files"), "defs": cnt("SELECT COUNT(*) FROM defs"), "imports": cnt("SELECT COUNT(*) FROM imports"), "calls": cnt("SELECT COUNT(*) FROM calls"), "resolved_calls": cnt("SELECT COUNT(*) FROM calls WHERE callee_qual IS NOT NULL"), "cochange_pairs": cnt("SELECT COUNT(*) FROM cochange"), "churn_files": cnt("SELECT COUNT(*) FROM file_churn"), "git_head": meta.get("git_head", ""), "db_path": str(self.db_path)}
 
 
+def _collect_ast_hook_files(data: dict[str, Any], target: str, *, max_files: int = 6) -> list[str]:
+    rels: list[str] = []
+    for key in ("matches", "callers", "callees", "affected_callers", "hotspots"):
+        for item in data.get(key) or ():
+            if isinstance(item, dict):
+                for fkey in ("rel_path", "caller_rel", "callee_rel"):
+                    val = item.get(fkey)
+                    if isinstance(val, str) and val.endswith(".py") and val not in rels:
+                        rels.append(val)
+    for val in data.get("seed_files") or ():
+        if isinstance(val, str) and val.endswith(".py") and val not in rels:
+            rels.append(val)
+    if target.strip().endswith(".py"):
+        norm = target.strip().replace("\\", "/")
+        if norm not in rels:
+            rels.append(norm)
+    return rels[:max_files]
+
+
 def query_code_graph(root: Path, *, mode: str, target: str = "", max_hops: int = 3, limit: int = 40, max_commits: int = 200, db_path: Path | None = None) -> dict[str, Any]:
     """Refresh and query the persistent AST call graph & git co-change index for `root`."""
     idx = CodeGraphIndex(root, db_path=db_path)
@@ -386,4 +406,19 @@ def query_code_graph(root: Path, *, mode: str, target: str = "", max_hops: int =
     m = mode.strip().lower()
     dispatch = {"who_calls": lambda: idx.who_calls(target, max_hops=max_hops, limit=limit), "callees": lambda: idx.callees(target, max_hops=max_hops, limit=limit), "cochange": lambda: idx.cochange(target, limit=limit), "blast_radius": lambda: idx.blast_radius(target, max_hops=max_hops, limit=limit), "hotspots": lambda: idx.hotspots(limit=limit)}
     data = dispatch[m]() if m in dispatch else idx.stats()
-    return {"ok": True, "mode": m if m in dispatch else "stats", "refresh": refresh_info, **data}
+    exec_edges: list[dict[str, Any]] = []
+    for rel in _collect_ast_hook_files(data, target):
+        cand = (Path(root).resolve() / rel).resolve(strict=False)
+        if not cand.is_file() or not cand.is_relative_to(Path(root).resolve()):
+            continue
+        try:
+            tree = ast.parse(cand.read_text(encoding="utf-8", errors="replace"), filename=str(cand))
+        except (OSError, SyntaxError):
+            continue
+        if len(exec_edges) < limit:
+            exec_edges.extend(code_intel_ast_call_graph_sibling.extract_executable_edges(tree, module=module_name(rel), rel_path=rel, limit=limit - len(exec_edges)))
+    return {
+        "ok": True, "mode": m if m in dispatch else "stats", "refresh": refresh_info, **data,
+        "executable_edges": exec_edges,
+        "executable_edge_summary": code_intel_ast_call_graph_sibling.summarize_ast_edges(exec_edges),
+    }
