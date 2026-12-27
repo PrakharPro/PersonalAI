@@ -347,3 +347,14 @@ def run_pareto_evolution(
         "crowding_distances": [None if math.isinf(d) else round(d, 6) for d in final_dists],
         "hypervolume_proxy": hv, "generation_history": history,
     }
+
+
+def evaluate_quadratic_membership_pareto(
+    left: Sequence[Any], right: Sequence[Any], *,
+    test_vectors: Sequence[tuple[Sequence[Any], Sequence[Any]]] | None = None,
+) -> dict[str, Any]:
+    """Run algorithmic_optimizer and select non-dominated Pareto winners."""
+    from core.cognition.algorithmic_optimizer import optimize_quadratic_membership
+    report = optimize_quadratic_membership(left, right, test_vectors=test_vectors)
+    frontier = select_pareto_frontier(report.get("candidates") or ())
+    return {**report, "frontier": frontier, "frontier_ids": [str(c.get("id") or "") for c in frontier]}
