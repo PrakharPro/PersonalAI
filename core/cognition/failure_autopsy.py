@@ -9,7 +9,7 @@ import threading
 import time
 from typing import Any
 
-from core.cognition import replay_arena_evaluator
+from core.cognition import mdl_metabolic_judge, replay_arena_evaluator
 from core.memory_eviction_hook import MemoryEvictionHook
 from core.synapses import failure_autopsy_ledger_synapse, recall_autopsy_hook
 
@@ -687,6 +687,14 @@ class FailureAutopsyEngine:
             prompt_tokens_used = sum(int(r.get("token_cost") or 0) for r in active_dicts)
             tokens_pruned = sum(int(r.get("token_cost") or 0) for r in newly_pruned)
 
+        mdl_judgment = mdl_metabolic_judge.judge_autopsy_rule_batch(
+            active_rules=active_dicts,
+            pruned_rules=newly_pruned,
+            prevented_credited=credited_count,
+            tokens_pruned=tokens_pruned,
+            prompt_tokens_used=prompt_tokens_used,
+        )
+
         return {
             "active_rules": active_dicts,
             "verified_rules": verified_dicts,
@@ -701,6 +709,7 @@ class FailureAutopsyEngine:
             "prompt_tokens_used": prompt_tokens_used,
             "tokens_pruned": tokens_pruned,
             "prompt_block": format_avoidance_rules_block(active_dicts),
+            "mdl_judgment": mdl_judgment,
         }
 
     def test_candidate(self, candidate_text: str) -> list[dict[str, Any]]:
@@ -815,6 +824,13 @@ class FailureAutopsyEngine:
             db_path=belief_db_path if belief_db_path is not None else self._belief_db_path,
             workspace_root=workspace_root if workspace_root is not None else self._workspace_root,
         )
+        mdl_judgment = mdl_metabolic_judge.judge_autopsy_rule_batch(
+            active_rules=active_dicts,
+            pruned_rules=pruned_dicts,
+            prevented_credited=credited_count,
+            tokens_pruned=report.tokens_pruned,
+            prompt_tokens_used=report.prompt_tokens_used,
+        )
         return {
             "active_rules": active_dicts, "verified_rules": verified_dicts,
             "pruned_rules": pruned_dicts, "evaluation": report.to_dict(),
@@ -824,6 +840,7 @@ class FailureAutopsyEngine:
             "prompt_block": format_avoidance_rules_block(active_dicts),
             "ledger_evidence": ledger_evidence,
             "ast_call_edges": list(ledger_evidence.get("ast_edges") or ()),
+            "mdl_judgment": mdl_judgment,
         }
 
 
