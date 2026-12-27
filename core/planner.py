@@ -14,6 +14,7 @@ import uuid
 from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from core.cognition import plan_fanout_executor
+from core.cognition.code_world_model import simulate_goal_plan_execution, simulate_plan
 from core.cognition.counterfactual_simulator import simulate_edit_impact
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -349,6 +350,25 @@ class GoalPlannerEngine:
             self._emit_plan_update(plan, event_note=f"simulate_edit:{target_file}", extra={"edit_risk": report})
         return {"ok": True, **report}
 
+    def evaluate_plan(
+        self,
+        plan_id: str = "",
+        *,
+        initial_state: Mapping[str, Any] | None = None,
+        candidate_plans: Mapping[str, Sequence[Any]] | Sequence[Sequence[Any]] | None = None,
+        invariants: Sequence[Any] | Mapping[str, Any] | None = None,
+        max_parallel: int = 3,
+    ) -> dict[str, Any]:
+        """Run programmatic Code World Model simulation on a GoalPlan DAG or explicit candidate plans."""
+        if initial_state is not None and candidate_plans is not None:
+            return simulate_plan(initial_state, candidate_plans, invariants=invariants)
+        plan = self._plans.get(str(plan_id or "").strip())
+        if plan is None:
+            return {"ok": False, "error": f"Unknown plan: {plan_id}"}
+        report = simulate_goal_plan_execution(plan.to_dict(), max_parallel=max(1, int(max_parallel)))
+        self._emit_plan_update(plan, event_note="simulate_plan", extra={"plan_simulation": report})
+        return report
+
     async def create_plan(
         self,
         goal: str,
@@ -541,6 +561,7 @@ class GoalPlannerEngine:
         eff_max_parallel = max(1, int(max_parallel))
         active_bg = belief_graph or self._get_belief_graph()
         belief_topic = f"goal_plan:{plan.id}"
+        plan_simulation = self.evaluate_plan(plan.id, max_parallel=eff_max_parallel)
         plan.status = "running"
         plan.updated_at = time.time()
         self._persist()
@@ -704,6 +725,7 @@ class GoalPlannerEngine:
                 "belief_ranking": belief_ranking,
                 "belief_summary": belief_summary,
                 "pruned_ids": pruned_ids_all,
+                "plan_simulation": plan_simulation,
             },
         )
         return {
@@ -715,6 +737,7 @@ class GoalPlannerEngine:
             "belief_ranking": belief_ranking,
             "belief_summary": belief_summary,
             "pruned_ids": pruned_ids_all,
+            "plan_simulation": plan_simulation,
         }
 
 
@@ -790,11 +813,19 @@ def register_planner_tools(registry: ToolRegistry, engine: GoalPlannerEngine | N
                 plan_id=pid,
             )
             return ToolResult(ok=True, output=json.dumps(res, ensure_ascii=False), summary=str(res.get("summary") or "")[:240])
+        if action == "simulate_plan":
+            init_state = args.get("initial_state")
+            candidates = args.get("candidate_plans")
+            if isinstance(init_state, Mapping) and isinstance(candidates, (Mapping, list)):
+                res = eng.evaluate_plan(initial_state=init_state, candidate_plans=candidates)
+            else:
+                res = eng.evaluate_plan(pid, max_parallel=int(args.get("max_parallel") or 3))
+            return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=False), summary=str(res.get("summary") or res.get("error") or "")[:240])
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unknown action: {action}"}), summary="invalid action")
 
     def _manage_tier(args: dict[str, Any]) -> ToolTier:
         act = str((args or {}).get("action") or "list").strip().lower()
-        return ToolTier.READ_ONLY if act in ("list", "get", "simulate_edit") else ToolTier.SAFE_WRITE
+        return ToolTier.READ_ONLY if act in ("list", "get", "simulate_edit", "simulate_plan") else ToolTier.SAFE_WRITE
 
     registry.register(
         ToolSpec(
@@ -824,11 +855,13 @@ def register_planner_tools(registry: ToolRegistry, engine: GoalPlannerEngine | N
             parameters={
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "get", "execute", "skip", "retry", "complete", "delete", "simulate_edit"]},
+                    "action": {"type": "string", "enum": ["list", "get", "execute", "skip", "retry", "complete", "delete", "simulate_edit", "simulate_plan"]},
                     "plan_id": {"type": "string", "description": "Goal plan ID."},
                     "task_id": {"type": "string", "description": "Task ID (for skip/retry/complete)."},
                     "target_file": {"type": "string", "description": "Relative or absolute path of the Python file to simulate editing."},
                     "proposed_source": {"type": "string", "description": "Proposed replacement source code for counterfactual AST blast-radius simulation."},
+                    "initial_state": {"type": "object", "description": "Optional initial state dict for declarative simulate_plan."},
+                    "candidate_plans": {"type": "object", "description": "Optional mapping of plan names to declarative step lists for simulate_plan."},
                     "workspace_path": {"type": "string", "description": "Optional repository root override for simulate_edit."},
                     "max_parallel": {"type": "integer", "description": "Max concurrent DAG tasks (default 3)."},
                     "prune_disproven": {"type": "boolean", "description": "Skip tasks already disproven in BeliefGraph (default true)."},
