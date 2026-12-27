@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from core.synapses import skill_evolution_sibling
+from core.synapses.skills_user_twin_synapse import promote_skill_to_shortcut
 from core.tools import skill_compiler_hook
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -1259,13 +1260,18 @@ class SkillManager:
 
     def register_skill_tools(
         self, registry: ToolRegistry, *, new_skills: Sequence[Mapping[str, Any]] | None = None,
-        evolver: Any = None, workspace_root: Path | None = None, _already_registered: bool = False,
+        evolver: Any = None, workspace_root: Path | None = None, twin: Any = None,
+        _already_registered: bool = False,
     ) -> list[dict[str, Any]]:
         """Register skill tools and verify newly added skill entries via the lab bench hook."""
         if not _already_registered:
-            return register_skill_tools(registry, skill_manager=self, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root)
+            return register_skill_tools(registry, skill_manager=self, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root, twin=twin)
         reports = [skill_compiler_hook.verify_synthesized_skill(e, evolver=evolver, workspace_root=workspace_root) for e in (new_skills or ())]
         self.last_verification_reports = reports
+        self.last_promoted_shortcuts = [
+            promote_skill_to_shortcut(e, twin=twin, skill_manager=self, tool_registry=registry)
+            for e in (new_skills or ())
+        ]
         return reports
 
 
@@ -1506,7 +1512,7 @@ def _resolve_skill_manage_tier(args: dict[str, Any]) -> ToolTier:
 def register_skill_tools(
     registry: ToolRegistry, *, skill_manager: SkillManager | None = None,
     new_skills: Sequence[Mapping[str, Any]] | None = None,
-    evolver: Any = None, workspace_root: Path | None = None,
+    evolver: Any = None, workspace_root: Path | None = None, twin: Any = None,
 ) -> list[dict[str, Any]]:
     """Register unified `skill_manage` tool plus hidden backward-compatible legacy skill tool aliases."""
     if registry is None:
@@ -1621,5 +1627,5 @@ def register_skill_tools(
     )
     mgr = skill_manager if isinstance(skill_manager, SkillManager) else SkillManager()
     return mgr.register_skill_tools(
-        registry, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root, _already_registered=True,
+        registry, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root, twin=twin, _already_registered=True,
     )

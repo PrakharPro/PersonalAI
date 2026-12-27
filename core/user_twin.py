@@ -18,6 +18,7 @@ import uuid
 
 from core.bus import Event, Priority
 from core.security.user_twin_safety_sibling import is_sycophantic_or_unsafe_rule
+from core.synapses.skills_user_twin_synapse import promote_skill_to_shortcut
 from core.synapses.user_twin_tool_forge_synapse import UserTwinToolForgeSynapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -921,8 +922,23 @@ class UserTwinEngine:
                 "stats": dict(self._stats),
             }
 
+    def register_user_twin_tools(
+        self,
+        registry: ToolRegistry,
+        *,
+        skills: Sequence[Mapping[str, Any]] | None = None,
+        skill_manager: Any = None,
+    ) -> None:
+        register_user_twin_tools(registry, self, skills=skills, skill_manager=skill_manager)
 
-def register_user_twin_tools(registry: ToolRegistry, twin: UserTwinEngine) -> None:
+
+def register_user_twin_tools(
+    registry: ToolRegistry,
+    twin: UserTwinEngine,
+    *,
+    skills: Sequence[Mapping[str, Any]] | None = None,
+    skill_manager: Any = None,
+) -> None:
     """Register Counterfactual User Twin inspection and rule management tools."""
 
     async def _twin_status(_args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
@@ -988,3 +1004,10 @@ def register_user_twin_tools(registry: ToolRegistry, twin: UserTwinEngine) -> No
             handler=_twin_manage,
         )
     )
+    candidates = skills
+    if candidates is None and skill_manager is not None and hasattr(skill_manager, "list_skills"):
+        candidates = skill_manager.list_skills()
+    twin.last_shortcut_promotions = [
+        promote_skill_to_shortcut(sk, twin=twin, skill_manager=skill_manager, tool_registry=registry)
+        for sk in (candidates or ())
+    ]
