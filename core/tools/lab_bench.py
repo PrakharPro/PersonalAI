@@ -15,7 +15,7 @@ from typing import Any, Final
 from core.cognition import pareto_evolver
 from core.instruments import claim_verifier_instrument
 from core.synapses import venv_lab_bench_synapse
-from core.tools import lab_bench_call_graph_hook, venv_ast_signature_hook
+from core.tools import lab_bench_call_graph_hook, venv_ast_signature_hook, venv_redacted_sense as redacted_sense
 from core.tools.workspace import is_reparse_or_junction
 
 _CODE_GEN_MODES: Final[frozenset[str]] = frozenset({"code_gen", "codegen", "claim_verify"})
@@ -419,4 +419,4 @@ def run_lab_experiment(
     if generated_code is not None and "generated_code" not in res:
         res["generated_code"] = generated_code
     res["duration_ms"], res["timeout_s"] = int((time.monotonic() - t0) * 1000), eff_timeout
-    return redact_secrets(res)
+    return redacted_sense.scan_and_redact(redact_secrets(res))
