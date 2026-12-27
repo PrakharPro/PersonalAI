@@ -144,6 +144,12 @@ def unregister_snapshot_hook(callback: Callable[[FullscreenSnapshot], Any]) -> N
             pass
 
 
+def get_last_snapshot() -> FullscreenSnapshot | None:
+    """Return the most recently captured FullscreenSnapshot without polling Win32."""
+    with _SNAPSHOT_HOOKS_LOCK:
+        return _LAST_SNAPSHOT
+
+
 def _notify_snapshot_hooks(snapshot: FullscreenSnapshot) -> None:
     with _SNAPSHOT_HOOKS_LOCK:
         global _LAST_SNAPSHOT

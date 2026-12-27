@@ -70,10 +70,28 @@ def partition_dependency_waves(
     *,
     completed_ids: AbstractSet[str] | None = None,
     allow_unknown_deps: bool = False,
+    respect_window_state: bool = False,
+    window_snapshot: Any = None,
+    register_window_hook: bool = True,
 ) -> list[list[Any]]:
     """Partition ``steps`` into ordered topological waves preserving input order within each wave."""
+    synapse = None
+    if register_window_hook:
+        from core.synapses import win32_window_plan_fanout_synapse
+
+        synapse = win32_window_plan_fanout_synapse.register_snapshot_hook()
+    elif respect_window_state or window_snapshot is not None:
+        from core.synapses import win32_window_plan_fanout_synapse
+
+        synapse = win32_window_plan_fanout_synapse.get_active_synapse()
+
     if not steps:
         return []
+
+    if (respect_window_state or window_snapshot is not None) and synapse is not None:
+        steps = synapse.filter_steps_for_current_window(steps, snapshot=window_snapshot)
+        if not steps:
+            return []
 
     metas: list[tuple[str, str, tuple[str, ...]]] = []
     known_ids: set[str] = set()
