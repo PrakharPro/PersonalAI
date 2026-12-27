@@ -27,7 +27,7 @@ import httpx
 
 from core import rem_recall_surface
 from core.memory_eviction_hook import invalidate_on_recall
-from core.cognition import failure_autopsy, rem_claim_guard_synapse, replay_arena
+from core.cognition import brain_claim_guard, failure_autopsy, rem_claim_guard_synapse, replay_arena
 from core.rag import live_cache_hook, live_recall_hook
 from core.synapses import brain_cognition_recall_synapse
 from core.personalities import (
@@ -5807,6 +5807,30 @@ class HybridBrain:
                     logger.warning("brain_cognition_recall_synapse verification failed: %s", exc, exc_info=True)
                     if parsed["bubble"] and "[verification unavailable]" not in parsed["bubble"]:
                         parsed["bubble"] = f"{parsed['bubble']}\n\n[verification unavailable]"
+                try:
+                    guard_res = brain_claim_guard.verify_and_annotate_reply(
+                        parsed["bubble"],
+                        problem=user_text,
+                        context=ctx,
+                        brain=self,
+                        thread_id=eff_tid,
+                        task_kind="coding" if eff_mode == "tutor" else "",
+                    )
+                    if guard_res.checked:
+                        self.stats["brain_claim_guard_runs"] = int(self.stats.get("brain_claim_guard_runs", 0)) + 1
+                    if guard_res.falsified_count:
+                        self.stats["brain_claim_guard_falsified"] = (
+                            int(self.stats.get("brain_claim_guard_falsified", 0)) + guard_res.falsified_count
+                        )
+                    if guard_res.belief_rows_recorded:
+                        self.stats["brain_claim_guard_belief_rows"] = (
+                            int(self.stats.get("brain_claim_guard_belief_rows", 0)) + guard_res.belief_rows_recorded
+                        )
+                    if guard_res.mutated and guard_res.reply:
+                        parsed["bubble"] = guard_res.reply
+                except Exception as exc:
+                    self.stats["brain_claim_guard_failures"] = int(self.stats.get("brain_claim_guard_failures", 0)) + 1
+                    logger.warning("brain_claim_guard verification failed: %s", exc, exc_info=True)
                 if parsed["bubble"] and include_history:
                     self._append_history_pair(str(user_text).strip(), parsed["bubble"], parsed.get("subvocal", ""), thread_id=eff_tid, speaker_label=cur_speaker)
                     self._turn_counts[eff_tid] = self._turn_counts.get(eff_tid, 0) + 1
