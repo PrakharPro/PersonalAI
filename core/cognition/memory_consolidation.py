@@ -272,3 +272,32 @@ def consolidate_and_supersede(
         belief_db_path=belief_db_path,
         belief_topic=belief_topic,
     )
+
+
+def supersede_stale_claims(
+    records: Sequence[Mapping[str, Any]],
+    *,
+    workspace_root: Path | str | None = None,
+    similarity_threshold: float = 0.55,
+    now: datetime | None = None,
+    belief_graph: Any = None,
+    belief_db_path: Path | str | None = None,
+    belief_topic: str = "",
+) -> dict[str, Any]:
+    """Run REM stale-claim and contradiction superseding, returning active/superseded sets."""
+    res = consolidate_and_supersede(
+        records,
+        workspace_root=workspace_root,
+        similarity_threshold=similarity_threshold,
+        include_superseded=True,
+        now=now,
+        belief_graph=belief_graph,
+        belief_db_path=belief_db_path,
+        belief_topic=belief_topic,
+    )
+    superseded = list(res.get("superseded") or ())
+    return {
+        **res,
+        "superseded_ids": [r.get("id") for r in superseded if r.get("id") is not None],
+        "superseded_count": len(superseded),
+    }

@@ -12,7 +12,8 @@ from typing import Any
 import uuid
 
 from core.bus import Event, Priority
-from core.cognition import claim_verifier
+from core.cognition import claim_verifier, memory_consolidation
+from core.synapses import council_rem_consolidation_sibling
 from core.synapses.council_belief_synapse import CouncilBeliefSynapse, register_council_belief_tools
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -355,6 +356,84 @@ class CouncilEngine:
 
     def list_deliberations(self, limit: int = 20) -> list[dict[str, Any]]:
         return list(reversed(self._history[-max(1, int(limit)) :]))
+
+    def decide(
+        self,
+        verdict: Mapping[str, Any],
+        *,
+        workspace_root: Path | str | None = None,
+        bus: Any = None,
+        belief_graph: Any = None,
+        belief_db_path: Path | str | None = None,
+        memory_store: Any = None,
+        record_history: bool = True,
+    ) -> dict[str, Any]:
+        """Finalize a council verdict, consolidate claims via REM, and record history."""
+        result = dict(verdict)
+        if not result.get("verdict"):
+            if bool(result.get("claim_gated")):
+                result["verdict"] = "gated"
+            else:
+                try:
+                    score = int(result.get("agreement_score", 70))
+                except (TypeError, ValueError):
+                    score = 70
+                result["verdict"] = "approved" if score >= 70 else ("caution" if score >= 45 else "contested")
+        eff_bus = bus if bus is not None else self._bus
+        rem = council_rem_consolidation_sibling.consolidate_council_claims(
+            result,
+            prior_history=self._history,
+            workspace_root=workspace_root,
+            belief_graph=belief_graph,
+            belief_db_path=belief_db_path,
+            bus=eff_bus,
+            memory_store=memory_store,
+        )
+        causal_edges = list(rem.get("causal_edges") or ())
+        active_records = list(rem.get("active") or rem.get("active_claims") or ())
+        superseded_records = list(rem.get("superseded") or rem.get("superseded_claims") or ())
+        rem_summary = dict(rem.get("rem_summary") or {})
+        stale_supersession: dict[str, Any] | None = None
+        if superseded_records:
+            sup_direct = memory_consolidation.supersede_stale_claims(
+                superseded_records,
+                workspace_root=workspace_root,
+                belief_graph=belief_graph,
+                belief_db_path=belief_db_path,
+                belief_topic=str(rem.get("topic") or ""),
+            )
+            stale_supersession = {
+                "superseded_count": int(sup_direct.get("superseded_count", len(superseded_records))),
+                "superseded_ids": list(sup_direct.get("superseded_ids") or ()),
+                "stats": dict(sup_direct.get("stats") or {}),
+            }
+        result["rem_consolidation"] = {
+            **rem,
+            "causal_edges": causal_edges,
+            "active": active_records,
+            "superseded": superseded_records,
+            "rem_summary": rem_summary,
+            "stale_claim_supersession": stale_supersession,
+        }
+        result["causal_rem_edges"] = causal_edges
+        self._emit(
+            eff_bus,
+            "council.rem.consolidated",
+            {
+                "id": result.get("id"),
+                "verdict": result.get("verdict"),
+                "topic": rem.get("topic"),
+                "causal_edges": causal_edges,
+                "superseded_ids": list(rem.get("superseded_ids") or ()),
+                "rem_summary": rem_summary,
+                "belief_updates_count": len(rem.get("belief_updates") or ()),
+            },
+            priority=Priority.NORMAL,
+        )
+        if record_history:
+            self._history.append({k: v for k, v in result.items() if k != "html_report"})
+            self._history = self._history[-40:]
+        return result
 
     @staticmethod
     def _emit(bus: Any, topic: str, payload: dict[str, Any], priority: Priority = Priority.NORMAL) -> None:
@@ -739,9 +818,16 @@ class CouncilEngine:
                 workspace_root=verify_root,
                 bus=eff_bus,
             )
-        self._history.append({k: v for k, v in result.items() if k != "html_report"})
-        self._history = self._history[-40:]
-        self._emit(eff_bus, "council.finished", {k: v for k, v in result.items() if k != "html_report"}, priority=Priority.HIGH)
+        result = self.decide(
+            result,
+            workspace_root=verify_root,
+            bus=eff_bus,
+            belief_graph=(eff_syn._belief_graph if eff_syn is not None and record_beliefs else None),
+            record_history=True,
+        )
+        finished_payload = {k: v for k, v in result.items() if k != "html_report"}
+        finished_payload["causal_edges"] = list(result.get("causal_rem_edges") or ())
+        self._emit(eff_bus, "council.finished", finished_payload, priority=Priority.HIGH)
         return result
 
     def stress_test_proposal(
@@ -959,8 +1045,12 @@ class CouncilEngine:
         }
         if belief_gov is not None:
             result["belief_governance"] = belief_gov
-        self._history.append(result)
-        self._history = self._history[-40:]
+        result = self.decide(
+            result,
+            workspace_root=root_path,
+            bus=eff_bus,
+            record_history=True,
+        )
         self._emit(eff_bus, "council.counter_argument.checked", result, priority=Priority.LOW)
         return result
 
