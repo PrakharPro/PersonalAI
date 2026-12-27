@@ -16,6 +16,7 @@ import threading
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
+from core.cognition import rem_failure_consolidation_synapse
 from core.rag import rem_recall_synapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -194,6 +195,8 @@ class TemporalRecallEngine:
         *,
         bus: Any = None,
         workspace_root: Path | str | None = None,
+        memory_store: Any = None,
+        autopsy_engine: Any = None,
     ) -> None:
         if db_path is None or isinstance(db_path, bool) or not isinstance(db_path, (str, Path)):
             raise ValueError("db_path must be a non-empty path or ':memory:'.")
@@ -203,6 +206,9 @@ class TemporalRecallEngine:
         cleaned_db_path = raw_db_path.strip()
         self.db_path: Path | str = ":memory:" if cleaned_db_path == ":memory:" else Path(cleaned_db_path)
         self.workspace_root: Path | None = Path(workspace_root) if workspace_root is not None else Path.cwd()
+        self._memory_store: Any = memory_store
+        self._autopsy_engine: Any = autopsy_engine
+        self._last_avoidance_report: dict[str, Any] = {}
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._bus: Any = None
@@ -634,17 +640,75 @@ class TemporalRecallEngine:
                 ),
                 reverse=True,
             )
-            return ranked[:eff_limit]
-        ranked = sorted(
-            candidates,
-            key=lambda item: (
-                float(item.get("score") or 0.0),
-                str(item.get("created_at") or ""),
-                int(item.get("id") or 0),
-            ),
-            reverse=True,
-        )
-        return ranked[:eff_limit]
+            final_results = ranked[:eff_limit]
+        else:
+            ranked = sorted(
+                candidates,
+                key=lambda item: (
+                    float(item.get("score") or 0.0),
+                    str(item.get("created_at") or ""),
+                    int(item.get("id") or 0),
+                ),
+                reverse=True,
+            )
+            final_results = ranked[:eff_limit]
+        prev_loops = list(self._last_avoidance_report.get("persisted_loops") or ())
+        prev_markers = list(self._last_avoidance_report.get("markers") or ())
+        try:
+            report = dict(
+                rem_failure_consolidation_synapse.persist_avoidance_to_episodic(
+                    query=raw_q,
+                    recall_results=final_results,
+                    autopsy_engine=self._autopsy_engine,
+                    memory_store=self._memory_store,
+                    now=now_dt,
+                )
+            )
+            report["ok"] = True
+            self._last_avoidance_report = report
+            surfaced_rules = report.get("surfaced_rules") or ()
+        except Exception as exc:
+            err_msg = f"{type(exc).__name__}: {exc}"
+            logger.warning("REM failure consolidation persist hook failed: %s", exc)
+            self._last_avoidance_report = {
+                "ok": False,
+                "error": err_msg,
+                "persisted_count": len(prev_loops),
+                "persisted_loops": prev_loops,
+                "surfaced_rules": [],
+                "markers": prev_markers,
+                "checked_rules": 0,
+            }
+            fallback_meta = {
+                "error": err_msg,
+                "persisted_loops": prev_loops,
+                "markers": prev_markers,
+            }
+            return [
+                {**item, "rem_avoidance_fallback": fallback_meta}
+                for item in final_results
+            ]
+        if surfaced_rules:
+            try:
+                final_results = rem_failure_consolidation_synapse.merge_surfaced_avoidance(
+                    final_results, surfaced_rules, limit=eff_limit
+                )
+            except Exception as exc:
+                err_msg = f"{type(exc).__name__}: {exc}"
+                logger.warning("REM failure consolidation merge hook failed: %s", exc)
+                self._last_avoidance_report["ok"] = False
+                self._last_avoidance_report["error"] = err_msg
+                fallback_meta = {
+                    "error": err_msg,
+                    "persisted_loops": list(report.get("persisted_loops") or ()),
+                    "markers": list(report.get("markers") or ()),
+                }
+                combined = [dict(r) for r in surfaced_rules] + [dict(r) for r in final_results]
+                final_results = [
+                    {**item, "rem_avoidance_fallback": fallback_meta}
+                    for item in combined[:eff_limit]
+                ]
+        return final_results
 
     def search(
         self,
