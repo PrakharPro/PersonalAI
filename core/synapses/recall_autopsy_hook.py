@@ -76,6 +76,8 @@ def _query_recall_engine(
     """Query a recall engine via query_context, retrieve_context, or search."""
     if callable(getattr(engine, "query_context", None)):
         raw = engine.query_context(query, limit=limit, since_hours=since_hours)
+    elif callable(getattr(engine, "recall", None)):
+        raw = engine.recall(query, limit=limit, since_hours=since_hours, consolidate=True)
     elif callable(getattr(engine, "retrieve", None)):
         raw = engine.retrieve(query, limit=limit, since_hours=since_hours, consolidate=True)
     elif callable(getattr(engine, "retrieve_context", None)):
@@ -148,7 +150,7 @@ def attach_recall_to_autopsy(
     snap_ids = ",".join(str(s["snapshot_id"]) for s in snapshots)
     trace_src = f"{sig_id}|{query}|{snap_ids}"
     trace_id = hashlib.sha1(trace_src.encode("utf-8", errors="replace")).hexdigest()[:12]
-    return {
+    trace: dict[str, Any] = {
         "trace_id": trace_id,
         "signature_id": sig_id,
         "query": query,
@@ -157,3 +159,7 @@ def attach_recall_to_autopsy(
         "snapshots": snapshots,
         "status": status,
     }
+    inv_report = getattr(engine, "_last_invalidation_report", None)
+    if isinstance(inv_report, Mapping) and "reason" in inv_report:
+        trace["invalidation_reason"] = str(inv_report.get("reason") or "")
+    return trace
