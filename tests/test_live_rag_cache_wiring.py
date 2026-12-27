@@ -187,3 +187,108 @@ def test_hybrid_brain_invalidate_context_cache_returns_int_count(tmp_path: Path)
     assert not brain.context_cache.lookup("mem one", scope="memory", index_version=1).hit
     assert not brain.context_cache.lookup("ws a one", scope="workspace", workspace_path=ws_a, index_version=1).hit
     assert brain.context_cache.lookup("ws b one", scope="workspace", workspace_path=ws_b, index_version=1).hit
+
+
+class _FakeRagIndexer:
+    def __init__(self, chunks: list[dict[str, Any]]) -> None:
+        self.chunks = list(chunks)
+        self.calls: list[tuple[str, str, str | None, int]] = []
+        self._vec_cache_version = 1
+
+    def search(
+        self,
+        query: str,
+        *,
+        scope: str = "workspace",
+        workspace_path: str | None = None,
+        top_k: int = 5,
+    ) -> list[dict[str, Any]]:
+        self.calls.append((query, scope, workspace_path, top_k))
+        return [dict(c) for c in self.chunks[:top_k]]
+
+
+def test_respond_retrieves_live_rag_context_and_hits_cache_on_repeat(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    brain = _make_brain()
+    indexer = _FakeRagIndexer([{"path": "core/demo.py", "snippet": "def compute(): return 42"}])
+    brain._rag_indexer = indexer  # type: ignore[attr-defined]
+    captured_contexts: list[tuple[str, ...]] = []
+
+    orig_build_messages = brain.build_messages
+
+    def _spy_build_messages(user_text: str, *, context: Any = None, **kwargs: Any) -> Any:
+        if context is not None:
+            captured_contexts.append(tuple(context.retrieved_memories))
+        return orig_build_messages(user_text, context=context, **kwargs)
+
+    async def _fake_call_cloud_full(*_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+        return (
+            "gemini",
+            "fake-model",
+            '{"mood":"chill","bubble":"got it","follow_up_mode":"none"}',
+            "",
+            "",
+            10,
+            5,
+            0,
+        )
+
+    monkeypatch.setattr(brain, "build_messages", _spy_build_messages)
+    monkeypatch.setattr(brain, "_ordered_cloud_providers", lambda: ["gemini"])
+    monkeypatch.setattr(brain, "_call_cloud_full", _fake_call_cloud_full)
+
+    # Turn 1: cache miss -> indexer.search called once and chunk merged into context.
+    r1 = asyncio.run(brain.respond("how does compute work?", context=BrainContext()))
+    assert r1.bubble == "got it"
+    assert len(indexer.calls) == 1
+    assert brain.stats["rag_cache_live_lookups"] == 1
+    assert brain.stats["rag_cache_live_misses"] == 1
+    assert any("[rag:workspace] core/demo.py" in line for line in captured_contexts[0])
+
+    # Turn 2: identical query -> cache hit, indexer.search NOT called again.
+    r2 = asyncio.run(brain.respond("how does compute work?", context=BrainContext()))
+    assert r2.bubble == "got it"
+    assert len(indexer.calls) == 1
+    assert brain.stats["rag_cache_live_lookups"] == 2
+    assert brain.stats["rag_cache_live_hits"] == 1
+    assert brain.stats["rag_cache_exact_hits"] == 1
+
+    # Turn 3: refresh cue invalidates cache and forces fresh retrieval.
+    r3 = asyncio.run(brain.respond("Please refresh the codebase cache", context=BrainContext()))
+    assert r3.bubble == "got it"
+    assert len(indexer.calls) == 2
+
+
+def test_live_rag_retrieval_skips_privacy_isolated_and_non_user_turns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+
+    brain = _make_brain()
+    indexer = _FakeRagIndexer([{"path": "secret.py", "snippet": "internal"}])
+    brain._rag_indexer = indexer  # type: ignore[attr-defined]
+
+    async def _fake_call_cloud_full(*_args: Any, **_kwargs: Any) -> tuple[Any, ...]:
+        return (
+            "gemini",
+            "fake-model",
+            '{"mood":"chill","bubble":"ok","follow_up_mode":"none"}',
+            "",
+            "",
+            5,
+            2,
+            0,
+        )
+
+    monkeypatch.setattr(brain, "_ordered_cloud_providers", lambda: ["gemini"])
+    monkeypatch.setattr(brain, "_call_cloud_full", _fake_call_cloud_full)
+
+    asyncio.run(brain.respond("hello", context=BrainContext(privacy_mode=True)))
+    asyncio.run(brain.respond("hello", context=BrainContext(isolate_from_kiri_persona=True)))
+    asyncio.run(brain.respond("hello", context=BrainContext(), is_user_reply=False))
+
+    assert len(indexer.calls) == 0
+    assert brain.stats.get("rag_cache_live_lookups", 0) == 0

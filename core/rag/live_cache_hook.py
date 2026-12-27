@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
-from collections.abc import MutableMapping
+from collections.abc import Mapping, MutableMapping, Sequence
 import logging
 from pathlib import Path
 import re
+import time
 from typing import Any
 from weakref import WeakKeyDictionary
 
@@ -131,3 +132,126 @@ def invalidate_on_chat_recall(
                 int(stats.get("rag_cache_live_invalidations", 0)) + removed
             )
     return removed
+
+
+_WS_RE = re.compile(r"\s+")
+
+
+def _bump_stat(brain: Any, key: str, delta: int = 1) -> None:
+    stats = getattr(brain, "stats", None)
+    if delta and isinstance(stats, MutableMapping):
+        stats[key] = int(stats.get(key, 0)) + delta
+
+
+def _format_rag_chunk_line(chunk: Mapping[str, Any], *, scope: str, max_len: int = 220) -> str:
+    path = str(chunk.get("path") or chunk.get("file") or "").strip()
+    snippet = _WS_RE.sub(" ", str(chunk.get("snippet") or chunk.get("text") or "").strip())
+    if not path and not snippet:
+        return ""
+    body = f"{path} — {snippet}" if (path and snippet) else (snippet or path)
+    line = f"[rag:{scope}] {body}"
+    cap = max(24, int(max_len))
+    return line if len(line) <= cap else line[: cap - 3].rstrip() + "..."
+
+
+def merge_rag_context_lines(
+    existing: Sequence[str],
+    additions: Sequence[str],
+    *,
+    max_items: int = 8,
+) -> tuple[str, ...]:
+    """Append unique RAG context lines while preserving existing retrieved memories."""
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in existing or ():
+        txt = str(raw or "").strip()
+        if txt:
+            out.append(txt)
+            seen.add(_WS_RE.sub(" ", txt).casefold())
+    cap = max(0, int(max_items))
+    for raw in additions or ():
+        if len(out) >= cap:
+            break
+        txt = str(raw or "").strip()
+        norm = _WS_RE.sub(" ", txt).casefold()
+        if txt and norm not in seen:
+            seen.add(norm)
+            out.append(txt)
+    return tuple(out)
+
+
+async def retrieve_live_chat_context(
+    brain: Any,
+    *,
+    context: Any = None,
+    user_text: str = "",
+    is_user_reply: bool = True,
+    privacy_mode: bool = False,
+    isolated: bool = False,
+    indexer: Any = None,
+    top_k: int = 4,
+) -> dict[str, Any]:
+    """Retrieve live RAG context via ``brain.retrieve_context()`` during chat turns."""
+    started = time.perf_counter()
+    clean_query = str(user_text or "").strip()
+    if brain is None or not is_user_reply or privacy_mode or isolated or not clean_query:
+        return {"lines": (), "hit": False, "hit_type": "skipped", "scope": "", "chunks": [], "latency_ms": 0.0}
+
+    eff_indexer = next(
+        (
+            cand
+            for cand in (
+                indexer,
+                getattr(context, "rag_indexer", None),
+                getattr(brain, "_rag_indexer", None),
+                getattr(brain, "rag_indexer", None),
+                getattr(brain, "indexer", None),
+            )
+            if cand is not None and callable(getattr(cand, "search", None))
+        ),
+        None,
+    )
+    retrieve_fn = getattr(brain, "retrieve_context", None)
+    if eff_indexer is None or not callable(retrieve_fn):
+        return {"lines": (), "hit": False, "hit_type": "unavailable", "scope": "", "chunks": [], "latency_ms": 0.0}
+
+    ref_scopes = _extract_ref_scopes(getattr(context, "context_refs", ()))
+    eff_scope = ref_scopes[0] if ref_scopes else "workspace"
+    raw_ws = getattr(context, "workspace_path", "")
+    eff_ws = (str(raw_ws).strip() if raw_ws is not None else "") or None
+
+    try:
+        chunks, lookup_res = await retrieve_fn(
+            clean_query,
+            indexer=eff_indexer,
+            scope=eff_scope,
+            workspace_path=eff_ws,
+            top_k=max(1, int(top_k)),
+        )
+    except Exception:
+        logger.debug("retrieve_live_chat_context failed during brain.retrieve_context()", exc_info=True)
+        elapsed_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 4)
+        return {"lines": (), "hit": False, "hit_type": "error", "scope": eff_scope, "chunks": [], "latency_ms": elapsed_ms}
+
+    lines: list[str] = []
+    seen_lines: set[str] = set()
+    for chunk in chunks or ():
+        if isinstance(chunk, Mapping):
+            line = _format_rag_chunk_line(chunk, scope=eff_scope)
+            if line and (key := line.casefold()) not in seen_lines:
+                seen_lines.add(key)
+                lines.append(line)
+
+    hit = bool(getattr(lookup_res, "hit", False))
+    hit_type = str(getattr(lookup_res, "hit_type", "miss") or "miss")
+    _bump_stat(brain, "rag_cache_live_lookups", 1)
+    _bump_stat(brain, "rag_cache_live_hits" if hit else "rag_cache_live_misses", 1)
+    elapsed_ms = round(max(0.0, (time.perf_counter() - started) * 1000.0), 4)
+    return {
+        "lines": tuple(lines),
+        "hit": hit,
+        "hit_type": hit_type,
+        "scope": eff_scope,
+        "chunks": list(chunks or ()),
+        "latency_ms": elapsed_ms,
+    }

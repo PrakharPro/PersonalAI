@@ -11,9 +11,11 @@ import re
 from typing import Any
 
 from core.bus import Event, Priority
-from core.security import arena_local_redact_sense
+from core.security import arena_local_redact_sense, arena_secret_redactor
+from core.security.arena_autopsy_bridge import ArenaAutopsyBridge, ArenaAutopsyFeedback
 
 logger = logging.getLogger("desktop_friend.arena_failure_isolation_hook")
+_DEFAULT_AUTOPSY_BRIDGE = ArenaAutopsyBridge()
 
 _WS_RE = re.compile(r"\s+")
 _HEX_RE = re.compile(r"\b0x[0-9a-fA-F]{4,}\b")
@@ -118,6 +120,7 @@ class ArenaIsolationReceipt:
     isolated: bool
     newly_isolated: bool
     rule: dict[str, Any] | None
+    autopsy_feedback: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -125,6 +128,7 @@ class ArenaIsolationReceipt:
             "isolation_key": self.isolation_key, "failure_count": self.failure_count,
             "threshold": self.threshold, "isolated": self.isolated, "newly_isolated": self.newly_isolated,
             "rule": dict(self.rule) if isinstance(self.rule, Mapping) else None,
+            "autopsy_feedback": dict(self.autopsy_feedback) if isinstance(self.autopsy_feedback, Mapping) else None,
         }
 
 
@@ -158,7 +162,7 @@ def build_arena_failure_signature(
     """Build a deterministic, secret-redacted failure signature from an arena breach."""
     eff_kind = str(kind or "code").strip().lower() or "code"
     eff_source = str(breach_source or "verdict_vulnerable").strip().lower() or "verdict_vulnerable"
-    redact = arena_local_redact_sense.strip_secrets
+    redact = lambda val: arena_secret_redactor.redact_text(arena_local_redact_sense.strip_secrets(val))
     safe_target, safe_tb, safe_probe = redact(str(target or "")), redact(str(traceback_text or "")), redact(str(probe_output or ""))
     safe_vulns = [redact(str(v or "")).strip() for v in vulnerabilities if str(v or "").strip()]
     if isinstance(error, BaseException):
@@ -197,6 +201,8 @@ def register_arena_failure(
     traceback_text: str = "",
     bus: Any = None,
     threshold: int | None = None,
+    autopsy_engine: Any = None,
+    autopsy_bridge: ArenaAutopsyBridge | None = None,
 ) -> ArenaIsolationReceipt:
     """Register an arena failure signature with ``ImmuneSystem`` to drive automatic isolation."""
     sig = build_arena_failure_signature(
@@ -205,6 +211,7 @@ def register_arena_failure(
         traceback_text=traceback_text, threshold=threshold,
     )
     fallback_key = sig.code_path or f"sig:{sig.signature_id}"
+    receipt: ArenaIsolationReceipt | None = None
     if immune_system is not None and hasattr(immune_system, "register_arena_failure_signature"):
         try:
             res = immune_system.register_arena_failure_signature(
@@ -214,7 +221,7 @@ def register_arena_failure(
             )
             if isinstance(res, Mapping):
                 rule = res.get("rule")
-                return ArenaIsolationReceipt(
+                receipt = ArenaIsolationReceipt(
                     signature=sig, immune_connected=True,
                     isolation_key=str(res.get("isolation_key") or fallback_key),
                     failure_count=int(res.get("count", 1) or 1),
@@ -225,8 +232,36 @@ def register_arena_failure(
                 )
         except Exception:
             logger.debug("ImmuneSystem.register_arena_failure_signature failed", exc_info=True)
-    receipt = ArenaIsolationReceipt(sig, False, fallback_key, 0, sig.threshold, False, False, None)
-    _emit_event(bus, "arena.failure.signature", receipt.to_dict())
+    if receipt is None:
+        receipt = ArenaIsolationReceipt(sig, False, fallback_key, 0, sig.threshold, False, False, None)
+        _emit_event(bus, "arena.failure.signature", receipt.to_dict())
+    if receipt.isolated:
+        bridge = autopsy_bridge if autopsy_bridge is not None else _DEFAULT_AUTOPSY_BRIDGE
+        try:
+            feedback: ArenaAutopsyFeedback = bridge.redact_and_record_isolation(
+                signature=sig,
+                target=target,
+                error=error,
+                probe_output=probe_output,
+                traceback_text=traceback_text,
+                vulnerabilities=vulnerabilities,
+                isolation_key=receipt.isolation_key,
+                run_id=str(run_id or ""),
+                isolated=True,
+                newly_isolated=receipt.newly_isolated,
+                autopsy_engine=autopsy_engine,
+            )
+            fb_dict = feedback.to_dict()
+            receipt = ArenaIsolationReceipt(
+                signature=receipt.signature, immune_connected=receipt.immune_connected,
+                isolation_key=receipt.isolation_key, failure_count=receipt.failure_count,
+                threshold=receipt.threshold, isolated=receipt.isolated,
+                newly_isolated=receipt.newly_isolated, rule=receipt.rule,
+                autopsy_feedback=fb_dict,
+            )
+            _emit_event(bus, "arena.isolation.autopsy_recorded", fb_dict)
+        except Exception:
+            logger.debug("ArenaAutopsyBridge.redact_and_record_isolation failed", exc_info=True)
     return receipt
 
 
