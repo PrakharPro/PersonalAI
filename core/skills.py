@@ -9,7 +9,7 @@ from typing import Any
 
 from core.synapses import skill_evolution_sibling
 from core.synapses.skills_user_twin_synapse import promote_skill_to_shortcut
-from core.tools import skill_compiler_hook
+from core.tools import skill_compiler_executor
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
@@ -1258,6 +1258,43 @@ class SkillManager:
             )
         return "\n".join(lines)
 
+    def compile(
+        self,
+        slug_or_skill: str | Mapping[str, Any],
+        *,
+        source: str | None = None,
+        test_cases: Sequence[Mapping[str, Any]] | None = None,
+        evolver: Any = None,
+        domain: str | None = None,
+        workspace_root: Path | None = None,
+        persist: bool = False,
+    ) -> dict[str, Any]:
+        """Compile and behaviorally verify a skill by slug or inline mapping."""
+        skill_dir: Path | None = None
+        if isinstance(slug_or_skill, str):
+            skill = self.read_skill(slug_or_skill)
+            if skill is None:
+                raise KeyError(f"Skill not found: {slug_or_skill}")
+            if persist and not skill.get("builtin"):
+                skill_dir = self.root_dir / str(skill["slug"])
+            target: Mapping[str, Any] = skill
+        else:
+            target = slug_or_skill
+            if persist and target.get("slug"):
+                skill_dir = self.root_dir / _slugify(str(target["slug"]))
+        if persist:
+            report = skill_compiler_executor.compile_and_persist_skill(
+                target, skill_dir=skill_dir, source=source, test_cases=test_cases,
+                evolver=evolver, domain=domain, workspace_root=workspace_root,
+            )
+        else:
+            report = skill_compiler_executor.verify_synthesized_skill(
+                target, source=source, test_cases=test_cases,
+                evolver=evolver, domain=domain, workspace_root=workspace_root,
+            )
+        self.last_compile_report = report
+        return report
+
     def register_skill_tools(
         self, registry: ToolRegistry, *, new_skills: Sequence[Mapping[str, Any]] | None = None,
         evolver: Any = None, workspace_root: Path | None = None, twin: Any = None,
@@ -1268,7 +1305,7 @@ class SkillManager:
             return register_skill_tools(registry, skill_manager=self, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root, twin=twin)
         reports: list[dict[str, Any]] = []
         for e in new_skills or ():
-            ver = dict(skill_compiler_hook.verify_synthesized_skill(e, evolver=evolver, workspace_root=workspace_root))
+            ver = dict(skill_compiler_executor.verify_synthesized_skill(e, evolver=evolver, workspace_root=workspace_root))
             promo = promote_skill_to_shortcut(e, twin=twin, skill_manager=self, tool_registry=registry)
             ver["shortcut_promotion"] = promo
             ver["shortcut"] = promo.get("shortcut")
@@ -1332,7 +1369,7 @@ async def _handle_skill_create(args: dict[str, Any], ctx: ToolContext) -> ToolRe
     st = getattr(ctx, "state", None)
     evolver = getattr(st, "prompt_evolver", None) if st is not None else None
     ws_raw = getattr(ctx, "active_workspace_path", None)
-    lab_verification = skill_compiler_hook.verify_synthesized_skill(
+    lab_verification = skill_compiler_executor.verify_synthesized_skill(
         sk, evolver=evolver, workspace_root=Path(ws_raw) if ws_raw else None,
     )
     promoted_auto: dict[str, Any] | None = None
@@ -1497,9 +1534,49 @@ async def _handle_skill_manage(args: dict[str, Any], ctx: ToolContext) -> ToolRe
             output=json.dumps({"ok": True, "skill": updated}, ensure_ascii=False),
             summary=f"updated skill {updated['slug']}",
         )
+    if action == "compile":
+        st = getattr(ctx, "state", None)
+        evolver = getattr(st, "prompt_evolver", None) if st is not None else None
+        ws_raw = getattr(ctx, "active_workspace_path", None)
+        raw_slug = safe_args.get("slug")
+        persist = bool(safe_args.get("persist", False))
+        raw_source = safe_args.get("source") if isinstance(safe_args.get("source"), str) else None
+        raw_cases = safe_args.get("test_cases") if isinstance(safe_args.get("test_cases"), list) else None
+        has_inline = any(
+            safe_args.get(k) is not None
+            for k in ("instructions", "name", "description", "prompt_text", "params")
+        )
+        if isinstance(raw_slug, str) and raw_slug.strip() and not has_inline:
+            compile_target: str | Mapping[str, Any] = raw_slug.strip()
+        elif has_inline:
+            compile_target = {
+                "slug": raw_slug.strip() if isinstance(raw_slug, str) else "",
+                "name": safe_args.get("name") or "",
+                "description": safe_args.get("description") or "",
+                "instructions": safe_args.get("instructions") or safe_args.get("prompt_text") or "",
+                "params": safe_args.get("params") or [],
+            }
+        else:
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": "slug or inline skill payload is required for compile"}),
+                summary="missing target",
+            )
+        try:
+            report = mgr.compile(
+                compile_target, source=raw_source, test_cases=raw_cases,
+                evolver=evolver, workspace_root=Path(ws_raw) if ws_raw else None, persist=persist,
+            )
+        except KeyError as exc:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="not found")
+        return ToolResult(
+            ok=bool(report.get("verified", False)),
+            output=json.dumps(report, ensure_ascii=False),
+            summary=f"compiled {report.get('slug')}: {'verified' if report.get('verified') else 'rejected'}",
+        )
     return ToolResult(
         ok=False,
-        output=json.dumps({"ok": False, "error": f"Unknown action {action!r} (expected list|read|create|edit|delete|validate|shortcuts)."}),
+        output=json.dumps({"ok": False, "error": f"Unknown action {action!r} (expected list|read|create|edit|delete|validate|shortcuts|compile)."}),
         summary="invalid action",
     )
 
@@ -1508,6 +1585,8 @@ def _resolve_skill_manage_tier(args: dict[str, Any]) -> ToolTier:
     safe_args = args if isinstance(args, Mapping) else {}
     action = str(safe_args.get("action") or "list").strip().lower()
     if action in ("list", "read", "validate", "shortcuts"):
+        return ToolTier.READ_ONLY
+    if action == "compile" and not bool(safe_args.get("persist", False)):
         return ToolTier.READ_ONLY
     return ToolTier.SAFE_WRITE
 
@@ -1532,7 +1611,7 @@ def register_skill_tools(
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["list", "read", "create", "edit", "delete", "validate", "shortcuts"],
+                        "enum": ["list", "read", "create", "edit", "delete", "validate", "shortcuts", "compile"],
                         "description": "Operation to perform.",
                     },
                     "slug": {"type": ["string", "null"], "description": "Skill slug (for read/edit/delete/validate)."},
@@ -1555,6 +1634,7 @@ def register_skill_tools(
                         "description": "Reusable {{param}} placeholder names extracted for the workflow.",
                     },
                     "verified_only": {"type": ["boolean", "null"], "description": "Filter action='shortcuts' to verified skills only."},
+                    "persist": {"type": ["boolean", "null"], "description": "When action='compile', write verified scripts/compiled_skill.py."},
                 },
                 "required": ["action"],
             },
