@@ -34,8 +34,27 @@ interface CounterfactualImpactResponse {
   ok: boolean; target_file: string; max_hops: number; risk_score: number; summary: string;
   changed_signatures: string[]; impacted_files: string[]; broken_callsites: CounterfactualCallsite[];
 }
+interface MctsRunItem {
+  gear: string; mode: string; calibrated_confidence: number; branches_evaluated: number;
+  nodes_expanded: number; best_score: number; elapsed_ms: number; ts: number;
+}
+interface MctsProbeResult {
+  ok: boolean; gear: string; mode: string; calibrated_confidence: number; best: unknown;
+  best_score: number; branches_evaluated: number; nodes_expanded: number; elapsed_ms: number;
+}
+interface MctsSearchResponse {
+  ok: boolean; source: string; gear_filter?: string; total_runs: number;
+  gear_counts: Record<string, number>; total_branches_evaluated: number; total_nodes_expanded: number;
+  average_elapsed_ms: number; mean_best_score: number; recent_runs: MctsRunItem[]; probe_result?: MctsProbeResult;
+}
 export interface MindExplorerPanelProps { density?: "comfortable" | "compact"; isCompactStage?: boolean; onClose?: () => void; }
-type MindSubTab = "beliefs" | "blast" | "calibration" | "counterfactual";
+type MindSubTab = "beliefs" | "blast" | "calibration" | "counterfactual" | "mcts";
+
+const GEAR_BADGE: Record<string, string> = {
+  reflex: "bg-emerald-500/15 text-emerald-300 border-emerald-400/35",
+  parallel_live: "bg-sky-500/15 text-sky-300 border-sky-400/35",
+  uct_background: "bg-violet-500/15 text-violet-300 border-violet-400/35",
+};
 
 const STATUS_BADGE: Record<string, string> = {
   supported: "bg-emerald-500/15 text-emerald-300 border-emerald-400/35",
@@ -73,6 +92,13 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
   const [cfLoading, setCfLoading] = useState(false);
   const [cfFileLoading, setCfFileLoading] = useState(false);
   const [cfError, setCfError] = useState<string | null>(null);
+  const [mctsData, setMctsData] = useState<MctsSearchResponse | null>(null);
+  const [mctsLoading, setMctsLoading] = useState(false);
+  const [mctsError, setMctsError] = useState<string | null>(null);
+  const [mctsMode, setMctsMode] = useState<"live" | "background">("live");
+  const [mctsConfidence, setMctsConfidence] = useState("0.35");
+  const [mctsMaxNodes, setMctsMaxNodes] = useState(10);
+  const [mctsGearFilter, setMctsGearFilter] = useState("");
 
   const loadBeliefs = useCallback(async (signal?: AbortSignal) => {
     setBeliefLoading(true);
@@ -175,6 +201,34 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
     void runCounterfactual();
   };
 
+  const loadMctsSearch = useCallback(async (probe = false, signal?: AbortSignal) => {
+    setMctsLoading(true);
+    setMctsError(null);
+    try {
+      const params = new URLSearchParams({ limit: "12" });
+      if (mctsGearFilter && !probe) params.set("gear", mctsGearFilter);
+      if (probe) {
+        params.set("probe", "true");
+        params.set("mode", mctsMode);
+        if (mctsConfidence.trim()) params.set("calibrated_confidence", mctsConfidence.trim());
+        params.set("max_nodes", String(mctsMaxNodes));
+      }
+      const res = await fetch(`/api/mind/mcts-search?${params.toString()}`, { signal });
+      const json = (await res.json()) as MctsSearchResponse & { error?: string };
+      if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      setMctsData(json);
+    } catch (err) {
+      if ((err as Error)?.name !== "AbortError") setMctsError((err as Error)?.message || "Failed to load MCTS telemetry");
+    } finally {
+      setMctsLoading(false);
+    }
+  }, [mctsGearFilter, mctsMode, mctsConfidence, mctsMaxNodes]);
+
+  const handleMctsProbeSubmit = (ev: FormEvent) => {
+    ev.preventDefault();
+    void loadMctsSearch(true);
+  };
+
   useEffect(() => {
     const ctrl = new AbortController();
     void loadBeliefs(ctrl.signal);
@@ -188,6 +242,13 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
     return () => ctrl.abort();
   }, [subTab, loadCalibration]);
 
+  useEffect(() => {
+    if (subTab !== "mcts") return;
+    const ctrl = new AbortController();
+    void loadMctsSearch(false, ctrl.signal);
+    return () => ctrl.abort();
+  }, [subTab, loadMctsSearch]);
+
   const handleBlastSubmit = (ev: FormEvent) => {
     ev.preventDefault();
     void loadBlastRadius(targetInput, false);
@@ -197,6 +258,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
     else if (subTab === "blast") void loadBlastRadius(targetInput, true);
     else if (subTab === "calibration") void loadCalibration();
     else if (subTab === "counterfactual") void runCounterfactual();
+    else if (subTab === "mcts") void loadMctsSearch(false);
   };
 
   const pad = density === "compact" || isCompactStage ? "p-2.5 gap-2.5" : "p-4 gap-3.5";
@@ -205,6 +267,8 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
   const cochanges = blastData?.cochange_partners ?? [];
   const riskScore = blastData?.risk_score ?? 0;
   const calDomains = Object.values(calData?.domains ?? {});
+  const mctsRuns = [...(mctsData?.recent_runs ?? [])].reverse();
+  const mctsGearCounts = mctsData?.gear_counts ?? { reflex: 0, parallel_live: 0, uct_background: 0 };
 
   return (
     <section
@@ -220,7 +284,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
           <Brain className="w-4 h-4 shrink-0" style={{ color: "var(--cel-cyan)" }} />
           <span className="text-xs font-semibold tracking-wide">Mind Explorer</span>
           <div className="flex items-center rounded-md overflow-hidden border" style={{ borderColor: "var(--cel-hairline)" }}>
-            {([["beliefs", "Belief Graph"], ["blast", "Blast Radius"], ["calibration", "Calibration"], ["counterfactual", "Counterfactual"]] as const).map(([id, label]) => (
+            {([["beliefs", "Belief Graph"], ["blast", "Blast Radius"], ["calibration", "Calibration"], ["counterfactual", "Counterfactual"], ["mcts", "MCTS Search"]] as const).map(([id, label]) => (
               <button key={id} type="button" onClick={() => setSubTab(id)} className="px-2.5 py-1 text-[11px] font-medium transition" style={{ backgroundColor: subTab === id ? "var(--cel-hover)" : "transparent", color: subTab === id ? "var(--cel-cyan)" : "var(--cel-text-2)" }}>
                 {label}
               </button>
@@ -229,7 +293,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
         </div>
         <div className="flex items-center gap-1">
           <button type="button" onClick={handleRefresh} title="Refresh Mind Explorer" aria-label="Refresh Mind Explorer" className="p-1.5 rounded hover:bg-[var(--cel-hover)]" style={{ color: "var(--cel-text-2)" }}>
-            <RefreshCw className={`w-3.5 h-3.5 ${(beliefLoading || blastLoading || calLoading || cfLoading || cfFileLoading) ? "animate-spin" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${(beliefLoading || blastLoading || calLoading || cfLoading || cfFileLoading || mctsLoading) ? "animate-spin" : ""}`} />
           </button>
           {onClose && (
             <button type="button" onClick={onClose} title="Close Mind Explorer" aria-label="Close Mind Explorer" className="p-1.5 rounded hover:bg-[var(--cel-hover)]" style={{ color: "var(--cel-text-3)" }}>
@@ -403,7 +467,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
               ))}
             </div>
           </>
-        ) : (
+        ) : subTab === "counterfactual" ? (
           <>
             <form onSubmit={handleCounterfactualSubmit} className="space-y-2">
               <div className="flex flex-wrap items-center gap-2">
@@ -448,6 +512,76 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
                 )}
               </div>
             )}
+          </>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {([["Total Runs", mctsData?.total_runs ?? 0], ["Branches", mctsData?.total_branches_evaluated ?? 0], ["Nodes Expanded", mctsData?.total_nodes_expanded ?? 0], ["Avg Latency", `${(mctsData?.average_elapsed_ms ?? 0).toFixed(2)} ms`]] as const).map(([label, val]) => (
+                <div key={label} className="rounded-lg border px-2.5 py-1.5" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}>
+                  <div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--cel-text-3)" }}>{label}</div>
+                  <div className="text-sm font-semibold font-mono">{val}</div>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5 text-[10.5px] font-mono">
+              {(["", "reflex", "parallel_live", "uct_background"] as const).map((g) => {
+                const active = mctsGearFilter === g;
+                const count = g ? (mctsGearCounts[g] ?? 0) : (mctsData?.total_runs ?? 0);
+                return (
+                  <button key={g || "all"} type="button" onClick={() => setMctsGearFilter(g)} className="px-2 py-0.5 rounded border transition" style={{ borderColor: active ? "var(--cel-cyan)" : "var(--cel-hairline)", backgroundColor: active ? "var(--cel-hover)" : "transparent", color: active ? "var(--cel-cyan)" : "var(--cel-text-2)" }}>
+                    {g || "all"} ({count})
+                  </button>
+                );
+              })}
+            </div>
+            <form onSubmit={handleMctsProbeSubmit} className="flex flex-wrap items-center gap-2 text-xs">
+              <select value={mctsMode} onChange={(e) => setMctsMode(e.target.value as "live" | "background")} aria-label="MCTS mode" className="rounded-md border px-2 py-1.5 text-xs outline-none" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}>
+                <option value="live">live</option>
+                <option value="background">background</option>
+              </select>
+              <input type="number" min="0" max="1" step="0.05" value={mctsConfidence} onChange={(e) => setMctsConfidence(e.target.value)} aria-label="Calibrated confidence" className="rounded-md border px-2 py-1.5 text-xs outline-none w-20 font-mono" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }} />
+              <select value={mctsMaxNodes} onChange={(e) => setMctsMaxNodes(Number(e.target.value))} aria-label="MCTS max nodes" className="rounded-md border px-2 py-1.5 text-xs outline-none" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}>
+                {[4, 8, 10, 12].map((n) => <option key={n} value={n}>{n} nodes</option>)}
+              </select>
+              <button type="submit" disabled={mctsLoading} className="px-3 py-1.5 rounded-md text-xs font-semibold border transition hover:bg-[var(--cel-hover)]" style={{ borderColor: "var(--cel-cyan)", color: "var(--cel-cyan)" }}>
+                {mctsLoading ? "Probing..." : "Run 3-Gear Probe"}
+              </button>
+            </form>
+            {mctsError && (
+              <div className="rounded-lg border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />{mctsError}
+              </div>
+            )}
+            {mctsData?.probe_result && (
+              <div className="rounded-lg border p-2.5 space-y-1" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-cyan)" }}>
+                <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono">
+                  <span className={`px-1.5 py-0.5 rounded border text-[9.5px] uppercase ${GEAR_BADGE[mctsData.probe_result.gear] ?? "bg-white/5 text-[var(--cel-text-2)] border-white/15"}`}>{mctsData.probe_result.gear}</span>
+                  <span>best={String(mctsData.probe_result.best)}</span>
+                  <span>score={mctsData.probe_result.best_score.toFixed(3)}</span>
+                  <span>branches={mctsData.probe_result.branches_evaluated}</span>
+                  <span>nodes={mctsData.probe_result.nodes_expanded}</span>
+                  <span className="ml-auto" style={{ color: "var(--cel-text-3)" }}>{mctsData.probe_result.elapsed_ms.toFixed(2)} ms</span>
+                </div>
+              </div>
+            )}
+            <div className="space-y-1.5">
+              {mctsRuns.length === 0 && !mctsLoading && (
+                <div className="rounded-lg border border-dashed p-4 text-center text-xs" style={{ borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}>
+                  No MCTS runs recorded yet. Trigger a 3-gear probe above to populate live telemetry.
+                </div>
+              )}
+              {mctsRuns.map((r, idx) => (
+                <div key={`${r.ts}-${idx}`} className="rounded-lg border px-2.5 py-1.5 flex flex-wrap items-center gap-2 text-[11px] font-mono" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}>
+                  <span className={`px-1.5 py-0.5 rounded border text-[9.5px] uppercase ${GEAR_BADGE[r.gear] ?? "bg-white/5 text-[var(--cel-text-2)] border-white/15"}`}>{r.gear}</span>
+                  <span style={{ color: "var(--cel-text-2)" }}>{r.mode}</span>
+                  <span>conf={r.calibrated_confidence.toFixed(2)}</span>
+                  <span>br={r.branches_evaluated}</span>
+                  <span>nodes={r.nodes_expanded}</span>
+                  <span style={{ color: "var(--cel-cyan)" }}>score={r.best_score.toFixed(3)}</span>
+                  <span className="ml-auto" style={{ color: "var(--cel-text-3)" }}>{r.elapsed_ms.toFixed(2)} ms</span>
+                </div>
+              ))}
+            </div>
           </>
         )}
       </div>

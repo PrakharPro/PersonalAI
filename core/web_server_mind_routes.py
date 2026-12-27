@@ -21,6 +21,7 @@ from starlette.routing import Route
 from core.belief_graph import BeliefGraph
 from core.cognition.counterfactual_simulator import simulate_edit_impact
 from core.cognition.epistemic_calibrator import EpistemicCalibrator
+from core.cognition.mcts_search import get_mcts_telemetry_snapshot, run_adaptive_mcts
 from core.rsi.config import is_forbidden_secret_path
 from core.tools.code_graph import CodeGraphIndex
 
@@ -28,6 +29,8 @@ _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 _CACHE_MAX, _CACHE_TTL_S, _STALE_REFRESH_S = 128, 60.0, 120.0
 _MAX_PROPOSED_SOURCE_BYTES = 512 * 1024
+_VALID_MCTS_GEARS = frozenset({"reflex", "parallel_live", "uct_background"})
+_VALID_MCTS_MODES = frozenset({"live", "background"})
 
 
 def _default_to_jsonable(obj: Any) -> Any:
@@ -164,6 +167,72 @@ def _query_epistemic_calibration(
         if raw_confidence is not None:
             payload["raw_confidence"] = raw_confidence
             payload["calibrated_confidence"] = cal.calibrate(clean_domain, raw_confidence)
+    return payload
+
+
+def _score_probe_candidate(candidate: str, *, target: str, pool_len: int, index_map: dict[str, int]) -> float:
+    if target:
+        return 1.0 if candidate == target else round(0.15 + 0.05 * (index_map.get(candidate, 0) % 4), 4)
+    idx = index_map.get(candidate, 0)
+    span = max(1, pool_len - 1)
+    # Deterministic non-trivial ordering weighted by content hash and position.
+    weight = sum(ord(ch) for ch in candidate) % 17
+    return round(0.2 + 0.55 * (idx / span) + 0.25 * (weight / 16.0), 4)
+
+
+def _query_mcts_search(
+    *,
+    limit: int,
+    probe: bool,
+    mode: str,
+    gear: str,
+    calibrated_confidence: float,
+    max_nodes: int | None,
+    raw_candidates: str,
+    target: str,
+) -> dict[str, Any]:
+    probe_result: dict[str, Any] | None = None
+    if probe:
+        parsed = [c.strip() for c in raw_candidates.split(",") if c.strip()][:12]
+        if parsed:
+            pool = parsed
+        elif mode == "background":
+            pool = [f"n{i}" for i in range(max_nodes or 10)]
+        else:
+            pool = ["c0", "c1", "c2", "c3"]
+        index_map = {cand: idx for idx, cand in enumerate(pool)}
+        clean_target = target.strip()
+        probe_result = run_adaptive_mcts(
+            pool,
+            score_fn=lambda c: _score_probe_candidate(
+                str(c), target=clean_target, pool_len=len(pool), index_map=index_map
+            ),
+            calibrated_confidence=calibrated_confidence,
+            mode=mode,
+            max_nodes=max_nodes,
+            gear=gear or None,
+        )
+    snap = get_mcts_telemetry_snapshot()
+    runs = list(snap.get("recent_runs") or [])
+    if gear and not probe:
+        runs = [r for r in runs if str(r.get("gear") or "") == gear]
+    runs = runs[-limit:]
+    avg_elapsed = round(sum(float(r.get("elapsed_ms") or 0.0) for r in runs) / len(runs), 3) if runs else 0.0
+    mean_score = round(sum(float(r.get("best_score") or 0.0) for r in runs) / len(runs), 4) if runs else 0.0
+    payload: dict[str, Any] = {
+        "ok": True,
+        "source": "mcts_probe" if probe else "mcts_telemetry",
+        "gear_filter": gear,
+        "total_runs": int(snap.get("total_runs") or 0),
+        "gear_counts": dict(snap.get("gear_counts") or {"reflex": 0, "parallel_live": 0, "uct_background": 0}),
+        "total_branches_evaluated": int(snap.get("total_branches_evaluated") or 0),
+        "total_nodes_expanded": int(snap.get("total_nodes_expanded") or 0),
+        "average_elapsed_ms": avg_elapsed,
+        "mean_best_score": mean_score,
+        "recent_runs": runs,
+    }
+    if probe_result is not None:
+        payload["probe_result"] = probe_result
     return payload
 
 
@@ -390,9 +459,51 @@ def build_mind_routes(
         result = await asyncio.to_thread(simulate_edit_impact, repo_root, target, proposed_source, max_hops=max_hops)
         return JSONResponse(to_jsonable({"ok": True, "target_file": target, "max_hops": max_hops, **result}))
 
+    async def api_mind_mcts_search(request: Request) -> JSONResponse:
+        qp = request.query_params
+        limit, l_err = _parse_int(qp.get("limit"), default=12, low=1, high=32, name="limit")
+        if l_err or limit is None:
+            return JSONResponse({"ok": False, "error": l_err or "Invalid limit parameter"}, status_code=400)
+        probe = _parse_bool(qp.get("probe"), default=False)
+        mode = str(qp.get("mode") or "live").strip().lower()
+        if mode not in _VALID_MCTS_MODES:
+            return JSONResponse({"ok": False, "error": "Invalid mode parameter (expected live or background)"}, status_code=400)
+        gear = str(qp.get("gear") or "").strip().lower()
+        if gear and gear not in _VALID_MCTS_GEARS:
+            return JSONResponse({"ok": False, "error": "Invalid gear parameter"}, status_code=400)
+        raw_conf, c_err = _parse_float(qp.get("calibrated_confidence"), low=0.0, high=1.0, name="calibrated_confidence")
+        if c_err:
+            return JSONResponse({"ok": False, "error": c_err}, status_code=400)
+        conf = raw_conf if raw_conf is not None else (0.35 if mode == "live" else 0.30)
+        raw_max_nodes = qp.get("max_nodes")
+        max_nodes: int | None = None
+        if raw_max_nodes is not None and str(raw_max_nodes).strip():
+            max_nodes, n_err = _parse_int(raw_max_nodes, default=10, low=1, high=12, name="max_nodes")
+            if n_err or max_nodes is None:
+                return JSONResponse({"ok": False, "error": n_err or "Invalid max_nodes parameter"}, status_code=400)
+        raw_candidates = str(qp.get("candidates") or "")
+        if len(raw_candidates) > 512:
+            return JSONResponse({"ok": False, "error": "candidates parameter is too long"}, status_code=400)
+        target = str(qp.get("target") or "")
+        if len(target) > 64:
+            return JSONResponse({"ok": False, "error": "target parameter is too long"}, status_code=400)
+        payload = await asyncio.to_thread(
+            _query_mcts_search,
+            limit=limit,
+            probe=probe,
+            mode=mode,
+            gear=gear,
+            calibrated_confidence=conf,
+            max_nodes=max_nodes,
+            raw_candidates=raw_candidates,
+            target=target,
+        )
+        return JSONResponse(to_jsonable(payload))
+
     return [
         Route("/api/mind/belief-graph", api_mind_belief_graph, methods=["GET"]),
         Route("/api/mind/code-graph/blast-radius", api_mind_code_graph_blast_radius, methods=["GET"]),
         Route("/api/mind/epistemic-calibration", api_mind_epistemic_calibration, methods=["GET"]),
         Route("/api/mind/counterfactual-impact", api_mind_counterfactual_impact, methods=["POST"]),
+        Route("/api/mind/mcts-search", api_mind_mcts_search, methods=["GET"]),
     ]
