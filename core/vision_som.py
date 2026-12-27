@@ -11,8 +11,16 @@ import math
 import os
 import subprocess
 import sys
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
+
+from plugins.senses.win32_uia_tree import (
+    SemanticControl,
+    is_password_or_credential_control,
+    redact_semantic_text,
+    snapshot_semantic_controls,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -40,6 +48,9 @@ class UIAElement:
     value: str = ""
     hwnd: int = 0
     focused: bool = False
+    semantic_role: str = ""
+    dialog_context: str = ""
+    semantic_text: str = ""
 
     @property
     def center_x(self) -> int:
@@ -64,6 +75,12 @@ class UIAElement:
             out["hwnd"] = self.hwnd
         if self.focused:
             out["focused"] = True
+        if self.semantic_role:
+            out["semantic_role"] = self.semantic_role
+        if self.dialog_context:
+            out["dialog_context"] = self.dialog_context
+        if self.semantic_text:
+            out["semantic_text"] = self.semantic_text
         return out
 
 
@@ -435,6 +452,116 @@ def _deduplicate_uia_rows(rows: list[dict[str, Any]], max_elements: int) -> list
     return elements
 
 
+def _rect_iou(a: UIAElement, b: SemanticControl) -> float:
+    if a.width <= 0 or a.height <= 0 or b.width <= 0 or b.height <= 0:
+        return 0.0
+    ix0 = max(a.x, b.x)
+    iy0 = max(a.y, b.y)
+    ix1 = min(a.x + a.width, b.x + b.width)
+    iy1 = min(a.y + a.height, b.y + b.height)
+    inter = max(0, ix1 - ix0) * max(0, iy1 - iy0)
+    if inter <= 0:
+        return 0.0
+    union = a.width * a.height + b.width * b.height - inter
+    return float(inter) / float(union) if union > 0 else 0.0
+
+
+def _match_semantic_control(el: UIAElement, controls: Sequence[SemanticControl]) -> SemanticControl | None:
+    if el.automation_id:
+        for ctrl in controls:
+            if ctrl.automation_id and ctrl.automation_id == el.automation_id:
+                return ctrl
+    for ctrl in controls:
+        if ctrl.width <= 0 or ctrl.height <= 0:
+            continue
+        cx_in = ctrl.x - 6 <= el.center_x <= ctrl.x + ctrl.width + 6
+        cy_in = ctrl.y - 6 <= el.center_y <= ctrl.y + ctrl.height + 6
+        if (cx_in and cy_in) or _rect_iou(el, ctrl) >= 0.35:
+            return ctrl
+    norm_name = el.name.strip().lower()
+    norm_type = el.control_type.strip().lower()
+    if norm_name:
+        for ctrl in controls:
+            if ctrl.name.strip().lower() == norm_name and (
+                not norm_type or not ctrl.control_type or ctrl.control_type.strip().lower() == norm_type
+            ):
+                return ctrl
+    return None
+
+
+def enrich_som_anchors(
+    elements: list[UIAElement],
+    *,
+    target_hwnd: int | None = None,
+    semantic_controls: Sequence[SemanticControl] | None = None,
+    max_depth: int = 4,
+    max_nodes: int = 48,
+) -> list[UIAElement]:
+    """Filter password controls, redact secrets, and merge dialog/toast semantics into SoM anchors."""
+    controls: Sequence[SemanticControl]
+    if semantic_controls is None:
+        try:
+            controls = snapshot_semantic_controls(hwnd=target_hwnd, max_depth=max_depth, max_nodes=max_nodes)
+        except Exception:
+            controls = ()
+    else:
+        controls = semantic_controls
+
+    default_ctx = ""
+    msg_parts: list[str] = []
+    for ctrl in controls:
+        if not default_ctx and ctrl.dialog_kind:
+            default_ctx = f"[{ctrl.dialog_kind}] {ctrl.dialog_title}".strip()
+        if ctrl.role in ("error_toast", "dialog_message") and ctrl.name:
+            if ctrl.name not in msg_parts and len(msg_parts) < 3:
+                msg_parts.append(ctrl.name)
+    default_msg = " | ".join(msg_parts)[:180]
+
+    enriched: list[UIAElement] = []
+    for el in elements:
+        if is_password_or_credential_control(
+            name=el.name,
+            control_type=el.control_type,
+            automation_id=el.automation_id,
+        ):
+            continue
+        clean_name, _ = redact_semantic_text(el.name)
+        clean_aid, _ = redact_semantic_text(el.automation_id)
+        clean_val, _ = redact_semantic_text(el.value)
+        matched = _match_semantic_control(el, controls)
+        sem_role = matched.role if matched is not None else el.semantic_role
+        dlg_ctx = (
+            f"[{matched.dialog_kind}] {matched.dialog_title}".strip()
+            if (matched is not None and matched.dialog_kind)
+            else (default_ctx or el.dialog_context)
+        )
+        sem_txt = (
+            (matched.value or matched.name)
+            if (matched is not None and matched.role in ("error_toast", "dialog_message"))
+            else (default_msg or el.semantic_text)
+        )
+        final_name = clean_name or (matched.name if matched is not None else "")
+        enriched.append(
+            UIAElement(
+                som_id=len(enriched) + 1,
+                name=final_name[:120],
+                control_type=el.control_type,
+                automation_id=clean_aid[:80],
+                x=el.x,
+                y=el.y,
+                width=el.width,
+                height=el.height,
+                value=clean_val[:120],
+                hwnd=el.hwnd,
+                focused=el.focused,
+                semantic_role=sem_role,
+                dialog_context=dlg_ctx[:160],
+                semantic_text=sem_txt[:180],
+            )
+        )
+    return enriched
+
+
 async def enumerate_uia_elements(
     *,
     query: str = "",
@@ -465,6 +592,15 @@ async def enumerate_uia_elements(
         raw_rows = [resp["elements"]]
 
     elements = _deduplicate_uia_rows(raw_rows, clamped_max)
+    try:
+        semantic_controls = await asyncio.to_thread(snapshot_semantic_controls, hwnd=hwnd_val or None)
+    except Exception:
+        semantic_controls = []
+    elements = enrich_som_anchors(
+        elements,
+        target_hwnd=hwnd_val or None,
+        semantic_controls=semantic_controls,
+    )
     set_last_som_elements(elements)
     return elements
 
