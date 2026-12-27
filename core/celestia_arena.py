@@ -15,7 +15,7 @@ from typing import Any
 import uuid
 
 from core.bus import Event, Priority
-from core.security import arena_secret_redactor, autopsy_arena
+from core.security import arena_local_redact_sense, arena_secret_redactor, autopsy_arena
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_arena")
@@ -294,12 +294,40 @@ class SimulationArena:
             return str(getattr(resp, "bubble", "") or getattr(resp, "raw_text", "")).strip()
         return f"[{role.upper()}] Analysis complete for target."
 
+    def build_diagnostic_brief(
+        self,
+        target: str = "",
+        *,
+        traceback_text: str = "",
+        git_context: str = "",
+        clipboard_text: str = "",
+        clipboard_app: str = "",
+        clipboard_window_title: str = "",
+        clipboard_process: str = "",
+    ) -> arena_local_redact_sense.RedactedDiagnosticBrief:
+        """Build a secret-redacted diagnostic brief from merged local arena inputs."""
+        return arena_local_redact_sense.build_redacted_diagnostic_brief(
+            target=target,
+            traceback_text=traceback_text,
+            git_context=git_context,
+            clipboard_text=clipboard_text,
+            clipboard_app=clipboard_app,
+            clipboard_window_title=clipboard_window_title,
+            clipboard_process=clipboard_process,
+        )
+
     async def stress_test(
         self,
         target: str,
         *,
         kind: str = "code",
         test_code: str = "",
+        traceback_text: str = "",
+        git_context: str = "",
+        clipboard_text: str = "",
+        clipboard_app: str = "",
+        clipboard_window_title: str = "",
+        clipboard_process: str = "",
         brain: Any = None,
         agent_runner: ArenaAgentRunnerFn | None = None,
         bus: Any = None,
@@ -311,6 +339,27 @@ class SimulationArena:
         clean_target = str(target or "").strip()
         if not clean_target:
             raise ValueError("Arena stress_test target must not be empty.")
+        target_stats: dict[str, int] = {}
+        safe_target = arena_local_redact_sense.strip_secrets(clean_target, stats=target_stats)
+        brief = self.build_diagnostic_brief(
+            target=safe_target,
+            traceback_text=traceback_text,
+            git_context=git_context,
+            clipboard_text=clipboard_text,
+            clipboard_app=clipboard_app,
+            clipboard_window_title=clipboard_window_title,
+            clipboard_process=clipboard_process,
+        )
+        merged_counts = dict(brief.redaction_counts)
+        for cat, cnt in target_stats.items():
+            merged_counts[cat] = merged_counts.get(cat, 0) + cnt
+        total_redactions = sum(v for k, v in merged_counts.items() if k != "skipped_password_manager")
+        redaction_summary = {
+            "total_redactions": total_redactions,
+            "categories": merged_counts,
+            "skipped_sources": list(brief.skipped_sources),
+        }
+        diagnostic_brief = brief.brief_text or safe_target
         eff_kind = str(kind or "code").strip().lower()
         if eff_kind not in VALID_ARENA_KINDS:
             eff_kind = "code"
@@ -325,7 +374,7 @@ class SimulationArena:
 
         replay = autopsy_arena.check_arena_replay(
             bridge=self._autopsy_bridge,
-            target=clean_target,
+            target=safe_target,
             kind=eff_kind,
             test_code=test_code,
         )
@@ -334,7 +383,7 @@ class SimulationArena:
                 "ok": True,
                 "blocked": True,
                 "run_id": eff_run_id,
-                "target": clean_target,
+                "target": safe_target,
                 "kind": eff_kind,
                 "verdict": "BLOCKED",
                 "confidence": 100,
@@ -349,6 +398,7 @@ class SimulationArena:
                 "summary_md": replay.reason,
                 "reason": replay.reason,
                 "blocked_by_rules": list(replay.matched_rules),
+                "redaction_summary": redaction_summary,
                 "duration_ms": int((time.monotonic() - t0) * 1000),
                 "created_at": time.time(),
             }
@@ -360,16 +410,16 @@ class SimulationArena:
             return blocked_result
 
         # Round 1: Blue-Team Advocate & Red-Team Stress-Tester in parallel
-        self._emit(eff_bus, "arena.round.update", {"run_id": eff_run_id, "round": "blue_vs_red", "kind": eff_kind, "target": clean_target})
+        self._emit(eff_bus, "arena.round.update", {"run_id": eff_run_id, "round": "blue_vs_red", "kind": eff_kind, "target": safe_target})
 
         blue_prompt = (
             f"[ARENA BLUE-TEAM ADVOCATE | {eff_kind.upper()}]\n"
-            f"Target:\n{clean_target}\n\n"
+            f"Target:\n{diagnostic_brief}\n\n"
             "Defend this design/claim. Enumerate guarantees, invariants, and why it holds under expected load."
         )
         red_prompt = (
             f"[ARENA RED-TEAM ADVERSARIAL STRESS-TESTER | {eff_kind.upper()}]\n"
-            f"Target:\n{clean_target}\n\n"
+            f"Target:\n{diagnostic_brief}\n\n"
             "Attack this ruthlessly. Find race conditions, edge cases, injection/security flaws, scale cliffs, and broken assumptions."
         )
 
@@ -398,6 +448,7 @@ class SimulationArena:
         if str(test_code or "").strip():
             self._emit(eff_bus, "arena.round.update", {"run_id": eff_run_id, "round": "probe"})
             probe_passed, probe_output = await asyncio.to_thread(_run_probe_sync, test_code)
+            probe_output = arena_local_redact_sense.strip_secrets(probe_output)
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("Arena stress_test cancelled")
 
@@ -410,7 +461,7 @@ class SimulationArena:
         )
         judge_prompt = (
             f"[ARENA CHIEF JUDGE | {eff_kind.upper()}]\n"
-            f"Target:\n{clean_target}\n\n"
+            f"Target:\n{diagnostic_brief}\n\n"
             f"Blue-Team Defense:\n{blue_defense}\n\n"
             f"Red-Team Attack:\n{red_attack}{probe_note}\n\n"
             "Issue a calibrated JSON verdict:\n"
@@ -463,7 +514,7 @@ class SimulationArena:
                 verdict = "CONDITIONAL"
 
         html_report = _render_arena_report_html(
-            target=clean_target,
+            target=safe_target,
             kind=eff_kind,
             verdict=verdict,
             confidence=confidence,
@@ -480,7 +531,7 @@ class SimulationArena:
             "id": f"arenaart_{uuid.uuid4().hex[:8]}",
             "thread_id": str(thread_id or "default"),
             "kind": "html",
-            "title": f"Arena Proof Report ({verdict}): {clean_target[:48]}",
+            "title": f"Arena Proof Report ({verdict}): {safe_target[:48]}",
             "content": html_report,
             "language": "html",
         }
@@ -498,7 +549,7 @@ class SimulationArena:
         if verdict == "VULNERABLE" or probe_passed is False:
             autopsy_res = autopsy_arena.record_breach_autopsy(
                 bridge=self._autopsy_bridge,
-                target=clean_target,
+                target=safe_target,
                 kind=eff_kind,
                 test_code=test_code,
                 vulnerabilities=vulnerabilities,
@@ -513,7 +564,7 @@ class SimulationArena:
             "ok": True,
             "blocked": False,
             "run_id": eff_run_id,
-            "target": clean_target,
+            "target": safe_target,
             "kind": eff_kind,
             "verdict": verdict,
             "confidence": confidence,
@@ -527,6 +578,7 @@ class SimulationArena:
             "hardening_patches": hardening_patches,
             "summary_md": summary_md,
             "html_report": html_report,
+            "redaction_summary": redaction_summary,
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "created_at": time.time(),
         }
@@ -549,6 +601,12 @@ class SimulationArena:
         *,
         kind: str = "code",
         test_code: str = "",
+        traceback_text: str = "",
+        git_context: str = "",
+        clipboard_text: str = "",
+        clipboard_app: str = "",
+        clipboard_window_title: str = "",
+        clipboard_process: str = "",
         brain: Any = None,
         agent_runner: ArenaAgentRunnerFn | None = None,
         bus: Any = None,
@@ -565,6 +623,12 @@ class SimulationArena:
                 target,
                 kind=kind,
                 test_code=test_code,
+                traceback_text=traceback_text,
+                git_context=git_context,
+                clipboard_text=clipboard_text,
+                clipboard_app=clipboard_app,
+                clipboard_window_title=clipboard_window_title,
+                clipboard_process=clipboard_process,
                 brain=brain,
                 agent_runner=agent_runner,
                 bus=bus,
@@ -579,7 +643,7 @@ class SimulationArena:
             if str(target or "").strip():
                 autopsy_arena.record_breach_autopsy(
                     bridge=self._autopsy_bridge,
-                    target=target,
+                    target=arena_local_redact_sense.strip_secrets(str(target)),
                     kind=kind,
                     test_code=test_code,
                     error=exc,
@@ -611,6 +675,12 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
             target,
             kind=str(args.get("kind") or "code"),
             test_code=str(args.get("test_code") or ""),
+            traceback_text=str(args.get("traceback_text") or ""),
+            git_context=str(args.get("git_context") or ""),
+            clipboard_text=str(args.get("clipboard_text") or ""),
+            clipboard_app=str(args.get("clipboard_app") or ""),
+            clipboard_window_title=str(args.get("clipboard_window_title") or ""),
+            clipboard_process=str(args.get("clipboard_process") or ""),
             brain=ctx.brain,
             bus=ctx.bus,
             on_artifact=ctx.on_artifact,
@@ -639,6 +709,12 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
                     "target": {"type": "string", "description": "Code snippet, architecture design, or claim to stress-test."},
                     "kind": {"type": "string", "enum": list(VALID_ARENA_KINDS), "description": "Target type (code|architecture|claim)."},
                     "test_code": {"type": "string", "description": "Optional executable Python assertion/stress probe."},
+                    "traceback_text": {"type": "string", "description": "Optional traceback snippet to merge with secret redaction."},
+                    "git_context": {"type": "string", "description": "Optional git diff/status context to merge with secret redaction."},
+                    "clipboard_text": {"type": "string", "description": "Optional clipboard snippet to merge with secret redaction."},
+                    "clipboard_app": {"type": "string", "description": "Optional source app name for clipboard privacy checks."},
+                    "clipboard_window_title": {"type": "string", "description": "Optional source window title for clipboard privacy checks."},
+                    "clipboard_process": {"type": "string", "description": "Optional source process name for clipboard privacy checks."},
                 },
                 "required": ["target"],
             },
