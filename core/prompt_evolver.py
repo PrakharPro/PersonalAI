@@ -11,6 +11,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
+from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from core.cognition import replay_arena
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
@@ -255,12 +256,21 @@ class PromptEvolverEngine:
         db_path: Path | str = Path("data/prompt_evolution.db"),
         *,
         bus: Any = None,
+        belief_graph: BeliefGraph | None = None,
     ) -> None:
         self._db_path = Path(db_path)
         self._bus = bus
+        self._belief_graph = belief_graph
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._champion_cache: dict[str, dict[str, Any]] = {}
+
+    def _get_belief_graph(self, override: BeliefGraph | None = None) -> BeliefGraph:
+        if override is not None:
+            return override
+        if self._belief_graph is None:
+            self._belief_graph = BeliefGraph(db_path=self._db_path.parent / "belief_graph.sqlite3")
+        return self._belief_graph
 
     def bind_bus(self, bus: Any) -> None:
         self._bus = bus
@@ -657,6 +667,7 @@ class PromptEvolverEngine:
         enforce_replay_gate: bool | None = None,
         registry: ToolRegistry | None = None,
         tool_ctx: ToolContext | None = None,
+        belief_graph: BeliefGraph | None = None,
     ) -> dict[str, Any]:
         dom = _normalize_domain(domain)
         if self._conn is None:
@@ -827,6 +838,20 @@ class PromptEvolverEngine:
 
         self._refresh_champion_cache()
         active_champ = self.get_champion(dom)
+        bg = self._get_belief_graph(belief_graph)
+        belief_ledger = bg.record_prompt_evolution(
+            domain=dom, run_id=run_id, champion=champion, champion_score=champ_score,
+            challengers=scored_challengers, best_challenger=best, new_genome=new_genome,
+            promoted=promoted, delta_score=delta_score, replay_rejected=replay_rejected,
+            replay_reason=replay_verdict.reason if replay_verdict is not None else "",
+            record_winner_evidence=False,
+        )
+        bg.record_evidence(
+            belief_ledger["winner_hypothesis_id"], polarity="support",
+            weight=belief_ledger["winner_weight"], source="prompt_evolver",
+            summary=belief_ledger["winner_summary"],
+        )
+        belief_ledger["ledger"] = bg.summarize_topic(belief_ledger["topic"])
         result = {
             "ok": True,
             "run_id": run_id,
@@ -839,6 +864,7 @@ class PromptEvolverEngine:
             "challengers_evaluated": len(scored_challengers),
             "lessons_used": len(lessons),
             "replay_arena": replay_verdict.to_dict() if replay_verdict is not None else None,
+            "belief_ledger": belief_ledger,
             "summary": summary,
         }
 
@@ -865,6 +891,8 @@ class PromptEvolverEngine:
                 pass
 
         return result
+
+    evolve = evolve_domain
 
     def rollback_domain(self, domain: str, *, target_genome_id: int | None = None) -> dict[str, Any]:
         """Restore the previous parent (or explicit target_genome_id) as active Champion."""
