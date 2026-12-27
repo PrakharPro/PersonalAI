@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterator
 from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from core.cognition import replay_arena
+from core.cognition.belief_ledger_supersession import supersede_stale_claims
 from core.cognition.godel_lineage_archive import GodelLineageArchive, classify_gear, classify_loc_bin
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -680,6 +681,7 @@ class PromptEvolverEngine:
         tool_ctx: ToolContext | None = None,
         belief_graph: BeliefGraph | None = None,
         lineage_archive: GodelLineageArchive | None = None,
+        workspace_root: Path | str | None = None,
     ) -> dict[str, Any]:
         dom = _normalize_domain(domain)
         if self._conn is None:
@@ -787,6 +789,13 @@ class PromptEvolverEngine:
         champion_after_id = champion["id"]
         new_genome: dict[str, Any] | None = None
 
+        bg = self._get_belief_graph(belief_graph)
+        supersession_report = supersede_stale_claims(
+            bg,
+            domain=dom,
+            workspace_root=workspace_root,
+        )
+
         with self._tx() as conn:
             # Update current champion's fresh baseline score
             conn.execute(
@@ -850,7 +859,6 @@ class PromptEvolverEngine:
 
         self._refresh_champion_cache()
         active_champ = self.get_champion(dom)
-        bg = self._get_belief_graph(belief_graph)
         belief_ledger = bg.record_prompt_evolution(
             domain=dom, run_id=run_id, champion=champion, champion_score=champ_score,
             challengers=scored_challengers, best_challenger=best, new_genome=new_genome,
@@ -924,6 +932,7 @@ class PromptEvolverEngine:
             "lessons_used": len(lessons),
             "replay_arena": replay_verdict.to_dict() if replay_verdict is not None else None,
             "belief_ledger": belief_ledger,
+            "supersession": supersession_report,
             "lineage_archive": lineage_meta,
             "summary": summary,
         }
