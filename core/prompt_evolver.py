@@ -16,6 +16,7 @@ from core.bus import Event, Priority
 from core.cognition import replay_arena
 from core.cognition.belief_ledger_supersession import supersede_stale_claims
 from core.cognition.godel_lineage_archive import GodelLineageArchive, classify_gear, classify_loc_bin
+from core.synapses import prompt_evolver_autopsy_synapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger(__name__)
@@ -260,11 +261,13 @@ class PromptEvolverEngine:
         bus: Any = None,
         belief_graph: BeliefGraph | None = None,
         lineage_archive: GodelLineageArchive | None = None,
+        autopsy_engine: Any = None,
     ) -> None:
         self._db_path = Path(db_path)
         self._bus = bus
         self._belief_graph = belief_graph
         self._lineage_archive = lineage_archive
+        self._autopsy_engine = autopsy_engine
         self._lineage_ids: dict[int, str] = {}
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
@@ -682,6 +685,7 @@ class PromptEvolverEngine:
         belief_graph: BeliefGraph | None = None,
         lineage_archive: GodelLineageArchive | None = None,
         workspace_root: Path | str | None = None,
+        autopsy_engine: Any = None,
     ) -> dict[str, Any]:
         dom = _normalize_domain(domain)
         if self._conn is None:
@@ -919,6 +923,22 @@ class PromptEvolverEngine:
             "cell_elite_score": cell_elite["score"] if cell_elite is not None else None,
             "diverse_elites": len(arc.sample_diverse(limit=4)),
         }
+        autopsy_report = prompt_evolver_autopsy_synapse.autopsy_failed_variant(
+            self,
+            domain=dom,
+            champion=champion,
+            champion_score=champ_score,
+            scored_challengers=scored_challengers,
+            best_challenger=best,
+            new_genome=new_genome,
+            promoted=promoted,
+            replay_rejected=replay_rejected,
+            replay_reason=replay_verdict.reason if replay_verdict is not None else "",
+            run_id=run_id,
+            autopsy_engine=autopsy_engine or self._autopsy_engine,
+            belief_graph=bg,
+            workspace_root=workspace_root,
+        )
         result = {
             "ok": True,
             "run_id": run_id,
@@ -934,6 +954,7 @@ class PromptEvolverEngine:
             "belief_ledger": belief_ledger,
             "supersession": supersession_report,
             "lineage_archive": lineage_meta,
+            "failure_autopsy": autopsy_report,
             "summary": summary,
         }
 
