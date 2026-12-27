@@ -279,6 +279,7 @@ class Win32WindowSense:
         self._fs_entered_ts: float = 0.0
         self._last_uia_semantic_sig: tuple[int, str, str] | None = None
         self._last_uia_tree: win32_uia_semantic_sense.UIASemanticTree | None = None
+        self._plan_fanout_synapse: Any = None
 
     async def start(self, ctx: PluginContext) -> None:
         self._ctx = ctx
@@ -324,6 +325,15 @@ class Win32WindowSense:
         self._hook_thread = self._hook_factory(**hook_kwargs)
         self._hook_thread.start()
 
+        from core.synapses.win32_window_plan_fanout_synapse import bootstrap_win32_plan_fanout_synapse
+
+        self._plan_fanout_synapse = bootstrap_win32_plan_fanout_synapse(
+            bus=ctx.bus,
+            loop=self._loop,
+            primary_monitor_only=self._primary_monitor_only,
+            bounds_tolerance_px=self._bounds_tolerance_px,
+        )
+
         self._evaluate_fullscreen()
         hwnd = self._foreground_hwnd_provider()
         if hwnd:
@@ -351,6 +361,9 @@ class Win32WindowSense:
         self._scoped_namechange_tid = -1
         self._scoped_location_tid = -1
         self._last_geometry = None
+        if self._plan_fanout_synapse is not None:
+            self._plan_fanout_synapse.detach()
+            self._plan_fanout_synapse = None
         if self._hook_thread is not None:
             self._hook_thread.stop()
             self._hook_thread = None

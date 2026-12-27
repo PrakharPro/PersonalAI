@@ -70,14 +70,23 @@ def _make_snapshot(
 def test_partition_dependency_waves_registers_hook_idempotently() -> None:
     try:
         pf_synapse._reset_default_synapse()
-        waves1 = partition_dependency_waves([{"id": "a"}, {"id": "b", "depends_on": ["a"]}])
+        # Default call is pure: zero global snapshot hook side effects.
+        waves_pure = partition_dependency_waves([{"id": "a"}, {"id": "b", "depends_on": ["a"]}])
+        assert [[s["id"] for s in w] for w in waves_pure] == [["a"], ["b"]]
+        assert pf_synapse.get_active_synapse() is None
+
+        # Explicit opt-in registers the hook idempotently.
+        waves1 = partition_dependency_waves(
+            [{"id": "a"}, {"id": "b", "depends_on": ["a"]}],
+            register_window_hook=True,
+        )
         syn = pf_synapse.get_active_synapse()
         assert syn is not None
         assert [[s["id"] for s in w] for w in waves1] == [["a"], ["b"]]
         assert win32_window._SNAPSHOT_HOOKS.count(syn.on_snapshot_captured) == 1
 
-        # Calling again must not duplicate the snapshot hook callback.
-        partition_dependency_waves([{"id": "c"}])
+        # Calling again with opt-in must not duplicate the snapshot hook callback.
+        partition_dependency_waves([{"id": "c"}], register_window_hook=True)
         assert pf_synapse.get_active_synapse() is syn
         assert win32_window._SNAPSHOT_HOOKS.count(syn.on_snapshot_captured) == 1
     finally:
@@ -239,4 +248,72 @@ async def test_transitions_patterns_primary_monitor_cooldown_and_detach() -> Non
         assert cb not in win32_window._SNAPSHOT_HOOKS
     finally:
         syn.detach()
+        pf_synapse._reset_default_synapse()
+
+
+@pytest.mark.asyncio
+async def test_win32_window_sense_start_bootstraps_and_dispatches_branch_waves() -> None:
+    from types import SimpleNamespace
+    from plugins.senses._win32 import WindowInfo
+
+    class _FakeHookThread:
+        def __init__(self, **_kwargs: Any) -> None:
+            self.started = False
+            self.stopped = False
+
+        def start(self) -> None:
+            self.started = True
+
+        def stop(self) -> None:
+            self.stopped = True
+
+        def set_namechange_hook_thread(self, _tid: int) -> None:
+            pass
+
+        def set_location_hook_thread(self, _tid: int) -> None:
+            pass
+
+    bus = _FakeBus()
+    ctx = SimpleNamespace(bus=bus, config={"emit_initial": False, "hidden_watchdog_s": 0}, global_config={})
+    fs_info = WindowInfo(hwnd=303, pid=5000, tid=5001, process="eldenring.exe", title="ELDEN RING", class_name="GameWindow")
+    sense = win32_window.Win32WindowSense(
+        hook_factory=_FakeHookThread,
+        window_info_provider=lambda _hwnd: fs_info,
+        foreground_hwnd_provider=lambda: 303,
+        rect_provider=lambda _hwnd: Rect(0, 0, 1920, 1080),
+        raw_rect_provider=lambda _hwnd: Rect(0, 0, 1920, 1080),
+        monitor_info_provider=lambda _hwnd: (Rect(0, 0, 1920, 1080), Rect(0, 0, 1920, 1080), True),
+        maximized_provider=lambda _hwnd: False,
+        visible_provider=lambda _hwnd: True,
+        quns_provider=lambda: QUNS_RUNNING_D3D_FULL_SCREEN,
+        shell_checker=lambda _hwnd, _cls: False,
+    )
+    try:
+        pf_synapse._reset_default_synapse()
+        await sense.start(ctx)
+        syn = sense._plan_fanout_synapse
+        assert syn is not None
+        assert syn is pf_synapse.get_active_synapse()
+        assert syn.on_snapshot_captured in win32_window._SNAPSHOT_HOOKS
+        assert any(t["trigger_id"] == "fullscreen_enter_branch_plan" for t in syn.list_triggers())
+
+        pending = list(syn._pending_tasks)
+        assert pending
+        await asyncio.gather(*pending)
+
+        triggered = [ev for ev in bus.events if ev.topic == "synapse.win32_window_plan_fanout.triggered"]
+        assert len(triggered) == 1
+        assert triggered[0].payload["ok"] is True
+        assert triggered[0].payload["wave_count"] == 2
+        assert triggered[0].payload["succeeded_ids"] == [
+            "capture_window_profile",
+            "suppress_ui_decorations",
+            "commit_headless_branch_plan",
+        ]
+    finally:
+        syn = sense._plan_fanout_synapse
+        await sense.stop()
+        assert sense._plan_fanout_synapse is None
+        if syn is not None:
+            assert syn.on_snapshot_captured not in win32_window._SNAPSHOT_HOOKS
         pf_synapse._reset_default_synapse()

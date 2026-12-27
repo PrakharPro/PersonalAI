@@ -12,8 +12,7 @@ from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from plugins.senses.win32_window import (
     FullscreenDecision, FullscreenSnapshot, evaluate_fullscreen_state, get_last_snapshot,
-    register_snapshot_hook as _win32_register_snapshot_hook,
-    unregister_snapshot_hook as _win32_unregister_snapshot_hook,
+    register_snapshot_hook as _win32_register_snapshot_hook, unregister_snapshot_hook as _win32_unregister_snapshot_hook,
 )
 
 logger = logging.getLogger(__name__)
@@ -40,13 +39,7 @@ class WindowPlanTriggerSpec:
         object.__setattr__(self, "steps", tuple(dict(s) if isinstance(s, Mapping) else s for s in self.steps))
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "trigger_id": self.trigger_id, "topic": self.topic, "event_kind": self.event_kind,
-            "process_pattern": self.process_pattern, "title_pattern": self.title_pattern,
-            "class_pattern": self.class_pattern, "primary_monitor_only": self.primary_monitor_only,
-            "cooldown_s": self.cooldown_s, "max_concurrency": self.max_concurrency,
-            "allow_unknown_deps": self.allow_unknown_deps, "enabled": self.enabled, "step_count": len(self.steps),
-        }
+        return {"trigger_id": self.trigger_id, "topic": self.topic, "event_kind": self.event_kind, "process_pattern": self.process_pattern, "title_pattern": self.title_pattern, "class_pattern": self.class_pattern, "primary_monitor_only": self.primary_monitor_only, "cooldown_s": self.cooldown_s, "max_concurrency": self.max_concurrency, "allow_unknown_deps": self.allow_unknown_deps, "enabled": self.enabled, "step_count": len(self.steps)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,11 +50,7 @@ class WindowPlanTriggerMatch:
     fullscreen_reason: str; window_context: dict[str, Any]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "trigger_id": self.trigger.trigger_id, "topic": self.trigger.topic, "event_kind": self.trigger.event_kind,
-            "transition": self.transition, "is_fullscreen": self.is_fullscreen,
-            "fullscreen_reason": self.fullscreen_reason, "window_context": dict(self.window_context),
-        }
+        return {"trigger_id": self.trigger.trigger_id, "topic": self.trigger.topic, "event_kind": self.trigger.event_kind, "transition": self.transition, "is_fullscreen": self.is_fullscreen, "fullscreen_reason": self.fullscreen_reason, "window_context": dict(self.window_context)}
 
 
 def _pattern_matches(pattern: str, value: str) -> bool:
@@ -92,12 +81,7 @@ def match_window_plan_trigger(
         return None
     if not (_pattern_matches(spec.process_pattern, snap.process) and _pattern_matches(spec.title_pattern, snap.title) and _pattern_matches(spec.class_pattern, snap.class_name)):
         return None
-    ctx: dict[str, Any] = {
-        "event_kind": spec.event_kind, "transition": transition, "is_fullscreen": bool(dec.is_fullscreen),
-        "fullscreen_reason": str(dec.reason), "hwnd": int(snap.hwnd or 0), "pid": int(snap.pid or 0),
-        "process": str(snap.process or ""), "title": str(snap.title or ""),
-        "class_name": str(snap.class_name or ""), "monitor_is_primary": bool(snap.monitor_is_primary),
-    }
+    ctx: dict[str, Any] = {"event_kind": spec.event_kind, "transition": transition, "is_fullscreen": bool(dec.is_fullscreen), "fullscreen_reason": str(dec.reason), "hwnd": int(snap.hwnd or 0), "pid": int(snap.pid or 0), "process": str(snap.process or ""), "title": str(snap.title or ""), "class_name": str(snap.class_name or ""), "monitor_is_primary": bool(snap.monitor_is_primary)}
     return WindowPlanTriggerMatch(spec, transition, bool(dec.is_fullscreen), str(dec.reason), ctx)
 
 
@@ -331,4 +315,42 @@ def register_snapshot_hook(
     try: syn.bind_loop(asyncio.get_running_loop())
     except RuntimeError: pass
     _win32_register_snapshot_hook(syn.on_snapshot_captured, replay_last=replay_last)
+    return syn
+
+
+async def default_fullscreen_branch_runner(step: Mapping[str, Any]) -> dict[str, Any]:
+    """Execute headless, input-dependent fullscreen branch logic without UI decoration."""
+    sid = str(step.get("id") or "step")
+    wctx = step.get("window_context") if isinstance(step.get("window_context"), Mapping) else {}
+    proc, title = str(wctx.get("process") or ""), str(wctx.get("title") or "")
+    reason, is_fs = str(wctx.get("fullscreen_reason") or "unknown"), bool(wctx.get("is_fullscreen"))
+    if sid == "suppress_ui_decorations":
+        return {"id": sid, "ok": True, "output": f"decorations={'suppressed' if is_fs else 'enabled'} reason={reason}"}
+    if sid == "capture_window_profile":
+        mon = "primary" if wctx.get("monitor_is_primary", True) else "secondary"
+        return {"id": sid, "ok": True, "output": f"profile={proc or 'unknown'} title={title[:48]} monitor={mon} reason={reason}"}
+    return {"id": sid, "ok": True, "output": f"plan_ready branch={sid} process={proc or 'unknown'} fullscreen={is_fs}"}
+
+
+def build_default_fullscreen_trigger() -> WindowPlanTriggerSpec:
+    """Return the default 2-wave headless branch plan triggered on fullscreen entry."""
+    return WindowPlanTriggerSpec(
+        trigger_id="fullscreen_enter_branch_plan", topic="win32_fullscreen_branches", event_kind="fullscreen_enter", cooldown_s=2.0,
+        steps=(
+            {"id": "capture_window_profile", "title": "Capture Fullscreen Window Profile", "depends_on": [], "when_fullscreen": "require"},
+            {"id": "suppress_ui_decorations", "title": "Suppress UI Decorations", "depends_on": [], "when_fullscreen": "require"},
+            {"id": "commit_headless_branch_plan", "title": "Commit Headless Branch Plan", "depends_on": ["capture_window_profile", "suppress_ui_decorations"], "when_fullscreen": "require"},
+        ),
+    )
+
+
+def bootstrap_win32_plan_fanout_synapse(
+    *, bus: Any = None, loop: asyncio.AbstractEventLoop | None = None, belief_graph: BeliefGraph | None = None,
+    primary_monitor_only: bool = False, bounds_tolerance_px: int = 2,
+) -> Win32WindowPlanFanoutSynapse:
+    """Instantiate, loop-bind, and register the default fullscreen plan-fanout synapse."""
+    syn = register_snapshot_hook(runner=default_fullscreen_branch_runner, belief_graph=belief_graph, bus=bus, primary_monitor_only=primary_monitor_only, bounds_tolerance_px=bounds_tolerance_px, set_default=True)
+    if loop is not None: syn.bind_loop(loop)
+    if "fullscreen_enter_branch_plan" not in {t["trigger_id"] for t in syn.list_triggers()}:
+        syn.register_trigger(build_default_fullscreen_trigger())
     return syn
