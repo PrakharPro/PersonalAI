@@ -35,7 +35,7 @@ from core.token_optimizer_sibling import (
 )
 from core.cognition import brain_claim_guard, failure_autopsy, rem_claim_guard_synapse, replay_arena
 from core.rag import live_cache_hook, live_recall_hook, token_cache_hook
-from core.synapses import brain_cognition_recall_synapse, brain_island_synapse
+from core.synapses import arena_admission_sibling, brain_cognition_recall_synapse, brain_island_synapse
 from core.personalities import (
     PersonaSettings,
     compose_dynamic_system_prompt,
@@ -3509,6 +3509,35 @@ class HybridBrain:
     def schedule_warmup(self, *args: Any, **kwargs: Any) -> asyncio.Task[dict[str, Any]] | None:
         """Schedule a single one-shot background warmup task on the active event loop."""
         return brain_island_synapse.schedule_warmup(self, *args, **kwargs)
+
+    def _evaluate_arena_admission(
+        self,
+        *,
+        oracle_passed: bool,
+        baseline_passed: bool,
+        elapsed_s: float = 0.0,
+        has_external_io: bool = False,
+        max_elapsed_s: float = arena_admission_sibling.DEFAULT_MAX_ELAPSED_S,
+        exam_id: str = "",
+        code_snippet: str = "",
+        metadata: Mapping[str, Any] | None = None,
+        vault: Any = None,
+        admit_to_vault: bool = False,
+    ) -> dict[str, Any]:
+        """Delegate Dual-Oracle Arena admission evaluation to arena_admission_sibling."""
+        return arena_admission_sibling.evaluate_admission(
+            self,
+            oracle_passed=oracle_passed,
+            baseline_passed=baseline_passed,
+            elapsed_s=elapsed_s,
+            has_external_io=has_external_io,
+            max_elapsed_s=max_elapsed_s,
+            exam_id=exam_id,
+            code_snippet=code_snippet,
+            metadata=metadata,
+            vault=vault,
+            admit_to_vault=admit_to_vault,
+        )
 
     def _ensure_thread_history(
         self, thread_id: str = "default"
