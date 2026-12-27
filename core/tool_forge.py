@@ -17,8 +17,8 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from core.bus import Event, Priority
+from core.cognition import ast_synthesis_compiler
 from core.tools import forge_bench
-from core.tools.evolution import executable_compiler
 from core.tools.registry import (
     ToolContext,
     ToolRegistry,
@@ -442,36 +442,24 @@ class ToolForge:
         compiler_mode = "raw_python"
         raw_code = str(code or "")
         raw_params: Mapping[str, Any] | None = parameters if isinstance(parameters, Mapping) else None
-        if skill_spec is not None and not raw_code.strip():
-            ok_cmp, compiled_src, compiled_params, compiler_mode, cmp_err = executable_compiler.compile_skill_spec(
-                name, description, code=raw_code, skill_spec=skill_spec, parameters=raw_params,
-            )
-            if not ok_cmp:
-                return {"ok": False, "stage": "compile", "error": cmp_err, "compiler_mode": compiler_mode}
-            raw_code = compiled_src
-            if raw_params is None:
-                raw_params = compiled_params
-        ok_ast, ast_err = _validate_tool_source(raw_code)
-        if not ok_ast:
-            return {"ok": False, "stage": "syntax", "error": ast_err}
-
         reg_name = str(name).strip().lower()
         if not reg_name.startswith("forged_"):
             reg_name = f"forged_{slug}"
         eff_tier = _parse_tier(tier)
-        eff_params = normalize_openai_schema(raw_params if isinstance(raw_params, Mapping) else {"type": "object", "properties": {}})
         eff_desc = str(description or f"Forged tool {reg_name}").strip()
 
         bench: dict[str, Any] | None = None
-        if verify_behavior:
-            compiled = executable_compiler.compile_and_verify_skill(
+        ast_synth_meta: dict[str, Any] | None = None
+        if verify_behavior or not raw_code.strip():
+            compiled = ast_synthesis_compiler.synthesize_and_verify_variants(
                 reg_name,
                 eff_desc,
                 code=raw_code,
                 skill_spec=skill_spec,
-                parameters=eff_params,
+                parameters=raw_params,
                 test_cases=test_cases,
                 workspace_root=workspace_root,
+                verify_behavior=verify_behavior,
             )
             bench = compiled.get("forge_bench")
             if not compiled.get("ok"):
@@ -484,8 +472,23 @@ class ToolForge:
                     "results": list(compiled.get("results") or ()),
                     "forge_bench": bench,
                     "compiler_mode": str(compiled.get("compiler_mode") or compiler_mode),
+                    "variants": list(compiled.get("variants") or ()),
                 }
+            raw_code = str(compiled.get("source") or raw_code)
+            if compiled.get("parameters"):
+                raw_params = compiled.get("parameters")
             compiler_mode = str(compiled.get("compiler_mode") or compiler_mode)
+            if verify_behavior:
+                ast_synth_meta = {
+                    "best_variant": compiled.get("best_variant"),
+                    "verified_count": int(compiled.get("verified_count") or 0),
+                    "call_graph_context": compiled.get("call_graph_context"),
+                }
+        ok_ast, ast_err = _validate_tool_source(raw_code)
+        if not ok_ast:
+            return {"ok": False, "stage": "syntax", "error": ast_err}
+
+        eff_params = normalize_openai_schema(raw_params if isinstance(raw_params, Mapping) else {"type": "object", "properties": {}})
 
         with self._lock:
             if not overwrite and slug in self._meta:
@@ -559,6 +562,8 @@ class ToolForge:
             }
             if bench is not None:
                 out["forge_bench"] = bench
+            if ast_synth_meta is not None:
+                out["ast_synthesis"] = ast_synth_meta
             return out
 
     def load_all(self) -> dict[str, Any]:
@@ -673,7 +678,7 @@ def register_forge_tools(registry: ToolRegistry, forge: ToolForge | None = None)
         raw_cases = args.get("test_cases") if isinstance(args.get("test_cases"), list) else None
         ws_root = Path(ctx.active_workspace_path) if getattr(ctx, "active_workspace_path", None) else None
         compiled = await asyncio.to_thread(
-            executable_compiler.compile_and_verify_skill,
+            ast_synthesis_compiler.synthesize_and_verify_variants,
             str(args.get("name") or ""),
             str(args.get("description") or ""),
             code=code,
@@ -719,6 +724,11 @@ def register_forge_tools(registry: ToolRegistry, forge: ToolForge | None = None)
                 **res,
                 "compiler_mode": str(compiled.get("compiler_mode") or "raw_python"),
                 "forge_bench": compiled.get("forge_bench"),
+                "ast_synthesis": {
+                    "best_variant": compiled.get("best_variant"),
+                    "verified_count": int(compiled.get("verified_count") or 0),
+                    "call_graph_context": compiled.get("call_graph_context"),
+                },
             }
         return ToolResult(
             ok=bool(res.get("ok")),
@@ -759,7 +769,8 @@ def register_forge_tools(registry: ToolRegistry, forge: ToolForge | None = None)
             name="forge_tool",
             description=(
                 "Invent, self-test in an isolated subprocess, persist, and hot-load a permanent new Python tool "
-                "live into Kiri's ToolRegistry with zero restart. Module code must define `def run(args, ctx)` or `async def run(args, ctx)`."
+                "live into Kiri's ToolRegistry with zero restart. Module code must define `def run(args, ctx)` or `async def run(args, ctx)`. "
+                "Omitting both `code` and `skill_spec` auto-synthesizes and verifies executable Python variants via the AST call-graph compiler."
             ),
             parameters={
                 "type": "object",
