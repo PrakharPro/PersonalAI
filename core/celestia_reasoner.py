@@ -17,7 +17,7 @@ import uuid
 
 from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
-from core.cognition import compute_escalator, failure_autopsy, reasoner_claim_guard
+from core.cognition import bughunt_investigator, compute_escalator, failure_autopsy, reasoner_claim_guard
 from core.cognition.belief_ledger_synapse import BeliefLedgerSynapse
 from core.reasoner import failure_aware_reasoner
 from core.recall import DEFAULT_RECALL_DB_PATH, TemporalRecallEngine
@@ -509,6 +509,28 @@ class CelestiaReasoner:
                 return dict(r)
         return None
 
+    def investigate_failure(
+        self,
+        traceback_text: str,
+        *,
+        repo_root: str | Path | None = None,
+        belief_graph: BeliefGraph | None = None,
+        max_hops: int = 4,
+        topic: str = "",
+    ) -> dict[str, Any]:
+        """Run multi-hop bug-hunt localization and emit completion event."""
+        eff_root = Path(repo_root).resolve() if repo_root is not None else PROJECT_ROOT
+        eff_bg = belief_graph if belief_graph is not None else self._belief_graph
+        report = bughunt_investigator.investigate_failure(
+            eff_root,
+            traceback_text=traceback_text,
+            belief_graph=eff_bg,
+            max_hops=max_hops,
+            topic=topic,
+        )
+        self._emit(self._bus, "celestia.bughunt.completed", report, priority=Priority.NORMAL)
+        return report
+
     async def _run_branch(
         self,
         problem: str,
@@ -896,6 +918,12 @@ class CelestiaReasoner:
             "claim_verification": claim_ver.to_dict(),
             "claim_guard": claim_guard_payload,
         }
+        if bughunt_investigator.has_traceback(clean_problem):
+            result["bughunt_investigation"] = bughunt_investigator.investigate_failure(
+                eff_ws or PROJECT_ROOT,
+                traceback_text=clean_problem,
+                belief_graph=eff_belief_graph,
+            )
         self._runs.append(result)
         self._runs = self._runs[-self._max_history :]
         self._persist()
