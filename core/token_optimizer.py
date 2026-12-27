@@ -13,7 +13,7 @@ from typing import Any, Final
 import uuid
 
 from core.bus import Event, Priority
-from core.cognition import synthesis_executor
+from core.cognition import context_mdl_compressor, synthesis_executor
 from core.rag.token_cache_hook import LiveChatContextCache
 from core.token_optimizer_sibling import (
     TokenPathCache,
@@ -663,8 +663,9 @@ class TokenOptimizer:
         source_code: str | None = None,
         entry_func: str | None = None,
         test_cases: Sequence[dict[str, Any]] | None = None,
+        context_text: str | None = None,
     ) -> dict[str, Any]:
-        """Classify turn complexity, resolve effective tier, and optionally synthesize verified code variants."""
+        """Classify turn complexity, resolve effective tier, and optionally compress context or synthesize variants."""
         routing = self.classify_complexity(
             user_text,
             has_attachments=has_attachments,
@@ -676,6 +677,10 @@ class TokenOptimizer:
             governor=governor,
         )
         result: dict[str, Any] = {**routing, "effective_tier": effective_tier, "synthesis": None}
+        if context_text is not None and self.enabled:
+            comp_text, comp_metrics = self.compress_context(context_text)
+            result["compressed_context"] = comp_text
+            result["context_compression"] = comp_metrics
         if source_code and self.enabled:
             result["synthesis"] = synthesis_executor.synthesize_and_verify_variants(
                 source_code,
@@ -809,6 +814,55 @@ class TokenOptimizer:
         if not enabled:
             return str(text or ""), 0
         return fold_tool_output(text, tool_name=tool_name, max_chars=max_chars, cache=self._cache)
+
+    def compress_context(
+        self,
+        text: str,
+        *,
+        target_ratio: float = 0.35,
+        max_chars: int | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Compress context losslessly via MDL compressor when optimization is enabled."""
+        raw = str(text or "")
+        with self._lock:
+            enabled = self._enabled and self._tool_output_compression
+        if not enabled:
+            return raw, {
+                "compressed": raw,
+                "original_chars": len(raw),
+                "compressed_chars": len(raw),
+                "chars_saved": 0,
+                "reduction_ratio": 0.0,
+                "reduction_pct": 0.0,
+                "lossless": True,
+                "bypassed": True,
+            }
+        cache_key = self._cache.make_key("mdl_ctx", round(float(target_ratio), 4), max_chars, raw)
+        hit, cached = self._cache.get(cache_key)
+        if hit and isinstance(cached, tuple) and len(cached) == 2:
+            return cached[0], dict(cached[1])
+        compressed = context_mdl_compressor.compress_context_lossless(
+            raw,
+            target_ratio=target_ratio,
+            max_chars=max_chars,
+        )
+        orig_len = len(raw)
+        comp_len = len(compressed)
+        ratio = round(1.0 - (comp_len / max(1, orig_len)), 6) if orig_len > 0 else 0.0
+        verification = context_mdl_compressor.verify_lossless_invariants(raw, compressed)
+        metrics: dict[str, Any] = {
+            "compressed": compressed,
+            "original_chars": orig_len,
+            "compressed_chars": comp_len,
+            "chars_saved": max(0, orig_len - comp_len),
+            "reduction_ratio": ratio,
+            "reduction_pct": round(ratio * 100.0, 2),
+            "lossless": bool(verification["lossless"]),
+            "invariants_preserved": int(verification["retained_invariants"]),
+            "missing_invariants": verification["missing"],
+        }
+        self._cache.set(cache_key, (compressed, metrics))
+        return compressed, dict(metrics)
 
     def record_turn_routing(
         self,
