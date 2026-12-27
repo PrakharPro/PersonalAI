@@ -457,6 +457,30 @@ def test_all_preexisting_repo_toolspecs_mapped() -> None:
     assert missing == [], f"Unmapped ToolSpecs: {missing}"
 
 
+def test_app_studio_desktop_tools_authority_scoping_and_darwin_l2(tmp_path: Path) -> None:
+    from core.rsi.athena.darwin_ladder import _l2_shade_authority_coverage
+
+    assert resolve_tool_authorities("app_studio_window_context") == ("app_studio",)
+    assert resolve_tool_authorities("app_studio_desktop_action") == ("app_studio",)
+
+    hp = HeavenlyPrinciples(state_path=tmp_path / "hp.json")
+    reg = _make_test_registry()
+    scoped_before = hp.build_scoped_registry("space", reg)
+    assert scoped_before.get("app_studio_window_context") is not None
+    assert scoped_before.get("app_studio_desktop_action") is not None
+
+    hp.strip_authority("space", "app_studio", transfer_to="death", reason="audit")
+    scoped_after = hp.build_scoped_registry("space", reg)
+    assert scoped_after.get("app_studio_window_context") is None
+    assert scoped_after.get("app_studio_desktop_action") is None
+    assert scoped_after.resolve_effective_tier("app_studio_window_context", trust_mode="supervised") == ToolTier.BLOCKED
+    assert scoped_after.resolve_effective_tier("app_studio_desktop_action", trust_mode="supervised") == ToolTier.BLOCKED
+
+    ok, detail = _l2_shade_authority_coverage(Path(__file__).resolve().parent.parent)
+    assert ok is True, detail
+    assert "unmapped=[]" in detail
+
+
 @pytest.mark.asyncio
 async def test_brain_token_optimizer_nano_tool_expand_and_compression(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("GEMINI_API_KEY", "test-key-v11")
