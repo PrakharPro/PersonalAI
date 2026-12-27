@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from core.cognition import replay_arena_evaluator
+from core.memory_eviction_hook import MemoryEvictionHook
 from core.synapses import recall_autopsy_hook
 
 _OVERBROAD_PATTERNS = frozenset({"", ".", ".*", ".+", "^.*$", r"\s*", r"\w+"})
@@ -247,6 +248,8 @@ class FailureAutopsyEngine:
         max_prompt_tokens: int = 160,
         verify_min_occurrences: int = 2,
         recall_engine: Any = None,
+        memory_eviction_hook: MemoryEvictionHook | None = None,
+        memory_store: Any = None,
     ) -> None:
         self.rent_grace_period = max(1, int(rent_grace_period))
         self.min_roi = max(0.0, float(min_roi))
@@ -254,6 +257,11 @@ class FailureAutopsyEngine:
         self.max_prompt_tokens = max(16, int(max_prompt_tokens))
         self.verify_min_occurrences = max(1, int(verify_min_occurrences))
         self._recall_engine = recall_engine
+        self._memory_eviction_hook = (
+            memory_eviction_hook
+            if memory_eviction_hook is not None
+            else MemoryEvictionHook(memory_store=memory_store, autopsy_engine=self)
+        )
         self._lock = threading.RLock()
         self._rules: dict[str, AvoidanceRule] = {}
 
@@ -335,6 +343,55 @@ class FailureAutopsyEngine:
             )
             self._rules[rule_id] = rule
             return rule
+
+    def record_avoidance_rule(
+        self,
+        error: Mapping[str, Any] | str,
+        *,
+        tool_name: str | None = None,
+        replay_outcome: str | bool | None = None,
+        verify: bool = False,
+        source_kind: str | None = None,
+        eviction_hook: MemoryEvictionHook | None = None,
+        clean_controls: Sequence[str] | None = None,
+    ) -> AvoidanceRule:
+        """Record an avoidance rule and prune zero-ROI memories on negative replay outcomes."""
+        if isinstance(error, Mapping):
+            payload: Mapping[str, Any] | str = dict(error)
+            if tool_name and not (payload.get("tool") or payload.get("tool_name")):
+                payload = {**payload, "tool": tool_name}
+        elif tool_name:
+            payload = {"tool": tool_name, "error": str(error or "")}
+        else:
+            payload = error
+
+        rule = self.record_failure(payload)
+        with self._lock:
+            if source_kind:
+                rule.source_kind = str(source_kind)
+        if verify:
+            self.verify_rule_replay(rule, clean_controls=clean_controls)
+
+        outcome_norm = str(replay_outcome or "").strip().lower() if not isinstance(replay_outcome, bool) else ""
+        is_negative_replay = (
+            replay_outcome is False
+            or outcome_norm in ("negative", "failed", "fail", "miss", "regression")
+            or (verify and not rule.verified)
+        )
+        if is_negative_replay:
+            hook = eviction_hook if eviction_hook is not None else self._memory_eviction_hook
+            if hook is not None:
+                eviction_res = hook.prune_zero_roi_islands(
+                    trigger_pattern=rule.trigger_pattern,
+                    error_type=rule.error_type,
+                    tool_name=rule.tool_name,
+                    negative_replay=True,
+                )
+                with self._lock:
+                    trace = dict(rule.recall_trace) if isinstance(rule.recall_trace, Mapping) else {}
+                    trace["memory_eviction"] = eviction_res
+                    rule.recall_trace = trace
+        return rule
 
     def record_user_correction(
         self,
@@ -571,7 +628,7 @@ class FailureAutopsyEngine:
         with self._lock:
             before_ids = set(self._rules.keys())
             for err in errors_in:
-                rule = self.record_failure(err)
+                rule = self.record_avoidance_rule(err)
                 if rule.rule_id not in before_ids:
                     new_signatures.append(rule.signature_id)
                     before_ids.add(rule.rule_id)

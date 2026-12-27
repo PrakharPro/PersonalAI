@@ -5670,6 +5670,22 @@ class HybridBrain:
             is_user_reply=is_user_reply,
             invalidate_fn=self.invalidate_context_cache,
         )
+        rag_live_res = await live_cache_hook.retrieve_live_chat_context(
+            self,
+            context=ctx,
+            user_text=user_text,
+            is_user_reply=is_user_reply,
+            privacy_mode=privacy_active,
+            isolated=isolated,
+        )
+        if rag_live_res.get("lines"):
+            ctx = replace(
+                ctx,
+                retrieved_memories=live_cache_hook.merge_rag_context_lines(
+                    ctx.retrieved_memories,
+                    rag_live_res["lines"],
+                ),
+            )
         temporal_res = live_recall_hook.invalidate_on_chat_recall(
             self,
             context=ctx,
