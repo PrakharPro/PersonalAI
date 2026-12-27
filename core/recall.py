@@ -19,7 +19,7 @@ from core.cognition import (
     rem_consolidation_recall_hook,
     rem_failure_consolidation_synapse,
 )
-from core.synapses import memory_store_sibling
+from core.synapses import dev_log_tailer_memory_synapse, memory_store_sibling
 from core.synapses.dev_log_tailer_recall_synapse import register_dev_log_tailer_recall_hook
 from core.synapses.temporal_recall_sibling import (
     TemporalRecallSibling,
@@ -192,6 +192,7 @@ class TemporalRecallEngine:
         self._last_avoidance_report: dict[str, Any] = {}
         self._memory_sibling = memory_store_sibling.MemoryStoreSibling(memory_store=memory_store)
         self._last_invalidation_report: dict[str, Any] = {}
+        self._last_dev_log_ingest_report: dict[str, Any] = {}
         self._last_claim_falsification_report: dict[str, Any] = {}
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
@@ -597,6 +598,16 @@ class TemporalRecallEngine:
     ) -> list[dict[str, Any]]:
         """Run memory-store invalidation hook, then execute consolidated temporal recall."""
         eff_root = workspace_root if workspace_root is not None else self.workspace_root
+        try:
+            self._last_dev_log_ingest_report = dev_log_tailer_memory_synapse.ingest_redacted_tailer_signals(
+                self,
+                workspace_root=eff_root,
+                memory_store=self._memory_store,
+                now=now,
+            )
+        except Exception as exc:
+            logger.debug("dev_log_tailer memory synapse ingest failed: %s", exc)
+            self._last_dev_log_ingest_report = {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
         inv_report = memory_store_sibling.invalidate_on_recall(
             self,
             query=query,
@@ -635,6 +646,9 @@ class TemporalRecallEngine:
             report_out=falsification_report,
         )
         self._last_claim_falsification_report = falsification_report
+        if verified and self._last_dev_log_ingest_report:
+            tailer_meta = dict(self._last_dev_log_ingest_report)
+            verified = [{**item, "dev_log_tailer": tailer_meta} for item in verified]
         return verified
 
     def search(
