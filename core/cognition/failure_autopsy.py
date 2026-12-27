@@ -10,6 +10,7 @@ import time
 from typing import Any
 
 from core.cognition import replay_arena_evaluator
+from core.cognition.godel_lineage_archive import GodelLineageArchive, classify_loc_bin
 from core.memory_eviction_hook import MemoryEvictionHook
 from core.synapses import failure_autopsy_ledger_synapse, recall_autopsy_hook
 
@@ -763,6 +764,8 @@ class FailureAutopsyEngine:
         max_rules: int | None = None, max_prompt_tokens: int | None = None,
         belief_graph: Any = None, belief_db_path: Any = None,
         workspace_root: Any = None, ledger_topic: str = "",
+        lineage_archive: GodelLineageArchive | None = None,
+        parent_variant_id: str | None = None,
     ) -> dict[str, Any]:
         """Synthesize rules from autopsy inputs, then run replay-arena MDL evaluation and pruning."""
         errors_in: list[Mapping[str, Any] | str] = list(tool_errors or ())
@@ -815,6 +818,20 @@ class FailureAutopsyEngine:
             db_path=belief_db_path if belief_db_path is not None else self._belief_db_path,
             workspace_root=workspace_root if workspace_root is not None else self._workspace_root,
         )
+        lineage_variant_id: str | None = None
+        if lineage_archive is not None:
+            total_rules = max(1, len(active_dicts) + len(pruned_dicts))
+            autopsy_score = round((len(verified_dicts) + 0.5 * len(active_dicts)) / (1.5 * total_rules), 4)
+            lineage_variant_id = lineage_archive.record_variant(
+                domain=ledger_topic or "debugging",
+                gear="autopsy",
+                loc_bin=classify_loc_bin(report.prompt_tokens_used),
+                score=autopsy_score,
+                parent_id=parent_variant_id,
+                summary=f"autopsy active={len(active_dicts)} verified={len(verified_dicts)} pruned={len(pruned_dicts)}",
+                source="failure_autopsy",
+                metadata={"active_count": len(active_dicts), "verified_count": len(verified_dicts), "pruned_count": len(pruned_dicts)},
+            )
         return {
             "active_rules": active_dicts, "verified_rules": verified_dicts,
             "pruned_rules": pruned_dicts, "evaluation": report.to_dict(),
@@ -824,6 +841,7 @@ class FailureAutopsyEngine:
             "prompt_block": format_avoidance_rules_block(active_dicts),
             "ledger_evidence": ledger_evidence,
             "ast_call_edges": list(ledger_evidence.get("ast_edges") or ()),
+            "lineage_variant_id": lineage_variant_id,
         }
 
 

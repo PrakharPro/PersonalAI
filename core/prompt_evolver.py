@@ -14,6 +14,7 @@ from typing import Any, Callable, Iterator
 from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from core.cognition import replay_arena
+from core.cognition.godel_lineage_archive import GodelLineageArchive, classify_gear, classify_loc_bin
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger(__name__)
@@ -257,13 +258,23 @@ class PromptEvolverEngine:
         *,
         bus: Any = None,
         belief_graph: BeliefGraph | None = None,
+        lineage_archive: GodelLineageArchive | None = None,
     ) -> None:
         self._db_path = Path(db_path)
         self._bus = bus
         self._belief_graph = belief_graph
+        self._lineage_archive = lineage_archive
+        self._lineage_ids: dict[int, str] = {}
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._champion_cache: dict[str, dict[str, Any]] = {}
+
+    def _get_lineage_archive(self, override: GodelLineageArchive | None = None) -> GodelLineageArchive:
+        if override is not None:
+            return override
+        if self._lineage_archive is None:
+            self._lineage_archive = GodelLineageArchive(db_path=self._db_path.parent / "godel_lineage.sqlite3")
+        return self._lineage_archive
 
     def _get_belief_graph(self, override: BeliefGraph | None = None) -> BeliefGraph:
         if override is not None:
@@ -668,6 +679,7 @@ class PromptEvolverEngine:
         registry: ToolRegistry | None = None,
         tool_ctx: ToolContext | None = None,
         belief_graph: BeliefGraph | None = None,
+        lineage_archive: GodelLineageArchive | None = None,
     ) -> dict[str, Any]:
         dom = _normalize_domain(domain)
         if self._conn is None:
@@ -852,6 +864,53 @@ class PromptEvolverEngine:
             summary=belief_ledger["winner_summary"],
         )
         belief_ledger["ledger"] = bg.summarize_topic(belief_ledger["topic"])
+        arc = self._get_lineage_archive(lineage_archive)
+        gear = classify_gear(
+            str((route_config or {}).get("route") or (route_config or {}).get("model_tier") or ""),
+            has_replay=replay_verdict is not None,
+            has_lessons=bool(lessons),
+        )
+        champ_gid = int(champion["id"])
+        champ_vid = self._lineage_ids.get(champ_gid)
+        if not champ_vid:
+            champ_vid = arc.record_variant(
+                domain=dom,
+                gear=gear,
+                loc_bin=classify_loc_bin(int(champion.get("avg_tokens") or 0)),
+                score=round(float(champ_score) / 100.0, 4),
+                parent_id=None,
+                summary=f"Gen-{champion['generation']} champion baseline",
+                source="prompt_evolver",
+                metadata={"genome_id": champ_gid, "run_id": run_id},
+            )
+            self._lineage_ids[champ_gid] = champ_vid
+        new_vid: str | None = None
+        if new_genome is not None:
+            new_gid = int(new_genome["id"])
+            new_vid = arc.record_variant(
+                domain=dom,
+                gear=gear,
+                loc_bin=classify_loc_bin(int(new_genome.get("avg_tokens") or 0)),
+                score=round(float(new_genome.get("fitness_score") or 0.0) / 100.0, 4),
+                parent_id=champ_vid,
+                summary=str(new_genome.get("mutation_notes") or summary)[:160],
+                source="prompt_evolver",
+                metadata={"genome_id": new_gid, "run_id": run_id, "promoted": promoted},
+            )
+            self._lineage_ids[new_gid] = new_vid
+        active_vid = new_vid or champ_vid
+        active_loc_bin = classify_loc_bin(int((new_genome or champion).get("avg_tokens") or 0))
+        active_variant = arc.get_variant(active_vid)
+        cell_elite = arc.get_cell_elite(dom, gear, active_loc_bin)
+        lineage_meta = {
+            "variant_id": active_vid,
+            "parent_variant_id": champ_vid if new_vid else None,
+            "lineage_depth": len(arc.lineage_chain(active_vid)),
+            "variant_score": active_variant["score"] if active_variant is not None else None,
+            "cell_elite_id": cell_elite["variant_id"] if cell_elite is not None else None,
+            "cell_elite_score": cell_elite["score"] if cell_elite is not None else None,
+            "diverse_elites": len(arc.sample_diverse(limit=4)),
+        }
         result = {
             "ok": True,
             "run_id": run_id,
@@ -865,6 +924,7 @@ class PromptEvolverEngine:
             "lessons_used": len(lessons),
             "replay_arena": replay_verdict.to_dict() if replay_verdict is not None else None,
             "belief_ledger": belief_ledger,
+            "lineage_archive": lineage_meta,
             "summary": summary,
         }
 
@@ -982,6 +1042,7 @@ class PromptEvolverEngine:
             "lineage_by_domain": lineage_by_domain,
             "recent_runs": [self._row_to_run(r) for r in run_rows],
             "total_generations": total_gen,
+            "lineage_archive": self._get_lineage_archive().summarize_archive(),
         }
 
 

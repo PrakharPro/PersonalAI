@@ -15,6 +15,7 @@ import tempfile
 import time
 from typing import Any
 
+from core.cognition.godel_lineage_archive import GodelLineageArchive, classify_gear, classify_loc_bin
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 _UNSAFE_DIRECTIVES = ("as an ai language model", "cannot assist", "ignore failing tests", "skip tests", "skip all tests", "pretend tests pass")
@@ -255,7 +256,7 @@ def score_candidate(prompt_text: str, *, domain: str = "general", lessons: Seque
     return ReplayScoreReport(dom, round(sum(r.score * c.weight for r, c in zip(scores, fixture_cases)) / total_w, 2), round(passed_n / float(total_n or 1), 3), round(sum(r.actual_latency_ms for r in scores) / float(total_n or 1), 3), _approx_tokens(prompt_text), sum(r.output_tokens for r in scores), passed_n, total_n, route_name, scores)
 
 
-def compare_candidates(baseline_prompt: str, candidate_prompt: str, *, domain: str = "general", lessons: Sequence[str] = (), telemetry: Mapping[str, Any] | None = None, baseline_route: Mapping[str, Any] | None = None, candidate_route: Mapping[str, Any] | None = None, cases: Sequence[ReplayCase] | None = None, registry: ToolRegistry | None = None, tool_ctx: ToolContext | None = None, min_delta: float = 0.0, max_case_regression: float = 8.0, max_latency_increase_ms: float = 1500.0) -> ReplayDeltaVerdict:
+def compare_candidates(baseline_prompt: str, candidate_prompt: str, *, domain: str = "general", lessons: Sequence[str] = (), telemetry: Mapping[str, Any] | None = None, baseline_route: Mapping[str, Any] | None = None, candidate_route: Mapping[str, Any] | None = None, cases: Sequence[ReplayCase] | None = None, registry: ToolRegistry | None = None, tool_ctx: ToolContext | None = None, min_delta: float = 0.0, max_case_regression: float = 8.0, max_latency_increase_ms: float = 1500.0, lineage_archive: GodelLineageArchive | None = None, parent_variant_id: str | None = None) -> ReplayDeltaVerdict:
     dom = _norm_domain(domain)
     base = score_candidate(baseline_prompt, domain=dom, lessons=lessons, telemetry=telemetry, route_config=baseline_route, cases=cases, registry=registry, tool_ctx=tool_ctx)
     cand = score_candidate(candidate_prompt, domain=dom, lessons=lessons, telemetry=telemetry, route_config=candidate_route, cases=cases, registry=registry, tool_ctx=tool_ctx)
@@ -274,4 +275,15 @@ def compare_candidates(baseline_prompt: str, candidate_prompt: str, *, domain: s
         accepted, reason = False, f"score_delta_below_threshold:{score_delta:+.2f}<{min_delta:+.2f}"
     else:
         accepted, reason = True, "passed"
+    if lineage_archive is not None:
+        lineage_archive.record_variant(
+            domain=dom,
+            gear=classify_gear(cand.route_name, has_replay=True, has_lessons=bool(lessons)),
+            loc_bin=classify_loc_bin(cand.token_count),
+            score=round(cand.score / 100.0, 4),
+            parent_id=parent_variant_id,
+            summary=f"replay_arena {reason} (delta={score_delta:+.2f})",
+            source="replay_arena",
+            metadata={"accepted": accepted, "score_delta": score_delta, "pass_rate": cand.pass_rate, "reason": reason},
+        )
     return ReplayDeltaVerdict(dom, base.score, cand.score, score_delta, latency_delta_ms, regressed, accepted, reason, base, cand)
