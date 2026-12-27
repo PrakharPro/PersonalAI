@@ -714,6 +714,79 @@ class FailureAutopsyEngine:
             "lineage_variant_id": lineage_variant_id,
         }
 
+    def autopsy_prompt_variant(
+        self,
+        *,
+        domain: str,
+        prompt_text: str,
+        failure_reason: str,
+        fitness_score: float = 0.0,
+        champion_score: float = 0.0,
+        variant_id: int | None = None,
+        zero_roi_lines: Sequence[str] = (),
+        clean_controls: Sequence[str] | None = None,
+        belief_graph: Any = None,
+        belief_db_path: Any = None,
+        workspace_root: Any = None,
+    ) -> dict[str, Any]:
+        """Autopsy a failed prompt variant, verify a replay avoidance rule, and optionally record ledger evidence."""
+        dom = str(domain or "general").strip().lower() or "general"
+        reason = str(failure_reason or "below_champion_fitness").strip() or "below_champion_fitness"
+        clean_prompt = str(prompt_text or "").strip()
+        zero_lines = [str(line).strip() for line in zero_roi_lines if str(line).strip()]
+        snippet = zero_lines[0][:120] if zero_lines else clean_prompt[:120]
+        error_payload = {
+            "tool": f"prompt_evolver:{dom}",
+            "error": (
+                f"PromptVariantFailure({reason}): "
+                f"score={float(fitness_score):.2f} vs champion={float(champion_score):.2f} | {snippet}"
+            ),
+        }
+        replay_samples: list[str] = []
+        seen_samples: set[str] = set()
+        for sample in (clean_prompt, *zero_lines):
+            if sample and sample not in seen_samples:
+                seen_samples.add(sample)
+                replay_samples.append(sample)
+
+        autopsy = self.run_autopsy(
+            error_payload,
+            verify=True,
+            replay_samples=replay_samples or None,
+            clean_controls=clean_controls,
+            source_kind="prompt_variant_failure",
+            prune=True,
+        )
+        tokens_reclaimed = sum(max(1, len(line.split())) for line in zero_lines)
+        eff_bg = belief_graph if belief_graph is not None else self._belief_graph
+        eff_db = belief_db_path if belief_db_path is not None else self._belief_db_path
+        ledger_evidence: dict[str, Any] | None = None
+        if eff_bg is not None or eff_db is not None:
+            ledger_evidence = failure_autopsy_ledger_synapse.record_autopsy_evidence(
+                active_rules=[autopsy["rule"]],
+                pruned_rules=autopsy["pruned_rules"],
+                tool_errors=[error_payload],
+                prompt_text=clean_prompt,
+                topic=f"prompt_evolution_autopsy:{dom}",
+                belief_graph=eff_bg,
+                db_path=eff_db,
+                workspace_root=workspace_root if workspace_root is not None else self._workspace_root,
+            )
+        return {
+            "domain": dom,
+            "variant_id": variant_id,
+            "failure_reason": reason,
+            "fitness_score": round(float(fitness_score), 2),
+            "champion_score": round(float(champion_score), 2),
+            "signature": autopsy["signature"],
+            "rule": autopsy["rule"],
+            "verification": autopsy["verification"],
+            "pruned_rules": autopsy["pruned_rules"],
+            "zero_roi_lines": zero_lines,
+            "tokens_reclaimed": tokens_reclaimed,
+            "ledger_evidence": ledger_evidence,
+        }
+
 
 _DEFAULT_ENGINE = FailureAutopsyEngine()
 
@@ -777,4 +850,36 @@ def record_and_prune(
         max_rules=max_rules,
         max_prompt_tokens=max_prompt_tokens,
         clean_controls=clean_controls,
+    )
+
+
+def autopsy_prompt_variant(
+    *,
+    domain: str,
+    prompt_text: str,
+    failure_reason: str,
+    fitness_score: float = 0.0,
+    champion_score: float = 0.0,
+    variant_id: int | None = None,
+    zero_roi_lines: Sequence[str] = (),
+    clean_controls: Sequence[str] | None = None,
+    belief_graph: Any = None,
+    belief_db_path: Any = None,
+    workspace_root: Any = None,
+    engine: FailureAutopsyEngine | None = None,
+) -> dict[str, Any]:
+    """Autopsy a failed prompt variant using the specified or default FailureAutopsyEngine."""
+    target = engine if engine is not None else _DEFAULT_ENGINE
+    return target.autopsy_prompt_variant(
+        domain=domain,
+        prompt_text=prompt_text,
+        failure_reason=failure_reason,
+        fitness_score=fitness_score,
+        champion_score=champion_score,
+        variant_id=variant_id,
+        zero_roi_lines=zero_roi_lines,
+        clean_controls=clean_controls,
+        belief_graph=belief_graph,
+        belief_db_path=belief_db_path,
+        workspace_root=workspace_root,
     )
