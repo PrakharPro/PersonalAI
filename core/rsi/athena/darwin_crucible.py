@@ -203,7 +203,7 @@ _CRUCIBLE_SPECS: tuple[dict[str, Any], ...] = (
         "epic_id": "epic_mind_explorer_ui",
         "slug": "epic4-mind-explorer-panel",
         "title": "Epic 4.2: Interactive MindExplorerPanel & ClaimAuditBanner UI",
-        "files_in_scope": ["web/src/components/celestia/modules/MindExplorerPanel.tsx", "web/src/components/chat/ClaimAuditBanner.tsx"],
+        "files_in_scope": ["web/src/views/CelestiaView.tsx", "web/src/components/ChatStage.tsx", "web/src/components/celestia/modules/MindExplorerPanel.tsx", "web/src/components/chat/ClaimAuditBanner.tsx"],
         "arch": "Build and mount MindExplorerPanel.tsx and ClaimAuditBanner.tsx consuming /api/mind/belief-graph and /api/mind/code-graph/blast-radius.",
         "fn": _l3_workbench_claim_audit_and_mind_ui,
     },

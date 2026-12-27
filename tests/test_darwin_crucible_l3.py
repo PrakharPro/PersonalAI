@@ -54,3 +54,20 @@ def test_darwin_ladder_gates_l2_6_behind_stage_1_1(tmp_path: Path) -> None:
     assert by_id["l2_belief_graph_live_chat_rows"]["passed"] is False
     emitted_slugs = {bp["slug"] for bp in res["failing_blueprints"]}
     assert "epic1-belief-graph-chat-telemetry" not in emitted_slugs
+
+
+def test_darwin_ladder_does_not_pollute_live_belief_graph() -> None:
+    import sqlite3
+
+    bg_db = PROJECT_ROOT / "data" / "belief_graph.sqlite3"
+    if not bg_db.is_file():
+        return
+    with sqlite3.connect(bg_db) as conn:
+        before_h = conn.execute("SELECT COUNT(*) FROM hypotheses").fetchone()[0]
+        before_e = conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0]
+    run_darwin_ladder(PROJECT_ROOT)
+    with sqlite3.connect(bg_db) as conn:
+        after_h = conn.execute("SELECT COUNT(*) FROM hypotheses").fetchone()[0]
+        after_e = conn.execute("SELECT COUNT(*) FROM evidence").fetchone()[0]
+    assert after_h == before_h, f"Benchmark polluted live hypotheses: {before_h} -> {after_h}"
+    assert after_e == before_e, f"Benchmark polluted live evidence: {before_e} -> {after_e}"

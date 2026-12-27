@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from pathlib import Path
 import re
+import tempfile
 import time
 from typing import Any
 
@@ -111,7 +112,9 @@ def _l2_brain_verify_before_speak(root: Path) -> tuple[bool, str]:
         )
 
     brain._call_cloud_full = _fake_cloud  # type: ignore[method-assign]
-    resp = asyncio.run(brain.respond("Where is ghost_fn implemented?"))
+    with tempfile.TemporaryDirectory() as td:
+        brain._belief_db_path = Path(td) / "probe_belief_graph.sqlite3"  # type: ignore[attr-defined]
+        resp = asyncio.run(brain.respond("Where is ghost_fn implemented?"))
     bubble = str(getattr(resp, "bubble", "") or "")
     flagged = any(tok in bubble.lower() for tok in ("unverified", "falsified", "not found", "missing"))
     return flagged, f"flagged={flagged}, bubble_preview={bubble[:90]!r}"

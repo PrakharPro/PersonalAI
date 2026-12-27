@@ -45,8 +45,8 @@ GEN2_SUPERPOWER_EPICS: tuple[dict[str, Any], ...] = (
             {
                 "slug": "epic1-workbench-claim-audit-ui", "title": "Epic 1.3: Workbench Claim-Audit Verification Banner",
                 "track": "feature", "domain": "kiri_core", "priority": 8,
-                "parent_files": ("core/cognition/brain_claim_guard.py",), "done_marker_file": "web/src/components/chat/ClaimAuditBanner.tsx",
-                "files_in_scope": ["web/src/components/chat/ClaimAuditBanner.tsx", "tests/test_epic1_claim_audit_ui.py"],
+                "parent_files": ("core/cognition/brain_claim_guard.py", "web/src/components/ChatStage.tsx"), "done_marker_file": "web/src/components/chat/ClaimAuditBanner.tsx",
+                "files_in_scope": ["web/src/components/ChatStage.tsx", "web/src/components/chat/ClaimAuditBanner.tsx", "tests/test_epic1_claim_audit_ui.py"],
                 "problem_statement": "Users cannot see which file/symbol claims were verified or falsified inside Workbench Chat.",
                 "user_value": "Shows compact verified/falsified citation badges right below coding replies.",
                 "proposed_architecture": "Create web/src/components/chat/ClaimAuditBanner.tsx (<=200 LOC) rendering verified/falsified counts and expandable details.",
@@ -129,8 +129,8 @@ GEN2_SUPERPOWER_EPICS: tuple[dict[str, Any], ...] = (
             {
                 "slug": "epic4-mind-explorer-panel", "title": "Epic 4.2: Interactive MindExplorerPanel in Celestia UI",
                 "track": "feature", "domain": "celestia", "priority": 8,
-                "parent_files": ("core/web_server_mind_routes.py",), "done_marker_file": "web/src/components/celestia/modules/MindExplorerPanel.tsx",
-                "files_in_scope": ["web/src/components/celestia/modules/MindExplorerPanel.tsx", "tests/test_epic4_mind_panel.py"],
+                "parent_files": ("core/web_server_mind_routes.py", "web/src/views/CelestiaView.tsx"), "done_marker_file": "web/src/components/celestia/modules/MindExplorerPanel.tsx",
+                "files_in_scope": ["web/src/views/CelestiaView.tsx", "web/src/components/celestia/modules/MindExplorerPanel.tsx", "tests/test_epic4_mind_panel.py"],
                 "problem_statement": "BeliefGraph hypotheses and blast-radius maps are invisible in the desktop UI.",
                 "user_value": "Visualizes competing hypotheses, confidence bars, and impacted files interactively.",
                 "proposed_architecture": "Build web/src/components/celestia/modules/MindExplorerPanel.tsx (<=280 LOC) calling the mind API routes.",

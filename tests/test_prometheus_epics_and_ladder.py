@@ -91,7 +91,9 @@ def test_epic_stages_unlock_strictly_in_order(tmp_path: Path) -> None:
     by_epic_1 = {s["epic_id"]: s for s in stages_1}
     assert by_epic_1["epic_live_verify_before_speak"]["stage_index"] == 2
 
-    # Simulate Stage 2 landing via token marker
+    # Simulate Stage 2 landing via token marker + parent ChatStage.tsx existing for Stage 3
+    (tmp_path / "web" / "src" / "components").mkdir(parents=True)
+    (tmp_path / "web" / "src" / "components" / "ChatStage.tsx").write_text("// chat\n", encoding="utf-8")
     guard.write_text("def verify_and_annotate_reply(text):\n    return record_evidence(text)\n", encoding="utf-8")
     stages_2 = scan_next_epic_stages(tmp_path)
     by_epic_2 = {s["epic_id"]: s for s in stages_2}
