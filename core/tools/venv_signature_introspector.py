@@ -1,3 +1,5 @@
+"""Venv AST signature introspector and drift detector (canonical core/tools/ placement per Gate 7; wired by core/token_optimizer.py)."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence

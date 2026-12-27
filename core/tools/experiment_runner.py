@@ -1,3 +1,5 @@
+"""Sandboxed lab bench experiment runner (canonical core/tools/ placement per Gate 7; wired by core/tools/lab_bench.py)."""
+
 from __future__ import annotations
 
 import ast
