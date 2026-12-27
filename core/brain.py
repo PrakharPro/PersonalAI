@@ -33,7 +33,7 @@ from core.token_optimizer_sibling import (
     ensure_tool_in_scoped_list,
     resolve_turn_token_plan,
 )
-from core.cognition import failure_autopsy, replay_arena
+from core.cognition import entropy_gated_compute_hook, failure_autopsy, replay_arena
 from core.rag import live_cache_hook, live_recall_hook, token_cache_hook
 from core.synapses import arena_admission_sibling, brain_claim_guard_synapse, brain_island_synapse
 from core.personalities import (
@@ -5772,6 +5772,20 @@ class HybridBrain:
                 )
                 if guard_outcome.mutated and guard_outcome.reply:
                     parsed["bubble"] = guard_outcome.reply
+                try:
+                    entropy_outcome = entropy_gated_compute_hook.entropy_gate_decision(
+                        self,
+                        user_text=user_text,
+                        draft_reply=parsed["bubble"],
+                        mode=eff_mode,
+                        finish_reason=self._last_finish_reason,
+                        tools_required=tools_required,
+                        context=ctx,
+                    )
+                    if entropy_outcome.mutated and entropy_outcome.annotated_reply:
+                        parsed["bubble"] = entropy_outcome.annotated_reply
+                except Exception:
+                    logger.debug("entropy_gated_compute_hook failed in respond()", exc_info=True)
                 if parsed["bubble"] and include_history:
                     self._append_history_pair(str(user_text).strip(), parsed["bubble"], parsed.get("subvocal", ""), thread_id=eff_tid, speaker_label=cur_speaker)
                     self._turn_counts[eff_tid] = self._turn_counts.get(eff_tid, 0) + 1
@@ -7455,8 +7469,6 @@ class HybridBrain:
         ):
             from core.cognition.zero_stall_guard import FULL_AUTO_EXECUTION_DIRECTIVE
 
-            if eff_effort == "none" and effort_override is None and not ctx_effort:
-                eff_effort = "medium"
             if len(messages) >= 2 and messages[-1].get("role") == "user":
                 messages.insert(len(messages) - 1, {"role": "system", "content": FULL_AUTO_EXECUTION_DIRECTIVE})
         raw_steps = int(max_steps if max_steps is not None else self.config.max_tool_steps)
