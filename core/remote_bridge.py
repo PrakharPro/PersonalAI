@@ -155,6 +155,8 @@ class RemoteBridgeEngine:
         *,
         config_path: Path | str = Path("data/remote_bridge.json"),
         bus: Any = None,
+        port: int = 8768,
+        attach_window_synapse: bool = True,
     ) -> None:
         if config_path is None or isinstance(config_path, bool) or not isinstance(config_path, (str, Path)):
             raise ValueError("config_path must be a non-empty path.")
@@ -162,16 +164,33 @@ class RemoteBridgeEngine:
         if not raw_cfg.strip() or "\x00" in raw_cfg:
             raise ValueError("config_path must be a non-empty path.")
         self._config_path = Path(raw_cfg.strip())
+        self._default_port = _validate_port(port, name="port")
         self._bus = bus
         self._lock = threading.RLock()
         self._config: dict[str, Any] = {}
         self._poll_task: asyncio.Task[None] | None = None
         self._poll_stop = asyncio.Event()
         self._last_update_id: int = 0
+        self._window_synapse: Any = None
         self._load_or_init_unlocked()
+        if attach_window_synapse:
+            try:
+                from core.synapses.win32_window_remote_bridge_synapse import (
+                    attach_win32_window_remote_bridge_synapse,
+                )
+
+                self._window_synapse = attach_win32_window_remote_bridge_synapse(
+                    self,
+                    bus=self._bus,
+                    port=self._default_port,
+                )
+            except Exception as exc:
+                logger.debug("Failed attaching win32 window remote bridge synapse: %s", exc)
 
     def bind_bus(self, bus: Any) -> None:
         self._bus = bus
+        if self._window_synapse is not None:
+            self._window_synapse.bind_bus(bus)
 
     def _load_or_init_unlocked(self) -> None:
         if self._config_path.is_file():
@@ -463,6 +482,8 @@ class RemoteBridgeEngine:
 
     async def stop(self) -> None:
         self._poll_stop.set()
+        if self._window_synapse is not None:
+            self._window_synapse.detach()
         if self._poll_task is not None and not self._poll_task.done():
             self._poll_task.cancel()
             await asyncio.gather(self._poll_task, return_exceptions=True)
