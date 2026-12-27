@@ -21,6 +21,7 @@ from core.token_optimizer_sibling import (
     fold_tool_output,
     merge_expanded_tool_schemas,
 )
+from core.tools import venv_signature_introspector
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.token_optimizer")
@@ -356,6 +357,7 @@ class TokenOptimizer:
         }
         self._cache = TokenPathCache(max_entries=256)
         self._context_cache = LiveChatContextCache(max_entries=128)
+        self._venv_sig_baseline: dict[str, Any] | None = None
         self._load()
 
     @property
@@ -664,6 +666,8 @@ class TokenOptimizer:
         entry_func: str | None = None,
         test_cases: Sequence[dict[str, Any]] | None = None,
         context_text: str | None = None,
+        venv_packages: Sequence[str] | None = None,
+        venv_path: str | Path | None = None,
     ) -> dict[str, Any]:
         """Classify turn complexity, resolve effective tier, and optionally compress context or synthesize variants."""
         routing = self.classify_complexity(
@@ -687,6 +691,18 @@ class TokenOptimizer:
                 entry_func=entry_func,
                 test_cases=test_cases,
             )
+        if self.enabled and (venv_packages or venv_path is not None):
+            venv_scan = venv_signature_introspector.scan_venv_signatures(
+                venv_packages or (),
+                venv_path=venv_path,
+                baseline=self._venv_sig_baseline,
+            )
+            if venv_scan.get("ok"):
+                self._venv_sig_baseline = venv_scan
+                if venv_scan.get("cache_invalidation_recommended"):
+                    self._cache.clear()
+                    self._context_cache.invalidate(reason="venv_signature_drift")
+            result["venv_signature_scan"] = venv_scan
         return result
 
     def _build_pack_name_set(self, user_text: str, matched_packs: Sequence[str] | None = None) -> set[str]:
