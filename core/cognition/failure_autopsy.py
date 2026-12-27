@@ -3,12 +3,15 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
+import math
 import re
 import threading
 import time
 from typing import Any
 
 from core.synapses import recall_autopsy_hook
+
+_OVERBROAD_PATTERNS = frozenset({"", ".", ".*", ".+", "^.*$", r"\s*", r"\w+"})
 
 _ERROR_TYPE_RE = re.compile(
     r"\b(ModuleNotFoundError|FileNotFoundError|PermissionError|TimeoutError|"
@@ -113,6 +116,28 @@ class FailureSignature:
     recall_trace: dict[str, Any] = field(default_factory=dict)
 
 
+@dataclass(frozen=True)
+class ReplayVerificationResult:
+    rule_id: str
+    signature_id: str
+    passed: bool
+    positive_hits: int
+    positive_total: int
+    false_positives: int
+    reason: str
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "rule_id": self.rule_id,
+            "signature_id": self.signature_id,
+            "passed": self.passed,
+            "positive_hits": self.positive_hits,
+            "positive_total": self.positive_total,
+            "false_positives": self.false_positives,
+            "reason": self.reason,
+        }
+
+
 @dataclass
 class AvoidanceRule:
     rule_id: str
@@ -130,6 +155,12 @@ class AvoidanceRule:
     created_at: float = field(default_factory=time.time)
     last_seen_at: float = field(default_factory=time.time)
     recall_trace: dict[str, Any] = field(default_factory=dict)
+    verified: bool = False
+    verification_runs: int = 0
+    verification_passed: int = 0
+    source_kind: str = "tool_error"
+    raw_samples: list[str] = field(default_factory=list)
+    overbroad: bool = False
 
     def __post_init__(self) -> None:
         if self.token_cost <= 0:
@@ -152,6 +183,15 @@ class AvoidanceRule:
             return 1.0
         return round((self.prevented_errors / self.times_injected) / (1.0 + 0.02 * self.token_cost), 4)
 
+    def mdl_description_cost(self) -> float:
+        return round(self.token_cost * math.log2(max(2, len(self.trigger_pattern) + 2)), 4)
+
+    def mdl_net_gain(self) -> float:
+        confidence = 1.0 if self.verified else 0.5
+        benefit = (self.prevented_errors * 12.0 + max(0, self.occurrences - 1) * 2.5) * confidence
+        rent = self.times_injected * (1.0 + 0.15 * self.token_cost)
+        return round(benefit - rent - 0.1 * self.mdl_description_cost(), 4)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "rule_id": self.rule_id,
@@ -166,6 +206,13 @@ class AvoidanceRule:
             "prevented_errors": self.prevented_errors,
             "token_cost": self.token_cost,
             "mdl_roi_score": self.mdl_roi_score(),
+            "mdl_description_cost": self.mdl_description_cost(),
+            "mdl_net_gain": self.mdl_net_gain(),
+            "verified": self.verified,
+            "verification_runs": self.verification_runs,
+            "verification_passed": self.verification_passed,
+            "source_kind": self.source_kind,
+            "overbroad": self.overbroad,
             "status": self.status,
             "created_at": self.created_at,
             "last_seen_at": self.last_seen_at,
@@ -196,11 +243,15 @@ class FailureAutopsyEngine:
         rent_grace_period: int = 3,
         min_roi: float = 0.1,
         max_active_rules: int = 8,
+        max_prompt_tokens: int = 160,
+        verify_min_occurrences: int = 2,
         recall_engine: Any = None,
     ) -> None:
         self.rent_grace_period = max(1, int(rent_grace_period))
         self.min_roi = max(0.0, float(min_roi))
         self.max_active_rules = max(1, int(max_active_rules))
+        self.max_prompt_tokens = max(16, int(max_prompt_tokens))
+        self.verify_min_occurrences = max(1, int(verify_min_occurrences))
         self._recall_engine = recall_engine
         self._lock = threading.RLock()
         self._rules: dict[str, AvoidanceRule] = {}
@@ -249,18 +300,23 @@ class FailureAutopsyEngine:
     def record_failure(self, error: Mapping[str, Any] | str) -> AvoidanceRule:
         sig = self.extract_failure_signature(error)
         rule_id = f"avoid_{sig.signature_id}"
+        sample = sig.raw_sample or sig.normalized_message
         now = time.time()
         with self._lock:
             existing = self._rules.get(rule_id)
             if existing is not None:
                 existing.occurrences += 1
                 existing.last_seen_at = now
+                if sample and sample not in existing.raw_samples and len(existing.raw_samples) < 4:
+                    existing.raw_samples.append(sample)
                 if sig.recall_trace.get("matched_count", 0) > 0:
                     existing.recall_trace = sig.recall_trace
                 if existing.status == "pruned":
                     existing.status = "active"
                     existing.times_injected = 0
                     existing.prevented_errors = 0
+                    existing.overbroad = False
+                    existing.verified = False
                 return existing
             rule = AvoidanceRule(
                 rule_id=rule_id,
@@ -274,31 +330,302 @@ class FailureAutopsyEngine:
                 created_at=now,
                 last_seen_at=now,
                 recall_trace=sig.recall_trace,
+                raw_samples=[sample] if sample else [],
             )
             self._rules[rule_id] = rule
             return rule
 
-    def record_outcome(self, rule_ids: Sequence[str], *, prevented_error: bool) -> None:
-        if not prevented_error or not rule_ids:
-            return
+    def record_user_correction(
+        self,
+        correction_text: str,
+        *,
+        tool_name: str = "user_correction",
+        context_hint: str = "",
+    ) -> AvoidanceRule:
+        clean = _WS_RE.sub(" ", str(correction_text or "")).strip()
+        hint = _WS_RE.sub(" ", str(context_hint or "")).strip()
+        err_body = clean if _ERROR_TYPE_RE.search(clean) else f"UserCorrection: {clean}"
+        if hint:
+            err_body = f"{err_body} ({hint[:80]})"
+        rule = self.record_failure({"tool": tool_name, "error": err_body})
         with self._lock:
-            for rid in rule_ids:
-                rule = self._rules.get(str(rid))
-                if rule is not None and rule.status == "active":
-                    rule.prevented_errors += 1
+            rule.source_kind = "user_correction"
+            if rule.avoidance_directive.startswith("Avoid repeating ") and clean:
+                rule.avoidance_directive = f"Apply user correction for {tool_name}: {clean[:120]}"
+                rule.token_cost = max(1, len(rule.avoidance_directive.split()))
+        return rule
 
-    def prune_zero_roi_rules(self) -> list[dict[str, Any]]:
+    def verify_rule_replay(
+        self,
+        rule: AvoidanceRule,
+        *,
+        replay_samples: Sequence[str] | None = None,
+        clean_controls: Sequence[str] | None = None,
+    ) -> ReplayVerificationResult:
+        pattern = str(rule.trigger_pattern or "").strip()
+        positives = [
+            str(s)
+            for s in (replay_samples if replay_samples is not None else rule.raw_samples)
+            if str(s or "").strip()
+        ]
+        if not positives:
+            fallback = pattern.replace("\\", "").strip()
+            positives = [fallback] if fallback else []
+
+        controls = [
+            f"{rule.tool_name}({{'status': 'ok', 'safe_check': True}})",
+            "Operation completed successfully with valid parameters.",
+        ]
+        if clean_controls:
+            controls.extend(str(c) for c in clean_controls if str(c or "").strip())
+
+        positive_hits, false_positives, reason, overbroad_flag = 0, 0, "", False
+        if pattern in _OVERBROAD_PATTERNS:
+            false_positives, reason, overbroad_flag = len(controls), "overbroad_pattern", True
+        else:
+            try:
+                re.compile(pattern, re.I)
+            except re.error:
+                reason, overbroad_flag = "invalid_regex", True
+        if not reason:
+            positive_hits = sum(1 for s in positives if rule.matches_candidate(s))
+            false_positives = sum(1 for c in controls if rule.matches_candidate(c))
+            concise = rule.token_cost <= 45
+            if bool(positives) and positive_hits == len(positives) and false_positives == 0 and concise:
+                reason = "verified"
+            elif false_positives > 0:
+                reason, overbroad_flag = "false_positive_on_clean_control", True
+            else:
+                reason = "directive_too_verbose" if not concise else "missed_replay_sample"
+        passed = reason == "verified"
+        with self._lock:
+            rule.verification_runs += 1
+            rule.verified = passed
+            if passed:
+                rule.verification_passed += 1
+                rule.overbroad = False
+            elif overbroad_flag:
+                rule.overbroad = True
+        return ReplayVerificationResult(
+            rule_id=rule.rule_id, signature_id=rule.signature_id, passed=passed,
+            positive_hits=positive_hits, positive_total=len(positives),
+            false_positives=false_positives, reason=reason,
+        )
+
+    def record_outcome(self, rule_ids: Sequence[str], *, prevented_error: bool) -> int:
+        if not prevented_error or not rule_ids:
+            return 0
+        credited: set[str] = set()
+        with self._lock:
+            for item in rule_ids:
+                key = str(item or "").strip()
+                if not key:
+                    continue
+                direct = self._rules.get(key)
+                if direct is not None:
+                    if direct.status == "active" and direct.rule_id not in credited:
+                        direct.prevented_errors += 1
+                        credited.add(direct.rule_id)
+                else:
+                    key_low = key.lower()
+                    for rule in self._rules.values():
+                        if (
+                            rule.status == "active"
+                            and rule.rule_id not in credited
+                            and rule.tool_name.lower() == key_low
+                            and (rule.verified or rule.times_injected > 0)
+                        ):
+                            rule.prevented_errors += 1
+                            credited.add(rule.rule_id)
+        return len(credited)
+
+    def check_tool_invocation(
+        self, tool_name: str, args: Mapping[str, Any] | str = ""
+    ) -> list[dict[str, Any]]:
+        t_low = str(tool_name or "").strip().lower()
+        payload = str(args if isinstance(args, str) else dict(args) if isinstance(args, Mapping) else args)
+        if not payload:
+            return []
+        with self._lock:
+            return [
+                r.to_dict()
+                for r in self._rules.values()
+                if r.status == "active"
+                and r.verified
+                and (r.tool_name.lower() == t_low or r.tool_name in ("*", "user_correction"))
+                and r.matches_candidate(payload)
+            ]
+
+    def prune_zero_roi_rules(self, *, max_prompt_tokens: int | None = None) -> list[dict[str, Any]]:
         pruned: list[dict[str, Any]] = []
         with self._lock:
             for rule in self._rules.values():
                 if rule.status != "active":
                     continue
-                if rule.times_injected >= self.rent_grace_period and (
-                    rule.prevented_errors == 0 or rule.mdl_roi_score() < self.min_roi
+                if rule.overbroad or (
+                    rule.times_injected >= self.rent_grace_period
+                    and (rule.prevented_errors == 0 or rule.mdl_roi_score() < self.min_roi)
                 ):
                     rule.status = "pruned"
                     pruned.append(rule.to_dict())
+            if max_prompt_tokens is not None and int(max_prompt_tokens) > 0:
+                budget = int(max_prompt_tokens)
+                ranked = sorted(
+                    (r for r in self._rules.values() if r.status == "active"),
+                    key=lambda r: (r.verified, r.mdl_roi_score(), r.occurrences, -r.token_cost, r.last_seen_at),
+                    reverse=True,
+                )
+                used = 0
+                for rule in ranked:
+                    if used + rule.token_cost <= budget:
+                        used += rule.token_cost
+                    elif rule.times_injected >= 1 and rule.prevented_errors == 0:
+                        rule.status = "pruned"
+                        pruned.append(rule.to_dict())
         return pruned
+
+    def _select_active_rules(
+        self,
+        *,
+        verified_only: bool = False,
+        max_rules: int | None = None,
+        max_prompt_tokens: int | None = None,
+    ) -> list[AvoidanceRule]:
+        cap = max(1, int(max_rules)) if max_rules is not None else self.max_active_rules
+        budget = max(1, int(max_prompt_tokens)) if max_prompt_tokens is not None else self.max_prompt_tokens
+        candidates = sorted(
+            (
+                r
+                for r in self._rules.values()
+                if r.status == "active" and (not verified_only or r.verified)
+            ),
+            key=lambda r: (r.verified, r.mdl_roi_score(), r.occurrences, -r.token_cost, r.last_seen_at),
+            reverse=True,
+        )
+        selected: list[AvoidanceRule] = []
+        used = 0
+        for rule in candidates:
+            if len(selected) >= cap:
+                break
+            if used + rule.token_cost > budget:
+                continue
+            selected.append(rule)
+            used += rule.token_cost
+        return selected
+
+    def get_verified_prompt_block(
+        self,
+        *,
+        mark_injected: bool = True,
+        max_rules: int | None = None,
+        max_prompt_tokens: int | None = None,
+    ) -> tuple[str, list[dict[str, Any]]]:
+        with self._lock:
+            self.prune_zero_roi_rules(max_prompt_tokens=max_prompt_tokens)
+            selected = self._select_active_rules(
+                verified_only=True,
+                max_rules=max_rules,
+                max_prompt_tokens=max_prompt_tokens,
+            )
+            if not selected:
+                return "", []
+            if mark_injected:
+                for rule in selected:
+                    rule.times_injected += 1
+            dicts = [r.to_dict() for r in selected]
+            return format_avoidance_rules_block(dicts), dicts
+
+    def record_and_prune(
+        self,
+        tool_errors: Sequence[Mapping[str, Any] | str] | None = None,
+        *,
+        error: BaseException | Mapping[str, Any] | str | None = None,
+        tool_name: str | None = None,
+        user_corrections: Sequence[str] | None = None,
+        prevented_rule_ids: Sequence[str] | None = None,
+        mark_injected: bool = False,
+        verify_min_occurrences: int | None = None,
+        max_rules: int | None = None,
+        max_prompt_tokens: int | None = None,
+        clean_controls: Sequence[str] | None = None,
+    ) -> dict[str, Any]:
+        errors_in: list[Mapping[str, Any] | str] = list(tool_errors or ())
+        if error is not None:
+            if isinstance(error, BaseException):
+                errors_in.append({"tool": tool_name or "tool", "error": f"{type(error).__name__}: {error}"})
+            elif isinstance(error, Mapping):
+                entry = dict(error)
+                if tool_name and not (entry.get("tool") or entry.get("tool_name")):
+                    entry["tool"] = tool_name
+                errors_in.append(entry)
+            else:
+                errors_in.append({"tool": tool_name or "tool", "error": str(error)})
+
+        min_occ = max(1, int(verify_min_occurrences)) if verify_min_occurrences is not None else self.verify_min_occurrences
+        eff_budget = max(1, int(max_prompt_tokens)) if max_prompt_tokens is not None else self.max_prompt_tokens
+        new_signatures: list[str] = []
+        touched_rule_ids: list[str] = []
+        verification_results: list[dict[str, Any]] = []
+
+        with self._lock:
+            before_ids = set(self._rules.keys())
+            for err in errors_in:
+                rule = self.record_failure(err)
+                if rule.rule_id not in before_ids:
+                    new_signatures.append(rule.signature_id)
+                    before_ids.add(rule.rule_id)
+                if rule.rule_id not in touched_rule_ids:
+                    touched_rule_ids.append(rule.rule_id)
+            for corr in user_corrections or ():
+                if not str(corr or "").strip():
+                    continue
+                rule = self.record_user_correction(str(corr), tool_name=tool_name or "user_correction")
+                if rule.rule_id not in before_ids:
+                    new_signatures.append(rule.signature_id)
+                    before_ids.add(rule.rule_id)
+                if rule.rule_id not in touched_rule_ids:
+                    touched_rule_ids.append(rule.rule_id)
+
+            for rid in touched_rule_ids:
+                rule = self._rules.get(rid)
+                if rule is not None and rule.status == "active" and (
+                    rule.occurrences >= min_occ or rule.source_kind == "user_correction"
+                ):
+                    vr = self.verify_rule_replay(rule, clean_controls=clean_controls)
+                    verification_results.append(vr.to_dict())
+
+            credited_count = (
+                self.record_outcome(prevented_rule_ids, prevented_error=True)
+                if prevented_rule_ids
+                else 0
+            )
+            newly_pruned = self.prune_zero_roi_rules(max_prompt_tokens=eff_budget)
+            selected = self._select_active_rules(max_rules=max_rules, max_prompt_tokens=eff_budget)
+            if mark_injected:
+                for rule in selected:
+                    rule.times_injected += 1
+            active_dicts = [r.to_dict() for r in selected]
+            verified_dicts = [r for r in active_dicts if r.get("verified")]
+            pruned_count = sum(1 for r in self._rules.values() if r.status == "pruned")
+            total_tracked = len(self._rules)
+            prompt_tokens_used = sum(int(r.get("token_cost") or 0) for r in active_dicts)
+            tokens_pruned = sum(int(r.get("token_cost") or 0) for r in newly_pruned)
+
+        return {
+            "active_rules": active_dicts,
+            "verified_rules": verified_dicts,
+            "pruned_rules": newly_pruned,
+            "verification_results": verification_results,
+            "new_signatures": new_signatures,
+            "total_tracked": total_tracked,
+            "active_count": len(active_dicts),
+            "verified_count": len(verified_dicts),
+            "pruned_count": pruned_count,
+            "prevented_credited": credited_count,
+            "prompt_tokens_used": prompt_tokens_used,
+            "tokens_pruned": tokens_pruned,
+            "prompt_block": format_avoidance_rules_block(active_dicts),
+        }
 
     def test_candidate(self, candidate_text: str) -> list[dict[str, Any]]:
         with self._lock:
@@ -378,4 +705,34 @@ def analyze_and_score_rules(
         mark_injected=mark_injected,
         prevented_rule_ids=prevented_rule_ids,
         max_rules=max_rules,
+    )
+
+
+def record_and_prune(
+    tool_errors: Sequence[Mapping[str, Any] | str] | None = None,
+    *,
+    error: BaseException | Mapping[str, Any] | str | None = None,
+    tool_name: str | None = None,
+    user_corrections: Sequence[str] | None = None,
+    prevented_rule_ids: Sequence[str] | None = None,
+    mark_injected: bool = False,
+    verify_min_occurrences: int | None = None,
+    max_rules: int | None = None,
+    max_prompt_tokens: int | None = None,
+    clean_controls: Sequence[str] | None = None,
+    engine: FailureAutopsyEngine | None = None,
+) -> dict[str, Any]:
+    """Record tool errors/corrections, replay-verify repeated rules, and prune zero-ROI bloat via MDL."""
+    target = engine if engine is not None else _DEFAULT_ENGINE
+    return target.record_and_prune(
+        tool_errors=tool_errors,
+        error=error,
+        tool_name=tool_name,
+        user_corrections=user_corrections,
+        prevented_rule_ids=prevented_rule_ids,
+        mark_injected=mark_injected,
+        verify_min_occurrences=verify_min_occurrences,
+        max_rules=max_rules,
+        max_prompt_tokens=max_prompt_tokens,
+        clean_controls=clean_controls,
     )

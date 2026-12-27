@@ -27,7 +27,7 @@ import httpx
 
 from core import rem_recall_surface
 from core.memory_eviction_hook import invalidate_on_recall
-from core.cognition import rem_claim_guard_synapse
+from core.cognition import failure_autopsy, rem_claim_guard_synapse
 from core.rag import live_cache_hook, live_recall_hook
 from core.synapses import brain_cognition_recall_synapse
 from core.personalities import (
@@ -3024,12 +3024,18 @@ class HybridBrain:
         context_cache: HybridContextCache | None = None,
         memory_store: Any = None,
         recall_engine: Any = None,
+        autopsy_engine: failure_autopsy.FailureAutopsyEngine | None = None,
     ) -> None:
         self.config: BrainConfig = (
             config if isinstance(config, BrainConfig) else BrainConfig.from_mapping(config, agent_cfg=agent_config)
         )
         self._memory_store: Any = memory_store
         self._recall_engine: Any = recall_engine
+        self._failure_autopsy: failure_autopsy.FailureAutopsyEngine = (
+            autopsy_engine if autopsy_engine is not None else failure_autopsy.FailureAutopsyEngine(recall_engine=recall_engine)
+        )
+        self._last_autopsy_report: dict[str, Any] | None = None
+        self._injected_autopsy_rule_ids: list[str] = []
         self._transport = transport
         self._now_dt_provider = now_dt_provider
         self._ollama_launcher = ollama_launcher
@@ -3152,6 +3158,11 @@ class HybridBrain:
             "autonomous_fallbacks": 0,
             "episodic_requests": 0,
             "rem_open_loops_surfaced": 0,
+            "failure_autopsy_runs": 0,
+            "failure_autopsy_verified": 0,
+            "failure_autopsy_pruned": 0,
+            "failure_autopsy_prevented": 0,
+            "failure_autopsy_blocked": 0,
             "tool_loops": 0,
             "tool_calls_executed": 0,
             "context_compactions": 0,
@@ -4562,6 +4573,10 @@ class HybridBrain:
             thread_sum = self._thread_summaries.get(eff_tid, "")
             if thread_sum:
                 lines.append(f"[THREAD WORKING MEMORY]\n{thread_sum}")
+            avoid_block, avoid_rules = self._failure_autopsy.get_verified_prompt_block(mark_injected=True)
+            self._injected_autopsy_rule_ids = [str(r.get("rule_id") or "") for r in avoid_rules if r.get("rule_id")]
+            if avoid_block:
+                lines.append(avoid_block)
 
         # Pre-hydrate @context references on Turn 0 with deduplication & bounded char budget
         if ctx.context_refs:
@@ -5613,6 +5628,15 @@ class HybridBrain:
             transport_error=transport_error,
         )
 
+    def _apply_autopsy_report(self, report: Mapping[str, Any], *, blocked: int = 0) -> None:
+        self._last_autopsy_report = dict(report)
+        self.stats["failure_autopsy_runs"] = int(self.stats.get("failure_autopsy_runs", 0)) + 1
+        self.stats["failure_autopsy_verified"] = int(report.get("verified_count", 0))
+        self.stats["failure_autopsy_pruned"] = int(self.stats.get("failure_autopsy_pruned", 0)) + len(report.get("pruned_rules", ()))
+        self.stats["failure_autopsy_prevented"] = int(self.stats.get("failure_autopsy_prevented", 0)) + int(report.get("prevented_credited", 0))
+        if blocked:
+            self.stats["failure_autopsy_blocked"] = int(self.stats.get("failure_autopsy_blocked", 0)) + blocked
+
     async def respond(
         self,
         user_text: str,
@@ -5787,6 +5811,16 @@ class HybridBrain:
                     self._append_history_pair(str(user_text).strip(), parsed["bubble"], parsed.get("subvocal", ""), thread_id=eff_tid, speaker_label=cur_speaker)
                     self._turn_counts[eff_tid] = self._turn_counts.get(eff_tid, 0) + 1
                     self._maybe_schedule_context_compaction(eff_tid)
+                if self._injected_autopsy_rule_ids:
+                    try:
+                        self._apply_autopsy_report(
+                            failure_autopsy.record_and_prune(
+                                prevented_rule_ids=[*self._injected_autopsy_rule_ids, "cloud_tools" if tools_required else "cloud_llm"],
+                                engine=self._failure_autopsy,
+                            )
+                        )
+                    except Exception:
+                        logger.debug("failure_autopsy outcome credit failed in respond()", exc_info=True)
                 return BrainResponse(
                     mood=parsed["mood"],
                     delay_seconds=0.0,
@@ -5822,6 +5856,16 @@ class HybridBrain:
             except Exception as exc:
                 cloud_err = exc
                 logger.warning("Cloud LLM request failed (%s): %s", self._last_provider_used, self._scrub_secret(str(exc)))
+                try:
+                    self._apply_autopsy_report(
+                        failure_autopsy.record_and_prune(
+                            error=exc,
+                            tool_name="cloud_tools" if tools_required else "cloud_llm",
+                            engine=self._failure_autopsy,
+                        )
+                    )
+                except Exception:
+                    logger.debug("failure_autopsy.record_and_prune failed in respond()", exc_info=True)
 
         if not self._should_use_emergency_ollama(
             privacy_active=privacy_active,
@@ -5855,6 +5899,16 @@ class HybridBrain:
             )
             if bubble and include_history:
                 self._append_history_pair(str(user_text).strip(), bubble, thread_id=eff_tid, speaker_label=cur_speaker)
+            if self._injected_autopsy_rule_ids:
+                try:
+                    self._apply_autopsy_report(
+                        failure_autopsy.record_and_prune(
+                            prevented_rule_ids=[*self._injected_autopsy_rule_ids, "ollama_fallback"],
+                            engine=self._failure_autopsy,
+                        )
+                    )
+                except Exception:
+                    logger.debug("failure_autopsy outcome credit failed on ollama success", exc_info=True)
             return BrainResponse(
                 mood=parsed["mood"],
                 delay_seconds=0.0,
@@ -5868,6 +5922,16 @@ class HybridBrain:
         except Exception as exc:
             ollama_err = exc
             self.stats["ollama_failures"] += 1
+            try:
+                self._apply_autopsy_report(
+                    failure_autopsy.record_and_prune(
+                        error=exc,
+                        tool_name="ollama_fallback",
+                        engine=self._failure_autopsy,
+                    )
+                )
+            except Exception:
+                logger.debug("failure_autopsy.record_and_prune failed on ollama fallback", exc_info=True)
         return self._build_local_fallback_response(
             snark_locked=bool(ctx.snark_locked),
             privacy_active=privacy_active,
@@ -6019,6 +6083,29 @@ class HybridBrain:
         async def _execute_one(tc_id: str, tool_name: str, parsed_args: dict[str, Any], args_prev: str) -> tuple[ToolResult, dict[str, Any]]:
             t0 = time.monotonic()
             assert registry is not None and tool_ctx is not None
+            matched_avoid = self._failure_autopsy.check_tool_invocation(tool_name, parsed_args)
+            if matched_avoid:
+                hit_ids = [str(r.get("rule_id") or "") for r in matched_avoid if r.get("rule_id")]
+                directive = str(matched_avoid[0].get("avoidance_directive") or "avoid repeated failure")
+                blocked_res = ToolResult(
+                    ok=False,
+                    denied=True,
+                    output=json.dumps({"ok": False, "blocked_by_avoidance_rule": True, "rules": hit_ids, "directive": directive}),
+                    summary=f"blocked by avoidance rule ({hit_ids[0]})",
+                )
+                try:
+                    self._apply_autopsy_report(
+                        failure_autopsy.record_and_prune(prevented_rule_ids=hit_ids, engine=self._failure_autopsy),
+                        blocked=1,
+                    )
+                except Exception:
+                    logger.debug("failure_autopsy block credit failed", exc_info=True)
+                return blocked_res, {
+                    "trace_id": tc_id, "tool_name": tool_name, "status": "err",
+                    "args_preview": args_prev, "summary": blocked_res.summary,
+                    "output_preview": str(blocked_res.output)[:2000],
+                    "duration_ms": int((time.monotonic() - t0) * 1000),
+                }
             try:
                 result: ToolResult = await registry.execute(tool_name, parsed_args, tool_ctx, approved=False, scope=scope)  # type: ignore[arg-type]
             except asyncio.CancelledError:
@@ -6043,6 +6130,25 @@ class HybridBrain:
                         image_b64=result.image_b64,
                         denied=result.denied,
                     )
+                try:
+                    self._apply_autopsy_report(
+                        failure_autopsy.record_and_prune(
+                            tool_errors=[{"tool": tool_name, "error": str(result.output or result.summary or "tool failure")}],
+                            engine=self._failure_autopsy,
+                        )
+                    )
+                except Exception:
+                    logger.debug("failure_autopsy.record_and_prune failed on tool error", exc_info=True)
+            else:
+                try:
+                    self._apply_autopsy_report(
+                        failure_autopsy.record_and_prune(
+                            prevented_rule_ids=[tool_name, *self._injected_autopsy_rule_ids],
+                            engine=self._failure_autopsy,
+                        )
+                    )
+                except Exception:
+                    logger.debug("failure_autopsy prevention credit failed on tool ok", exc_info=True)
             trace = {
                 "trace_id": tc_id,
                 "tool_name": tool_name,
