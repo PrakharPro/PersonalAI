@@ -76,6 +76,8 @@ def _query_recall_engine(
     """Query a recall engine via query_context, retrieve_context, or search."""
     if callable(getattr(engine, "query_context", None)):
         raw = engine.query_context(query, limit=limit, since_hours=since_hours)
+    elif callable(getattr(engine, "retrieve", None)):
+        raw = engine.retrieve(query, limit=limit, since_hours=since_hours, consolidate=True)
     elif callable(getattr(engine, "retrieve_context", None)):
         raw = engine.retrieve_context(query, limit=limit, since_hours=since_hours, consolidate=True)
     elif callable(getattr(engine, "search", None)):

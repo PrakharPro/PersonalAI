@@ -10,6 +10,7 @@ import time
 from typing import Any
 from weakref import WeakKeyDictionary
 
+from core.cognition import rem_consolidation_recall_hook
 from core.recall import DEFAULT_RECALL_DB_PATH, TemporalRecallEngine
 
 logger = logging.getLogger(__name__)
@@ -163,7 +164,7 @@ def _query_engine(
     limit: int,
     workspace_root: str | None,
 ) -> list[dict[str, Any]]:
-    fn = getattr(engine, "retrieve_context", None) or getattr(engine, "search", None)
+    fn = getattr(engine, "retrieve", None) or getattr(engine, "retrieve_context", None) or getattr(engine, "search", None)
     if not callable(fn):
         return []
     raw = fn(query, kind=kind, since_hours=since_hours, limit=limit, workspace_root=workspace_root)
@@ -228,6 +229,11 @@ def warm_temporal_cache(
     if not callable(get_timeline):
         return {"hit": False, "hit_type": "miss", "warmed": 0, "items": [], "lines": (), "latency_ms": _elapsed_ms(started)}
     items = [dict(r) for r in (get_timeline(kind=kind, since_hours=since_hours, limit=eff_limit) or ()) if isinstance(r, Mapping)]
+    if items:
+        ws_root = eff_ws if (eff_ws and Path(eff_ws).is_dir()) else None
+        items = rem_consolidation_recall_hook.filter_superseded_memories(
+            items, workspace_root=ws_root
+        )
     warmed = 0
     if cache is not None and items and callable(getattr(cache, "put", None)):
         try:
