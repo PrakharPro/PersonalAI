@@ -7,6 +7,8 @@ import threading
 import time
 from typing import Any
 
+from core.cognition.epistemic_calibrator import EpistemicCalibrator
+
 GEARS: tuple[str, ...] = ("reflex", "verify", "branch_and_critic")
 ESCALATED_GEARS: tuple[str, ...] = ("verify", "branch_and_critic")
 
@@ -89,6 +91,7 @@ class ComputeEscalator:
         target_flip_rate: float = 0.25,
         high_flip_rate: float = 0.65,
         max_tighten: float = 0.22,
+        calibrator: EpistemicCalibrator | None = None,
     ) -> None:
         self.base_verify_threshold = _clamp01(base_verify_threshold)
         self.base_branch_threshold = max(self.base_verify_threshold + 0.12, _clamp01(base_branch_threshold))
@@ -97,6 +100,7 @@ class ComputeEscalator:
         self.target_flip_rate = max(0.05, min(0.5, float(target_flip_rate)))
         self.high_flip_rate = max(self.target_flip_rate + 0.1, min(0.95, float(high_flip_rate)))
         self.max_tighten = max(0.02, min(0.35, float(max_tighten)))
+        self._calibrator = calibrator
         self._lock = threading.RLock()
         self._history: dict[str, deque[dict[str, Any]]] = {
             gear: deque(maxlen=self.window_size) for gear in ESCALATED_GEARS
@@ -123,13 +127,17 @@ class ComputeEscalator:
 
     def score_entropy(
         self,
-        user_text: str,
+        user_text: str = "",
         *,
         task_kind: str = "chat",
         complexity: float | None = None,
         error_streak: int = 0,
         failure_rate: float = 0.0,
         failure_samples: int = 0,
+        confidence: float | None = None,
+        uncertainty: float | None = None,
+        domain: str | None = None,
+        calibrator: EpistemicCalibrator | None = None,
     ) -> tuple[float, dict[str, float]]:
         kind = str(task_kind or "chat").strip().lower()
         kind_base = _TASK_KIND_ENTROPY.get(kind, 0.16)
@@ -139,7 +147,23 @@ class ComputeEscalator:
         streak_boost = round(min(0.42, streak_clean * 0.14), 4)
         fail_conf = 1.0 if int(failure_samples or 0) <= 0 else min(1.0, float(failure_samples) / 3.0)
         telemetry_boost = round(min(0.28, _clamp01(failure_rate) * fail_conf * 0.28), 4)
-        entropy = round(_clamp01(kind_base + comp_contrib + streak_boost + telemetry_boost), 4)
+        active_calibrator = calibrator if calibrator is not None else self._calibrator
+        eff_domain = domain if domain is not None else kind
+        raw_conf: float | None = None
+        calibrated_conf: float | None = None
+        if confidence is not None:
+            raw_conf = _clamp01(confidence)
+            if active_calibrator is not None:
+                calibrated_conf = active_calibrator.calibrate(eff_domain, raw_conf)
+            else:
+                calibrated_conf = raw_conf
+        epistemic_uncertainty = 0.0
+        if calibrated_conf is not None:
+            epistemic_uncertainty = max(epistemic_uncertainty, 1.0 - calibrated_conf)
+        if uncertainty is not None:
+            epistemic_uncertainty = max(epistemic_uncertainty, _clamp01(uncertainty))
+        epistemic_boost = round(min(0.85, epistemic_uncertainty * 0.90), 4)
+        entropy = round(_clamp01(kind_base + comp_contrib + streak_boost + telemetry_boost + epistemic_boost), 4)
         components = {
             "task_kind_base": round(kind_base, 4),
             "complexity_raw": round(comp_raw, 4),
@@ -148,7 +172,12 @@ class ComputeEscalator:
             "error_streak_boost": streak_boost,
             "failure_rate": round(_clamp01(failure_rate), 4),
             "telemetry_boost": telemetry_boost,
+            "epistemic_uncertainty": round(epistemic_uncertainty, 4),
+            "epistemic_boost": epistemic_boost,
         }
+        if raw_conf is not None and calibrated_conf is not None:
+            components["raw_confidence"] = round(raw_conf, 4)
+            components["calibrated_confidence"] = round(calibrated_conf, 4)
         return entropy, components
 
     def _gear_flip_rate_unlocked(self, gear: str) -> tuple[int, int, float | None]:
@@ -187,13 +216,17 @@ class ComputeEscalator:
 
     def select_compute_gear(
         self,
-        user_text: str,
+        user_text: str = "",
         *,
         task_kind: str = "chat",
         complexity: float | None = None,
         error_streak: int = 0,
         failure_rate: float = 0.0,
         failure_samples: int = 0,
+        confidence: float | None = None,
+        uncertainty: float | None = None,
+        domain: str | None = None,
+        calibrator: EpistemicCalibrator | None = None,
     ) -> dict[str, Any]:
         entropy, components = self.score_entropy(
             user_text,
@@ -202,6 +235,10 @@ class ComputeEscalator:
             error_streak=error_streak,
             failure_rate=failure_rate,
             failure_samples=failure_samples,
+            confidence=confidence,
+            uncertainty=uncertainty,
+            domain=domain,
+            calibrator=calibrator,
         )
         with self._lock:
             verify_th, branch_th = self.effective_thresholds()
@@ -294,13 +331,17 @@ _DEFAULT_ESCALATOR = ComputeEscalator()
 
 
 def select_compute_gear(
-    user_text: str,
+    user_text: str = "",
     *,
     task_kind: str = "chat",
     complexity: float | None = None,
     error_streak: int = 0,
     failure_rate: float = 0.0,
     failure_samples: int = 0,
+    confidence: float | None = None,
+    uncertainty: float | None = None,
+    domain: str | None = None,
+    calibrator: EpistemicCalibrator | None = None,
     escalator: ComputeEscalator | None = None,
 ) -> dict[str, Any]:
     target = escalator if escalator is not None else _DEFAULT_ESCALATOR
@@ -311,6 +352,10 @@ def select_compute_gear(
         error_streak=error_streak,
         failure_rate=failure_rate,
         failure_samples=failure_samples,
+        confidence=confidence,
+        uncertainty=uncertainty,
+        domain=domain,
+        calibrator=calibrator,
     )
 
 
