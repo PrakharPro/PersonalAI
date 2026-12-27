@@ -206,6 +206,7 @@ def _build_verified_summary(
     root: Path, *, fixed: bool, baseline_passed: bool, exc_type: str, target_file: str,
     winning_line: int, winning_symbol: str, winning_strategy: str,
     decoys_untouched: bool, disproven_decoys: Sequence[str], attempts_count: int,
+    applied: bool = False, live_verified_passed: bool = False,
 ) -> tuple[str, dict[str, Any]]:
     if baseline_passed:
         summary = "Baseline test command already passed; no autofix patch was applied."
@@ -214,7 +215,8 @@ def _build_verified_summary(
         sym_part = f" (`{target_file}::{winning_symbol}`)" if winning_symbol else ""
         decoy_part = f" Unrelated decoy files remained untouched ({len(disproven_decoys)} checked)." if disproven_decoys else ""
         warn = "" if decoys_untouched else " Warning: decoy hash changed."
-        summary = f"Autofix verified for {exc_type or 'failure'} in {cite}{sym_part} using strategy {winning_strategy}; sandbox tests flipped from FAIL to PASS after {attempts_count} attempt(s).{warn}{decoy_part}"
+        live_part = " Applied to repo_root and re-verified PASS." if (applied and live_verified_passed) else ""
+        summary = f"Autofix verified for {exc_type or 'failure'} in {cite}{sym_part} using strategy {winning_strategy}; sandbox tests flipped from FAIL to PASS after {attempts_count} attempt(s).{live_part}{warn}{decoy_part}"
     else:
         note = f" on `{target_file}`" if target_file else ""
         summary = f"Autofix did not find a passing patch for {exc_type or 'failure'}{note} after {attempts_count} sandbox attempt(s)."
@@ -237,6 +239,7 @@ def synthesize_and_verify_fix(
     timeout_sec: float = 30.0,
     code_graph_db_path: Path | None = None,
     investigation: dict[str, Any] | None = None,
+    apply_fix: bool = False,
 ) -> dict[str, Any]:
     """Localize a failure, synthesize minimal AST patches, and verify them in a temp sandbox."""
     from core.cognition.bughunt_investigator import _default_belief_db_path, investigate_failure
@@ -258,9 +261,10 @@ def synthesize_and_verify_fix(
     cmd = _resolve_test_cmd(test_cmd)
     attempts: list[dict[str, Any]] = []
     recorded_hyps: list[dict[str, Any]] = []
-    fixed = baseline_passed = verified_passed = False
+    fixed = baseline_passed = verified_passed = applied = live_verified_passed = False
     target_file = winning_strategy = winning_symbol = patched_source = unified_diff = ""
     winning_line = 0
+    winning_hyp = None
     decoys_untouched = True
 
     with tempfile.TemporaryDirectory(prefix="kiri_autofix_") as tmpdir:
@@ -294,6 +298,7 @@ def synthesize_and_verify_fix(
                         target_file, winning_strategy, winning_line, winning_symbol, patched_source = rel, cand["strategy"], int(cand["line"]), str(cand["symbol"]), cand["patched_source"]
                         unified_diff = "".join(difflib.unified_diff(original_text.splitlines(keepends=True), patched_source.splitlines(keepends=True), fromfile=f"a/{rel}", tofile=f"b/{rel}"))
                         hyp = eff_bg.record_evidence(hyp.id, polarity="support", weight=1.4, summary=f"Sandbox test passed after applying {winning_strategy} in {rel}:{winning_line}.", source="autofix_sandbox_verifier")
+                        winning_hyp = hyp
                         if hyp_by_rel.get(rel):
                             eff_bg.record_evidence(hyp_by_rel[rel], polarity="support", weight=1.2, summary=f"Autofix {winning_strategy} flipped tests from FAIL to PASS.", source="autofix_sandbox_verifier")
                         break
@@ -304,13 +309,36 @@ def synthesize_and_verify_fix(
                     break
         decoys_untouched = before_decoys == _hash_files(sandbox, decoys)
 
+    if fixed and verified_passed and apply_fix and target_file and patched_source:
+        live_target = (root / target_file).resolve()
+        if live_target.is_relative_to(root) and live_target.is_file():
+            orig_live = live_target.read_text(encoding="utf-8", errors="replace")
+            before_live_decoys = _hash_files(root, decoys)
+            live_target.write_text(patched_source, encoding="utf-8")
+            live_run = _run_test_cmd(cmd, root, timeout_sec)
+            decoys_untouched = decoys_untouched and (before_live_decoys == _hash_files(root, decoys))
+            if live_run["passed"]:
+                applied = live_verified_passed = True
+                if winning_hyp is not None:
+                    winning_hyp = eff_bg.record_evidence(winning_hyp.id, polarity="support", weight=1.8, summary=f"Live patch applied to {target_file}:{winning_line} and re-verified PASS.", source="autofix_live_verifier")
+                    recorded_hyps[-1] = winning_hyp.to_dict()
+                if hyp_by_rel.get(target_file):
+                    eff_bg.record_evidence(hyp_by_rel[target_file], polarity="support", weight=1.5, summary=f"Live patch {winning_strategy} applied and re-verified PASS.", source="autofix_live_verifier")
+            else:
+                live_target.write_text(orig_live, encoding="utf-8")
+                if winning_hyp is not None:
+                    winning_hyp = eff_bg.record_evidence(winning_hyp.id, polarity="refute", weight=1.5, summary=f"Live re-verification failed on {target_file} (rc={live_run['returncode']}); rolled back.", source="autofix_live_verifier", is_falsifier=True)
+                    recorded_hyps[-1] = winning_hyp.to_dict()
+
     summary, verification = _build_verified_summary(
         root, fixed=fixed, baseline_passed=baseline_passed, exc_type=exc_type, target_file=target_file,
         winning_line=winning_line, winning_symbol=winning_symbol, winning_strategy=winning_strategy,
         decoys_untouched=decoys_untouched, disproven_decoys=decoys, attempts_count=len(attempts),
+        applied=applied, live_verified_passed=live_verified_passed,
     )
     return {
-        "ok": True, "fixed": fixed, "baseline_passed": baseline_passed, "verified_passed": verified_passed,
+        "ok": True, "fixed": fixed, "applied": applied, "live_verified_passed": live_verified_passed,
+        "baseline_passed": baseline_passed, "verified_passed": verified_passed,
         "topic": eff_topic, "exception_type": exc_type, "exception_message": exc_message, "test_cmd": cmd,
         "target_file": target_file, "winning_strategy": winning_strategy, "patched_source": patched_source,
         "unified_diff": unified_diff, "attempts": attempts, "decoys_untouched": decoys_untouched,

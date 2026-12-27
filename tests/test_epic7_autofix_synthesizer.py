@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 import sys
 
 from core.belief_graph import BeliefGraph
+from core.celestia_reasoner import CelestiaReasoner
 from core.cognition.autofix_synthesizer import synthesize_and_verify_fix
 from core.cognition.bughunt_investigator import investigate_failure
 from core.cognition.claim_verifier import verify_draft_claims
+from core.tools.code_intel_tools import register_code_intel_tools
+from core.tools.registry import ToolContext, ToolRegistry
 
 
 def _write_ratio_fixture(root: Path) -> tuple[str, str, str]:
@@ -162,3 +166,95 @@ def test_autofix_records_refute_and_reports_unfixable_failure(tmp_path: Path) ->
     assert len(res["claim_verification"]["falsified"]) == 0
     ranked = bg.rank_hypotheses(include_disproven=True)
     assert any(h.refute_count >= 1 for h in ranked)
+
+
+def test_autofix_live_apply_reverify_and_belief_evidence(tmp_path: Path) -> None:
+    math_src, decoy_auth, decoy_metrics = _write_ratio_fixture(tmp_path)
+    bg = BeliefGraph(db_path=tmp_path / "bg.sqlite3")
+    tb = 'Traceback (most recent call last):\n  File "math_util.py", line 2, in ratio\nZeroDivisionError: division by zero'
+
+    res = synthesize_and_verify_fix(
+        tmp_path,
+        tb,
+        test_cmd=[sys.executable, "-m", "pytest", "test_ratio.py", "-q"],
+        belief_graph=bg,
+        apply_fix=True,
+    )
+
+    assert res["fixed"] is True
+    assert res["applied"] is True
+    assert res["live_verified_passed"] is True
+    assert res["decoys_untouched"] is True
+    assert (tmp_path / "math_util.py").read_text(encoding="utf-8") != math_src
+    assert (tmp_path / "decoy_auth.py").read_text(encoding="utf-8") == decoy_auth
+    assert (tmp_path / "decoy_metrics.py").read_text(encoding="utf-8") == decoy_metrics
+    assert any(
+        ev.source == "autofix_live_verifier" and ev.polarity == "support"
+        for h in bg.rank_hypotheses(include_disproven=True)
+        for ev in bg.list_evidence(h.id)
+    )
+    assert len(res["claim_verification"]["falsified"]) == 0
+
+
+def test_autofix_failing_test_tool_registered_and_applies_live_fix(tmp_path: Path) -> None:
+    math_src, decoy_auth, decoy_metrics = _write_ratio_fixture(tmp_path)
+    registry = ToolRegistry()
+    register_code_intel_tools(registry)
+    spec = registry.get("autofix_failing_test")
+    assert spec is not None
+
+    tb = 'Traceback (most recent call last):\n  File "math_util.py", line 2, in ratio\nZeroDivisionError: division by zero'
+    ctx = ToolContext(state=None, memory=None)
+    result = asyncio.run(
+        spec.handler(
+            {
+                "path": str(tmp_path),
+                "traceback_text": tb,
+                "test_cmd": "pytest test_ratio.py -q",
+                "apply_fix": True,
+            },
+            ctx,
+        )
+    )
+    assert result.ok is True
+    payload = json.loads(result.output)
+    assert payload["fixed"] is True
+    assert payload["applied"] is True
+    assert payload["live_verified_passed"] is True
+    assert payload["decoys_untouched"] is True
+    assert len(payload["claim_verification"]["falsified"]) == 0
+    assert (tmp_path / "math_util.py").read_text(encoding="utf-8") != math_src
+    assert (tmp_path / "decoy_auth.py").read_text(encoding="utf-8") == decoy_auth
+    assert (tmp_path / "decoy_metrics.py").read_text(encoding="utf-8") == decoy_metrics
+
+
+def test_celestia_reasoner_auto_triggers_autofix_and_applies_patch(tmp_path: Path) -> None:
+    math_src, decoy_auth, decoy_metrics = _write_ratio_fixture(tmp_path)
+    bg = BeliefGraph(db_path=tmp_path / "bg.sqlite3")
+    reasoner = CelestiaReasoner(trees_path=tmp_path / "trees.json", belief_graph=bg)
+    tb = 'Traceback (most recent call last):\n  File "math_util.py", line 2, in ratio\nZeroDivisionError: division by zero'
+
+    async def _fake_runner(problem: str, strategy: str, parent_ctx: str, depth: int) -> dict:
+        return {"title": strategy, "proposal": "Guard zero division in `math_util.py:2`.", "scores": {"correctness": 88}}
+
+    res = asyncio.run(
+        reasoner.reason(
+            tb,
+            branches=2,
+            depth=1,
+            verify_code=False,
+            workspace_path=str(tmp_path),
+            branch_runner=_fake_runner,
+            belief_graph=bg,
+            apply_autofix=True,
+        )
+    )
+    assert "autofix" in res
+    assert res["autofix"]["fixed"] is True
+    assert res["autofix"]["applied"] is True
+    assert res["autofix"]["live_verified_passed"] is True
+    assert res["autofix"]["decoys_untouched"] is True
+    assert (tmp_path / "math_util.py").read_text(encoding="utf-8") != math_src
+    assert (tmp_path / "decoy_auth.py").read_text(encoding="utf-8") == decoy_auth
+    assert (tmp_path / "decoy_metrics.py").read_text(encoding="utf-8") == decoy_metrics
+

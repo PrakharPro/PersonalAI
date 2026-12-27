@@ -221,6 +221,7 @@ def investigate_failure(
     code_graph_db_path: Path | None = None,
     synthesize_fix: bool = False,
     test_cmd: Sequence[str] | str | None = None,
+    apply_fix: bool = False,
 ) -> dict[str, Any]:
     """Localize multi-hop root-cause files, disprove decoys, and verify the diagnosis."""
     root = Path(repo_root).resolve()
@@ -300,5 +301,6 @@ def investigate_failure(
             topic=eff_topic,
             code_graph_db_path=code_graph_db_path,
             investigation=dict(result),
+            apply_fix=apply_fix,
         )
     return result
