@@ -8,6 +8,7 @@ import { Code2, Maximize2 } from "lucide-react";
 import { useWorkbenchStore } from "../store";
 import type { ThemeId } from "../types";
 import { CodeBlock } from "./CodeBlock";
+import { parseWorkspaceFileRef, WorkspaceFileLink } from "./chat/WorkspaceFileLink";
 
 function preprocessProseDollars(src: string): string {
   const tokenRe = /(```[\s\S]*?```|~~~[\s\S]*?~~~|`[^`\n]+`)/g;
@@ -143,6 +144,7 @@ function extractText(node: ReactNode): string {
 
 export function MarkdownRenderer({ content, streaming = false }: { content: string; streaming?: boolean }) {
   const theme = useWorkbenchStore((s) => s.theme);
+  const activeWorkspace = useWorkbenchStore((s) => s.runtime.active_workspace_path || "");
   const safeContent = useMemo(() => preprocessProseDollars(content || ""), [content]);
 
   return (
@@ -175,6 +177,12 @@ export function MarkdownRenderer({ content, streaming = false }: { content: stri
                 return <MermaidBlock code={raw} theme={theme} />;
               }
               return <CodeBlock language={lang} code={raw} />;
+            }
+            if (activeWorkspace && !streaming) {
+              const fileRef = parseWorkspaceFileRef(raw);
+              if (fileRef) {
+                return <WorkspaceFileLink fileRef={fileRef} label={raw} />;
+              }
             }
             return (
               <code className={className} {...props}>

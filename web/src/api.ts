@@ -278,6 +278,11 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ thread_id }),
     }),
+  revertTurnChanges: (thread_id: string, turn_id: string) =>
+    req<{ ok: boolean; restored?: string[]; deleted?: string[]; error?: string }>("/api/chat/turn-changes/revert", {
+      method: "POST",
+      body: JSON.stringify({ thread_id, turn_id }),
+    }),
   uploadAttachments: async (
     threadId: string,
     files: File[]

@@ -245,7 +245,9 @@ def build_thread_handlers(
         if not mem or not hasattr(mem, "list_thread_messages"):
             return JSONResponse({"ok": True, "thread_id": tid, "messages": []})
         msgs = await asyncio.to_thread(mem.list_thread_messages, tid, limit=300)
-        return JSONResponse({"ok": True, "thread_id": tid, "messages": msgs})
+        from core.cognition.zero_stall_guard import filter_background_chat_noise
+
+        return JSONResponse({"ok": True, "thread_id": tid, "messages": filter_background_chat_noise(msgs, thread_id=tid)})
 
     async def api_thread_artifacts(request: Request) -> JSONResponse:
         mem = wctx.memory
@@ -302,6 +304,9 @@ def build_thread_handlers(
             except TypeError:
                 if tid == "default":
                     wctx.brain.clear_history()
+        from core.cognition.agy_chat_bridge import clear_agy_chat_session_meta
+
+        clear_agy_chat_session_meta(mem, tid)
         return JSONResponse({"ok": True, "thread_id": tid, "kept": len(kept_msgs), "messages": kept_msgs})
 
     async def api_branch_thread(request: Request) -> JSONResponse:
@@ -359,6 +364,9 @@ def build_thread_handlers(
             except TypeError:
                 if tid == "default":
                     wctx.brain.clear_history()
+        from core.cognition.agy_chat_bridge import clear_agy_chat_session_meta
+
+        clear_agy_chat_session_meta(wctx.memory, tid)
         if wctx.bus is not None:
             await wctx.bus.publish(
                 Event(

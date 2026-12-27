@@ -10,7 +10,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -5259,31 +5259,114 @@ class BrainChatRule:
                     shade_meta=sh_res.get("shade_meta") or stream_shade_meta,
                 )
             elif tools_registry is not None and hasattr(brain, "respond_with_tools"):
+                from core.cognition.agy_chat_bridge import (
+                    classify_hybrid_engine_route,
+                    get_last_assistant_turn_meta,
+                    is_agy_chat_available,
+                    run_agy_chat_turn,
+                )
+                from core.cognition.turn_change_ledger import (
+                    build_turn_changes_trace,
+                    capture_workspace_pre_snapshot,
+                    finalize_turn_changes,
+                )
+
                 tctx = self._build_tool_context(ctx, thread_id=thread_id, workspace_path=workspace_path)
-                rwt_kw: dict[str, Any] = {
-                    "context": brain_ctx,
-                    "registry": tools_registry,
-                    "tool_ctx": tctx,
-                    "mode": mode,
-                    "image_b64": image_b64,
-                    "allow_tools": trusted_user_turn,
-                    "is_user_reply": is_user_reply,
-                    "effort_override": eff_effort_override,
-                    "on_tool_start": (
-                        (lambda tname: self._emit_chat_status("thinking", f"Running {tname}...", thread_id=thread_id))
-                        if (eff_surface == "chat_window" or is_user_reply)
-                        else None
-                    ),
-                    "on_text_delta": _on_stream_delta if stream_mode else None,
-                    "on_meta": _on_stream_meta if stream_mode else None,
-                }
-                if stream_mode:
-                    try:
-                        if "on_reasoning_delta" in inspect.signature(brain.respond_with_tools).parameters:
-                            rwt_kw["on_reasoning_delta"] = _on_stream_thinking
-                    except (TypeError, ValueError):
-                        pass
-                resp = await brain.respond_with_tools(clean_text, **rwt_kw)
+                eff_ws_turn = str(workspace_path or (getattr(state, "active_workspace_path", "") if state is not None else "") or "").strip()
+                eff_trust_turn = str(getattr(state, "trust_mode", "full_auto") or "full_auto") if state is not None else "full_auto"
+                pre_ws_snap = (
+                    await asyncio.to_thread(capture_workspace_pre_snapshot, eff_ws_turn)
+                    if (trusted_user_turn and eff_ws_turn)
+                    else None
+                )
+
+                resp = None
+                if trusted_user_turn and eff_surface == "chat_window":
+                    last_prov, last_asst_txt = get_last_assistant_turn_meta(ctx.memory, thread_id)
+                    route_dec = classify_hybrid_engine_route(
+                        clean_text,
+                        workspace_path=eff_ws_turn,
+                        provider_override=provider_override,
+                        model_override=model_override,
+                        shade_directive=shade_directive,
+                        has_vision_or_attachments=bool(image_b64 or attachments),
+                        last_turn_provider=last_prov,
+                        last_assistant_text=last_asst_txt,
+                        agy_available=is_agy_chat_available(),
+                    )
+                    if route_dec["engine"] == "agy":
+                        def _emit_agy_trace(tr: dict[str, Any]) -> None:
+                            if self._ctx is not None:
+                                self._ctx.bus.emit_nowait(
+                                    Event(
+                                        topic="chat.tool.trace",
+                                        payload={"thread_id": thread_id, "stream_id": stream_id, "trace": tr},
+                                        source="brain_chat",
+                                        priority=Priority.HIGH,
+                                    )
+                                )
+
+                        resp = await run_agy_chat_turn(
+                            clean_text,
+                            thread_id=thread_id,
+                            workspace_path=eff_ws_turn,
+                            memory=ctx.memory,
+                            trust_mode=eff_trust_turn,
+                            model=route_dec["model"],
+                            effort_override=eff_effort_override or "",
+                            cancel_event=cancel_event,
+                            on_text_delta=_on_stream_delta if stream_mode else None,
+                            on_reasoning_delta=_on_stream_thinking if stream_mode else None,
+                            on_tool_trace=_emit_agy_trace,
+                            on_status=(lambda s_txt: self._emit_chat_status("thinking", s_txt, thread_id=thread_id)),
+                        )
+
+                if resp is None:
+                    rwt_kw: dict[str, Any] = {
+                        "context": brain_ctx,
+                        "registry": tools_registry,
+                        "tool_ctx": tctx,
+                        "mode": mode,
+                        "image_b64": image_b64,
+                        "allow_tools": trusted_user_turn,
+                        "is_user_reply": is_user_reply,
+                        "effort_override": eff_effort_override,
+                        "on_tool_start": (
+                            (lambda tname: self._emit_chat_status("thinking", f"Running {tname}...", thread_id=thread_id))
+                            if (eff_surface == "chat_window" or is_user_reply)
+                            else None
+                        ),
+                        "on_text_delta": _on_stream_delta if stream_mode else None,
+                        "on_meta": _on_stream_meta if stream_mode else None,
+                    }
+                    if stream_mode:
+                        try:
+                            if "on_reasoning_delta" in inspect.signature(brain.respond_with_tools).parameters:
+                                rwt_kw["on_reasoning_delta"] = _on_stream_thinking
+                        except (TypeError, ValueError):
+                            pass
+                    resp = await brain.respond_with_tools(clean_text, **rwt_kw)
+
+                if pre_ws_snap is not None and not bool(getattr(resp, "cancelled", False)):
+                    tc_summary = await asyncio.to_thread(
+                        finalize_turn_changes,
+                        pre_ws_snap,
+                        thread_id=thread_id,
+                        turn_id=stream_id,
+                        snapshot_root=Path(__file__).resolve().parents[2] / "data" / "turn_snapshots",
+                    )
+                    if tc_summary is not None:
+                        tc_trace = build_turn_changes_trace(tc_summary)
+                        resp = replace(resp, tool_traces=(*tuple(getattr(resp, "tool_traces", ()) or ()), tc_trace))
+                        if self._ctx is not None:
+                            self._ctx.bus.emit_nowait(
+                                Event(
+                                    topic="chat.tool.trace",
+                                    payload={"thread_id": thread_id, "stream_id": stream_id, "trace": tc_trace},
+                                    source="brain_chat",
+                                    priority=Priority.HIGH,
+                                )
+                            )
             else:
                 resp = await brain.respond(
                     clean_text,
