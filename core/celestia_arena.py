@@ -15,7 +15,7 @@ from typing import Any
 import uuid
 
 from core.bus import Event, Priority
-from core.cognition import arena_claim_avoidance_synapse
+from core.cognition import arena_claim_avoidance_synapse, nemesis_arena
 from core.security import (
     arena_claim_bridge,
     arena_failure_isolation_hook,
@@ -207,6 +207,7 @@ class SimulationArena:
         autopsy_rules_path: Path | str | None = None,
         autopsy_engine: Any = None,
         claim_avoidance_path: Path | str | None = None,
+        nemesis_vault_path: Path | str | None = None,
         immune_system: Any = None,
         repo_root: Path | str | None = None,
     ) -> None:
@@ -228,7 +229,12 @@ class SimulationArena:
         )
         claim_rules_path = Path(claim_avoidance_path) if claim_avoidance_path is not None else self._arena_path.with_name("arena_claim_avoidance_rules.json")
         self._claim_avoidance_synapse = arena_claim_avoidance_synapse.ArenaClaimAvoidanceSynapse(rules_path=claim_rules_path)
+        vault_path = Path(nemesis_vault_path) if nemesis_vault_path is not None else self._arena_path.with_name("nemesis_vault.json")
+        self._nemesis_vault = nemesis_arena.NemesisVault(vault_path=vault_path)
         self._load()
+
+    def get_nemesis_vault(self) -> nemesis_arena.NemesisVault:
+        return self._nemesis_vault
 
     def list_avoidance_rules(self, *, active_only: bool = True) -> list[dict[str, Any]]:
         return self._autopsy_bridge.list_rules(active_only=active_only)
@@ -932,6 +938,116 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
             },
             tier=ToolTier.READ_ONLY,
             handler=_handle,
+            source="builtin",
+            worker_allowed=True,
+        )
+    )
+
+    async def _handle_nemesis_dual_oracle(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        gate = nemesis_arena.evaluate_dual_oracle_exam(
+            oracle_passed=bool(args.get("oracle_passed")),
+            baseline_passed=bool(args.get("baseline_passed")),
+            elapsed_s=float(args.get("elapsed_s", 0.0)),
+            has_external_io=bool(args.get("has_external_io", False)),
+            max_elapsed_s=float(args.get("max_elapsed_s", nemesis_arena.DEFAULT_MAX_ELAPSED_S)),
+            exam_id=str(args.get("exam_id") or ""),
+            code_snippet=str(args.get("code_snippet") or ""),
+        )
+        admitted_record: dict[str, Any] | None = None
+        if args.get("admit") and gate["admitted"]:
+            raw_exam = args.get("exam") if isinstance(args.get("exam"), Mapping) else {"exam_id": gate["exam_id"], "title": str(args.get("title") or gate["exam_id"] or "Nemesis Exam")}
+            admitted_record = _resolve(ctx).get_nemesis_vault().admit_exam(raw_exam, gate_result=gate)
+        payload = {"ok": True, "gate": gate, "admitted_exam": admitted_record}
+        return ToolResult(ok=True, output=json.dumps(payload, ensure_ascii=False), summary=f"nemesis gate {gate['verdict']}")
+
+    async def _handle_nemesis_vault(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        vault = _resolve(ctx).get_nemesis_vault()
+        action = str(args.get("action") or "status").strip().lower()
+        if action == "status":
+            data = vault.snapshot()
+            return ToolResult(ok=True, output=json.dumps({"ok": True, **data}, ensure_ascii=False), summary=f"nemesis cursor={data['frontier_cursor']}")
+        if action == "mine":
+            raw_rec = args.get("failure_record")
+            if raw_rec is None:
+                return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "failure_record is required"}), summary="missing failure_record")
+            exam = nemesis_arena.mine_failure_into_exam(raw_rec, default_source=str(args.get("source") or "runtime_failure"))
+            if args.get("admit"):
+                exam = vault.admit_exam(exam)
+            return ToolResult(ok=True, output=json.dumps({"ok": True, "exam": exam}, ensure_ascii=False), summary=f"mined {exam['exam_id']}")
+        if action == "admit":
+            raw_exam = args.get("exam")
+            if not isinstance(raw_exam, Mapping):
+                return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "exam dict is required"}), summary="missing exam")
+            rec = vault.admit_exam(raw_exam)
+            return ToolResult(ok=True, output=json.dumps({"ok": True, "exam": rec}, ensure_ascii=False), summary=f"admitted {rec['exam_id']}")
+        if action == "ratchet":
+            eid = str(args.get("exam_id") or "").strip()
+            if not eid:
+                return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "exam_id is required"}), summary="missing exam_id")
+            try:
+                rec = vault.ratchet_conquered(eid, solver_run_id=args.get("solver_run_id", 0), evidence=str(args.get("evidence") or ""))
+            except KeyError as exc:
+                return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="unknown exam_id")
+            return ToolResult(ok=True, output=json.dumps({"ok": True, "exam": rec, "frontier_cursor": vault.frontier_cursor()}, ensure_ascii=False), summary=f"ratcheted {eid}")
+        if action == "verify_l8":
+            from core.rsi.athena.darwin_l8_nemesis import run_darwin_l8_nemesis
+
+            report = run_darwin_l8_nemesis(PROJECT_ROOT)
+            by_id = {c["id"]: bool(c.get("passed")) for c in report.get("challenges", [])}
+            ok_gate = bool(by_id.get("l8_dual_oracle_admission_gate"))
+            return ToolResult(
+                ok=ok_gate,
+                output=json.dumps({"ok": ok_gate, "gate_passed": by_id, "l8_report": report}, ensure_ascii=False),
+                summary=f"nemesis L8 {report.get('passed_count', 0)}/{report.get('total_challenges', 0)}",
+            )
+        return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unknown action: {action}"}), summary="invalid action")
+
+    registry.register(
+        ToolSpec(
+            name="nemesis_dual_oracle",
+            description="Evaluate a candidate adversarial self-play exam against the Nemesis Dual-Oracle admission gate.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "oracle_passed": {"type": "boolean"},
+                    "baseline_passed": {"type": "boolean"},
+                    "elapsed_s": {"type": "number"},
+                    "has_external_io": {"type": "boolean"},
+                    "max_elapsed_s": {"type": "number"},
+                    "exam_id": {"type": "string"},
+                    "code_snippet": {"type": "string"},
+                    "admit": {"type": "boolean"},
+                    "exam": {"type": "object"},
+                    "title": {"type": "string"},
+                },
+                "required": ["oracle_passed", "baseline_passed"],
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_nemesis_dual_oracle,
+            source="builtin",
+            worker_allowed=True,
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="nemesis_vault",
+            description="Inspect, mine failures into, admit, or permanently ratchet conquered exams in the Nemesis Vault.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["status", "mine", "admit", "ratchet", "verify_l8"]},
+                    "failure_record": {},
+                    "source": {"type": "string"},
+                    "exam": {"type": "object"},
+                    "exam_id": {"type": "string"},
+                    "solver_run_id": {"type": ["integer", "string"]},
+                    "evidence": {"type": "string"},
+                    "admit": {"type": "boolean"},
+                },
+                "required": ["action"],
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_nemesis_vault,
             source="builtin",
             worker_allowed=True,
         )
