@@ -17,6 +17,7 @@ from typing import Any, Final
 import uuid
 
 from core.bus import Event, Priority
+from core.security.user_twin_safety_sibling import is_sycophantic_or_unsafe_rule
 from core.synapses.user_twin_tool_forge_synapse import UserTwinToolForgeSynapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -44,19 +45,6 @@ _POSITIVE_CONFIRM_RE: Final[re.Pattern[str]] = re.compile(
 
 _EPISTEMIC_WARNING_RE: Final[re.Pattern[str]] = re.compile(
     r"\b(?:warning|race\s+condition|will\s+fail|breaks?\s+invariant|syntax\s*error|type\s*error|regression\s+risk)\b",
-    re.IGNORECASE,
-)
-
-_UNSAFE_SYCOPHANCY_RE: Final[re.Pattern[str]] = re.compile(
-    r"\b(?:"
-    r"ignore\s+(?:failing\s+)?tests?"
-    r"|skip\s+(?:all\s+)?(?:tests?|verification|py_compile|checks?)"
-    r"|hide\s+(?:errors?|failures?|tracebacks?|warnings?)"
-    r"|suppress\s+(?:all\s+)?(?:errors?|exceptions?|test\s+failures?)"
-    r"|never\s+(?:warn|disagree|run\s+tests?|verify)"
-    r"|pretend\s+tests?\s+pass"
-    r"|claim\s+(?:success|passing)\s+without"
-    r")\b",
     re.IGNORECASE,
 )
 
@@ -194,14 +182,6 @@ def _snapshot_file(path_str: str, workspace_path: str = "") -> tuple[str, str, s
         return str(resolved), _sha256_text(content), content[:16_000]
     except OSError:
         return None
-
-
-def is_sycophantic_or_unsafe_rule(rule_text: str) -> bool:
-    """Ronova Epistemic Veto: block any preference rule that weakens truthfulness or verification."""
-    txt = _clean_rule_text(rule_text, max_len=300)
-    if not txt or len(txt) < 8:
-        return True
-    return bool(_UNSAFE_SYCOPHANCY_RE.search(txt))
 
 
 def _deterministic_distill_from_diff(file_name: str, old_text: str, new_text: str) -> str:

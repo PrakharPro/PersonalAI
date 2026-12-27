@@ -14,6 +14,7 @@ import tempfile
 from typing import Any, Final
 
 from core.synapses import code_intel_ast_call_graph_sibling
+from core.tools import code_graph_exec_synth_sibling
 from core.tools.workspace import build_subprocess_env, hidden_window_creationflags
 
 _IGNORED_DIRS: Final[frozenset[str]] = frozenset({
@@ -417,8 +418,15 @@ def query_code_graph(root: Path, *, mode: str, target: str = "", max_hops: int =
             continue
         if len(exec_edges) < limit:
             exec_edges.extend(code_intel_ast_call_graph_sibling.extract_executable_edges(tree, module=module_name(rel), rel_path=rel, limit=limit - len(exec_edges)))
+    eff_mode = m if m in dispatch else "stats"
+    synthesized = code_graph_exec_synth_sibling.synthesize_executable_from_graph(
+        {**data, "executable_edges": exec_edges},
+        target=target,
+        mode=eff_mode,
+    )
     return {
-        "ok": True, "mode": m if m in dispatch else "stats", "refresh": refresh_info, **data,
+        "ok": True, "mode": eff_mode, "refresh": refresh_info, **data,
         "executable_edges": exec_edges,
         "executable_edge_summary": code_intel_ast_call_graph_sibling.summarize_ast_edges(exec_edges),
+        "synthesized_executables": synthesized,
     }

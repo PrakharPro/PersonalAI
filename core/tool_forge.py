@@ -15,6 +15,7 @@ from typing import Any, Mapping, Sequence
 
 from core.bus import Event, Priority
 from core.cognition import ast_synthesis_compiler
+from core.security import user_twin_safety_sibling as safety_sibling
 from core.tools import behavioral_compiler, forge_bench
 from core.tools.forge_registry_sibling import (
     ensure_forge_registered,
@@ -242,6 +243,14 @@ class ToolForge:
         """Ensure forge_tool is registered via ToolRegistry.get(name) -> ToolSpec | None and register_forge_tools()."""
         return ensure_forge_registered(self, registry, forge_factory=ToolForge)
 
+    def register_forge_tools(self, registry: ToolRegistry, *, registration_rule: str = "") -> ToolForge:
+        """Validate safety rules via UserTwin safety sibling before registering forge tools."""
+        rule_text = registration_rule or "Verify forged tools in isolated subprocess before registration"
+        check = safety_sibling.validate_rule(rule_text, context="register_forge_tools")
+        if check["blocked"]:
+            raise ValueError(check["reason"])
+        return _sibling_register_forge_tools(registry, self, forge_factory=ToolForge)
+
     def bind_bus(self, bus: Any) -> None:
         self._bus = bus
 
@@ -368,6 +377,9 @@ class ToolForge:
         require_non_echo: bool = True,
     ) -> dict[str, Any]:
         """Verify a skill with varying inputs via behavioral_compiler before finalizing registration."""
+        safety_check = safety_sibling.validate_rule(description, context="register_skill", code=code)
+        if safety_check["blocked"]:
+            return {"ok": False, "stage": "safety_veto", "error": safety_check["reason"], "safety_check": safety_check}
         verification = behavioral_compiler.verify_skill_execution(
             code,
             parameters=parameters,
@@ -427,6 +439,9 @@ class ToolForge:
             reg_name = f"forged_{slug}"
         eff_tier = _parse_tier(tier)
         eff_desc = str(description or f"Forged tool {reg_name}").strip()
+        safety_check = safety_sibling.validate_rule(eff_desc, context="forge_tool", code=raw_code)
+        if safety_check["blocked"]:
+            return {"ok": False, "stage": "safety_veto", "error": safety_check["reason"], "safety_check": safety_check}
 
         bench: dict[str, Any] | None = None
         ast_synth_meta: dict[str, Any] | None = None
@@ -638,6 +653,12 @@ def get_tool_forge() -> ToolForge:
     return _sibling_get_tool_forge(ToolForge)
 
 
-def register_forge_tools(registry: ToolRegistry, forge: ToolForge | None = None) -> ToolForge:
+def register_forge_tools(
+    registry: ToolRegistry,
+    forge: ToolForge | None = None,
+    *,
+    registration_rule: str = "",
+) -> ToolForge:
     """Register `forge_tool` and `forge_manage` into ToolRegistry and bind the forge."""
-    return _sibling_register_forge_tools(registry, forge, forge_factory=ToolForge)
+    eng = forge or get_tool_forge()
+    return eng.register_forge_tools(registry, registration_rule=registration_rule)
