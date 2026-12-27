@@ -248,6 +248,9 @@ def format_athena_contract_for_prompt(
         "- NO THIN PASSTHROUGH WRAPPERS OR DIRECTORY SPRAWL (Gate 7): Place new backend modules inside canonical packages (core/cognition/, core/tools/, core/synapses/, core/security/, core/rag/) with real branching/domain computation — no thin forwarding wrappers."
     )
     lines.append(
+        "- SHADE AUTHORITY COVERAGE (Gate 8): Every newly registered ToolSpec(name=\"...\") MUST be mapped in core/shades.py AUTHORITY_TOOL_MAP (or UNIVERSAL_SHADE_TOOLS) so Darwin L2 stays 100%."
+    )
+    lines.append(
         f"- MANDATORY PREFLIGHT CLI (run right after pytest inside Turn 1 and fix every violation before finishing): "
         f"`python -m core.rsi.athena.preflight --base {base_ref} --track {track}{bundle_flag}`"
     )

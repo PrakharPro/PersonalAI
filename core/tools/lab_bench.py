@@ -319,7 +319,7 @@ def run_lab_experiment(
     claim_topic: str = "", belief_graph: Any = None, belief_db_path: str | Path | None = None,
     candidates: list[dict[str, Any]] | None = None, generations: int = 0, population_size: int = 16,
     objectives: list[str] | tuple[str, ...] | None = None, min_correctness: float = 1.0,
-    evaluator: Any = None,
+    evaluator: Any = None, script_args: list[str] | tuple[str, ...] | None = None, stdin_text: str = "",
 ) -> dict[str, Any]:
     """Run a deterministic, bounded (<5s), workspace-contained empirical micro-experiment with secret redaction."""
     eff_mode, raw_t = str(mode or "").strip().lower(), _to_float(timeout_s)
@@ -383,7 +383,19 @@ def run_lab_experiment(
                 evaluator=evaluator,
                 deadline=deadline,
             )
-        else: res = {"ok": False, "mode": eff_mode, "error": f"Unsupported mode: {eff_mode!r}. Use regex, stats, profile, property, code_graph, code_gen, or pareto."}
+        elif eff_mode in ("script", "execute", "live"):
+            if not path:
+                raise ValueError("path is required for mode='script'.")
+            target_script = resolve_contained_path(workspace_root, path)
+            res = lab_bench_call_graph_hook.execute_contained(
+                target_script,
+                workspace_root=workspace_root,
+                script_args=script_args,
+                stdin_text=stdin_text,
+                timeout_s=eff_timeout,
+                deadline=deadline,
+            )
+        else: res = {"ok": False, "mode": eff_mode, "error": f"Unsupported mode: {eff_mode!r}. Use regex, stats, profile, property, code_graph, code_gen, script, or pareto."}
     except LabContainmentError: raise
     except (_LabTimeoutError, TimeoutError) as exc: res = {"ok": False, "mode": eff_mode, "timed_out": True, "error": str(exc)}
     except (re.error, ValueError, json.JSONDecodeError, FileNotFoundError, OSError) as exc: res = {"ok": False, "mode": eff_mode, "error": str(exc)}

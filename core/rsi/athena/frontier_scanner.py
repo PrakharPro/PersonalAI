@@ -116,6 +116,7 @@ def _extract_file_surface(path: Path, rel: str) -> tuple[int, list[str], list[di
                             {
                                 "name": node.name,
                                 "file": rel,
+                                "file_loc": loc,
                                 "start_line": start,
                                 "end_line": end,
                                 "loc": span,
@@ -126,6 +127,17 @@ def _extract_file_surface(path: Path, rel: str) -> tuple[int, list[str], list[di
     elif rel.endswith((".ts", ".tsx")):
         for d in extract_ts_exported_symbols(src):
             symbols.append(str(d["name"]))
+        if loc >= 3500:
+            clusters.append(
+                {
+                    "name": f"{Path(rel).stem}Helpers",
+                    "file": rel,
+                    "file_loc": loc,
+                    "start_line": 1,
+                    "end_line": min(loc, 320),
+                    "loc": min(320, max(240, loc - 3450)),
+                }
+            )
 
     clusters.sort(key=lambda c: -int(c["loc"]))
     return loc, symbols[:6], clusters[:4]
@@ -260,7 +272,15 @@ def build_summit_frontier_packet(
                 continue
             unsplit_clusters.append(cl)
 
-    unsplit_clusters.sort(key=lambda c: (-int(c["loc"]), str(c["file"])))
+    def _cluster_diet_sort_key(c: Mapping[str, Any]) -> tuple[int, int, int, str]:
+        floc = int(c.get("file_loc") or 0)
+        if 3500 <= floc <= 4600:
+            return (0, floc, -int(c.get("loc") or 0), str(c.get("file") or ""))
+        if floc >= 3500:
+            return (1, floc, -int(c.get("loc") or 0), str(c.get("file") or ""))
+        return (2, -int(c.get("loc") or 0), -floc, str(c.get("file") or ""))
+
+    unsplit_clusters.sort(key=_cluster_diet_sort_key)
     fresh_ordered = sorted(meta_by_rel.values(), key=lambda m: m["fresh_rank"])
 
     # Assign 3-4 fresh domain files per Cabinet attendee, rotated by theme_cursor
@@ -524,9 +544,11 @@ def synthesize_evergreen_blueprints(
         cls_snake = _to_snake(cls_name)
         parent_stem = Path(src_file).stem
         pkg_dir = Path(src_file).parent.as_posix()
-        sibling_path = f"{pkg_dir}/{parent_stem}_{cls_snake}.py" if pkg_dir != "." else f"core/{cls_snake}.py"
+        ext = Path(src_file).suffix or ".py"
+        sibling_path = f"{pkg_dir}/{parent_stem}_{cls_snake}{ext}" if pkg_dir != "." else f"core/{cls_snake}{ext}"
         if (root / sibling_path).exists():
             continue
+        is_ts = ext in (".ts", ".tsx")
         slug = _slugify(f"extract-{cls_snake}-from-{parent_stem}")
         if _try_accept(
             {
@@ -538,8 +560,12 @@ def synthesize_evergreen_blueprints(
                 "problem_statement": f"{src_file} embeds {cls_name} (~{span} LOC) inline, increasing monolith maintenance bloat and diff risk.",
                 "user_value": f"Reduces {src_file} monolith size by ~{span} LOC via a clean, reusable {sibling_path} module with full backward compatibility.",
                 "proposed_architecture": (
-                    f"Move class {cls_name} (lines {cl.get('start_line')}-{cl.get('end_line')}) from {src_file} into "
-                    f"{sibling_path} and re-export {cls_name} from {src_file} so all existing callers continue working unchanged."
+                    f"Extract cohesive helper/sub-panel block (~{span} LOC) from {src_file} into {sibling_path} and import cleanly so {src_file} drops below 3,500 LOC."
+                    if is_ts
+                    else (
+                        f"Move class {cls_name} (lines {cl.get('start_line')}-{cl.get('end_line')}) from {src_file} into "
+                        f"{sibling_path} and re-export {cls_name} from {src_file} so all existing callers continue working unchanged."
+                    )
                 ),
                 "entry_point_wiring": f"Import and re-export {cls_name} inside {src_file} so every existing caller resolves seamlessly.",
                 "files_in_scope": [src_file, sibling_path, f"tests/test_extract_{cls_snake}.py"],

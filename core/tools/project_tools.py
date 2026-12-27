@@ -15,6 +15,7 @@ from core.rsi.agy_session import VALID_AGY_MODES
 from core.rsi.config import sanitize_rsi_text
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools.workspace import WorkspaceSecurityError
+from core.tools.workspace_shell_introspection_hook import register_shell_introspection_tool
 
 if TYPE_CHECKING:
     from core.projects.orchestrator import ProjectOrchestrator
@@ -510,6 +511,7 @@ def register_project_tools(
 ) -> None:
     """Register consolidated project tools (`project_run`, `project_inspect`, `project_cancel`) + hidden legacy aliases."""
     _ = config
+    register_shell_introspection_tool(registry)
 
     async def _handle_project_list_roots(_args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
         if orchestrator is None:

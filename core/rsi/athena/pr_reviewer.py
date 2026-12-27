@@ -539,10 +539,11 @@ def inspect_diff_engineering_gates(
                     f"Relocate '{rel}' to a non-colliding package (e.g. core/cognition/, core/tools/, core/synapses/) "
                     f"or a flat sibling module instead of shadowing '{anc_posix}.py'."
                 )
-        # Case B: <pkg>.py collides with existing <pkg>/*.py package directory
+        # Case B: <pkg>.py collides with existing <pkg>/*.py package directory (only block newly created files)
         if rel_p.name != "__init__.py":
+            pre_loc_g6 = int(non_test_deltas[rel]["pre_loc"])
             sibling_dir = wt / rel_p.with_suffix("")
-            if sibling_dir.is_dir() and any(p.suffix == ".py" for p in sibling_dir.rglob("*.py")):
+            if pre_loc_g6 == 0 and sibling_dir.is_dir() and any(p.suffix == ".py" for p in sibling_dir.rglob("*.py")):
                 pkg_posix = rel_p.with_suffix("").as_posix()
                 msg = (
                     f"Module-vs-package collision: '{rel}' collides with existing package directory '{pkg_posix}/'."
@@ -636,6 +637,53 @@ def inspect_diff_engineering_gates(
                 except SyntaxError:
                     pass
 
+    # Gate 8: ToolSpec Shade authority coverage guard (prevents L2.2 regressions)
+    authority_violations: list[str] = []
+    _toolspec_name_re = re.compile(r"ToolSpec\s*\([^)]*?name\s*=\s*[\"']([a-z][a-z0-9_]{2,})[\"']", re.DOTALL)
+    new_registered_tools: list[tuple[str, str]] = []
+    for rel in sorted(non_test_deltas.keys()):
+        if not rel.endswith(".py") or rel == "core/shades.py":
+            continue
+        post_txt = prod_corpus.get(rel, "")
+        if not post_txt or "ToolSpec" not in post_txt:
+            continue
+        pre_loc = int(non_test_deltas[rel]["pre_loc"])
+        pre_txt = _git_file_text(wt, base_ref, rel) if pre_loc > 0 else ""
+        pre_tools = set(_toolspec_name_re.findall(pre_txt)) if pre_txt else set()
+        for tname in sorted(set(_toolspec_name_re.findall(post_txt)) - pre_tools):
+            new_registered_tools.append((rel, tname))
+
+    shades_path = wt / "core" / "shades.py"
+    if new_registered_tools and shades_path.is_file():
+        mapped_tools: set[str] = set()
+        try:
+            s_tree = _ast_g7.parse(shades_path.read_text(encoding="utf-8", errors="replace"))
+            for node in s_tree.body:
+                target_name = ""
+                val_node = None
+                if isinstance(node, _ast_g7.AnnAssign) and isinstance(node.target, _ast_g7.Name):
+                    target_name, val_node = node.target.id, node.value
+                elif isinstance(node, _ast_g7.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], _ast_g7.Name):
+                    target_name, val_node = node.targets[0].id, node.value
+                if target_name in ("AUTHORITY_TOOL_MAP", "UNIVERSAL_SHADE_TOOLS") and val_node is not None:
+                    for sub in _ast_g7.walk(val_node):
+                        if isinstance(sub, _ast_g7.Constant) and isinstance(sub.value, str):
+                            mapped_tools.add(sub.value)
+        except SyntaxError:
+            mapped_tools = set()
+        for rel, tname in new_registered_tools:
+            if tname not in mapped_tools:
+                msg = (
+                    f"Unmapped Shade authority tool (Gate 8): '{rel}' registers ToolSpec(name='{tname}') "
+                    "which is missing from AUTHORITY_TOOL_MAP / UNIVERSAL_SHADE_TOOLS in core/shades.py."
+                )
+                authority_violations.append(msg)
+                violations.append(msg)
+                repair_hints.append(
+                    f"Map '{tname}' under its owning authority in core/shades.py AUTHORITY_TOOL_MAP "
+                    "(e.g. workspace_exec, red_team_arena, skill_synthesis, memory_recall) so Darwin L2 shade authority coverage stays 100%."
+                )
+
     return {
         "passed": len(violations) == 0,
         "net_non_test_loc": net_non_test_loc,
@@ -646,6 +694,7 @@ def inspect_diff_engineering_gates(
         "stub_violations": stub_violations,
         "collision_violations": collision_violations,
         "wrapper_violations": wrapper_violations,
+        "authority_violations": authority_violations,
         "violations": tuple(violations),
         "repair_hints": tuple(repair_hints),
     }
