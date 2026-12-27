@@ -19,8 +19,23 @@ interface BlastRadiusResponse {
   cochange_partners?: Array<{ seed?: string; rel_path: string; count?: number; score?: number }>;
   risk_score?: number;
 }
+interface CalibrationDomainStats {
+  domain: string; samples: number; brier_score: number; ece: number;
+  mean_confidence: number; empirical_accuracy: number; calibration_gap: number;
+  overconfidence: number; reliability_ratio: number; is_overconfident: boolean; is_blind_spot: boolean;
+}
+interface EpistemicCalibrationResponse {
+  ok: boolean; source: string; total_samples: number; overall_brier_score: number; overall_ece: number;
+  blind_spots: string[]; worst_domain: string | null; domains: Record<string, CalibrationDomainStats>;
+  domain?: string; domain_stats?: CalibrationDomainStats; raw_confidence?: number; calibrated_confidence?: number;
+}
+interface CounterfactualCallsite { file: string; line: number; symbol: string; reason: string; detail: string; }
+interface CounterfactualImpactResponse {
+  ok: boolean; target_file: string; max_hops: number; risk_score: number; summary: string;
+  changed_signatures: string[]; impacted_files: string[]; broken_callsites: CounterfactualCallsite[];
+}
 export interface MindExplorerPanelProps { density?: "comfortable" | "compact"; isCompactStage?: boolean; onClose?: () => void; }
-type MindSubTab = "beliefs" | "blast";
+type MindSubTab = "beliefs" | "blast" | "calibration" | "counterfactual";
 
 const STATUS_BADGE: Record<string, string> = {
   supported: "bg-emerald-500/15 text-emerald-300 border-emerald-400/35",
@@ -46,6 +61,17 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
   const [blastData, setBlastData] = useState<BlastRadiusResponse | null>(null);
   const [blastLoading, setBlastLoading] = useState(false);
   const [blastError, setBlastError] = useState<string | null>(null);
+  const [calDomain, setCalDomain] = useState("");
+  const [calRawConf, setCalRawConf] = useState("0.85");
+  const [calData, setCalData] = useState<EpistemicCalibrationResponse | null>(null);
+  const [calLoading, setCalLoading] = useState(false);
+  const [calError, setCalError] = useState<string | null>(null);
+  const [cfTarget, setCfTarget] = useState("core/web_server_mind_routes.py");
+  const [cfMaxHops, setCfMaxHops] = useState(1);
+  const [cfSource, setCfSource] = useState("");
+  const [cfData, setCfData] = useState<CounterfactualImpactResponse | null>(null);
+  const [cfLoading, setCfLoading] = useState(false);
+  const [cfError, setCfError] = useState<string | null>(null);
 
   const loadBeliefs = useCallback(async (signal?: AbortSignal) => {
     setBeliefLoading(true);
@@ -83,11 +109,61 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
     }
   }, [maxHops]);
 
+  const loadCalibration = useCallback(async (signal?: AbortSignal) => {
+    setCalLoading(true);
+    setCalError(null);
+    try {
+      const params = new URLSearchParams();
+      if (calDomain.trim()) {
+        params.set("domain", calDomain.trim());
+        if (calRawConf.trim()) params.set("raw_confidence", calRawConf.trim());
+      }
+      const qs = params.toString();
+      const res = await fetch(qs ? `/api/mind/epistemic-calibration?${qs}` : "/api/mind/epistemic-calibration", { signal });
+      const json = (await res.json()) as EpistemicCalibrationResponse & { error?: string };
+      if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      setCalData(json);
+    } catch (err) {
+      if ((err as Error)?.name !== "AbortError") setCalError((err as Error)?.message || "Failed to load epistemic calibration");
+    } finally {
+      setCalLoading(false);
+    }
+  }, [calDomain, calRawConf]);
+
+  const runCounterfactual = useCallback(async (ev: FormEvent) => {
+    ev.preventDefault();
+    const clean = cfTarget.trim();
+    if (!clean) return;
+    setCfLoading(true);
+    setCfError(null);
+    try {
+      const res = await fetch("/api/mind/counterfactual-impact", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ target_file: clean, proposed_source: cfSource, max_hops: cfMaxHops }),
+      });
+      const json = (await res.json()) as CounterfactualImpactResponse & { error?: string };
+      if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      setCfData(json);
+    } catch (err) {
+      setCfError((err as Error)?.message || "Failed to simulate counterfactual impact");
+    } finally {
+      setCfLoading(false);
+    }
+  }, [cfTarget, cfSource, cfMaxHops]);
+
   useEffect(() => {
     const ctrl = new AbortController();
     void loadBeliefs(ctrl.signal);
     return () => ctrl.abort();
   }, [loadBeliefs]);
+
+  useEffect(() => {
+    if (subTab !== "calibration") return;
+    const ctrl = new AbortController();
+    void loadCalibration(ctrl.signal);
+    return () => ctrl.abort();
+  }, [subTab, loadCalibration]);
 
   const handleBlastSubmit = (ev: FormEvent) => {
     ev.preventDefault();
@@ -95,7 +171,8 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
   };
   const handleRefresh = () => {
     if (subTab === "beliefs") void loadBeliefs();
-    else void loadBlastRadius(targetInput, true);
+    else if (subTab === "blast") void loadBlastRadius(targetInput, true);
+    else if (subTab === "calibration") void loadCalibration();
   };
 
   const pad = density === "compact" || isCompactStage ? "p-2.5 gap-2.5" : "p-4 gap-3.5";
@@ -103,6 +180,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
   const affectedFiles = blastData?.affected_files ?? [];
   const cochanges = blastData?.cochange_partners ?? [];
   const riskScore = blastData?.risk_score ?? 0;
+  const calDomains = Object.values(calData?.domains ?? {});
 
   return (
     <section
@@ -118,16 +196,16 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
           <Brain className="w-4 h-4 shrink-0" style={{ color: "var(--cel-cyan)" }} />
           <span className="text-xs font-semibold tracking-wide">Mind Explorer</span>
           <div className="flex items-center rounded-md overflow-hidden border" style={{ borderColor: "var(--cel-hairline)" }}>
-            {(["beliefs", "blast"] as const).map((id) => (
+            {([["beliefs", "Belief Graph"], ["blast", "Blast Radius"], ["calibration", "Calibration"], ["counterfactual", "Counterfactual"]] as const).map(([id, label]) => (
               <button key={id} type="button" onClick={() => setSubTab(id)} className="px-2.5 py-1 text-[11px] font-medium transition" style={{ backgroundColor: subTab === id ? "var(--cel-hover)" : "transparent", color: subTab === id ? "var(--cel-cyan)" : "var(--cel-text-2)" }}>
-                {id === "beliefs" ? "Belief Graph" : "Blast Radius"}
+                {label}
               </button>
             ))}
           </div>
         </div>
         <div className="flex items-center gap-1">
           <button type="button" onClick={handleRefresh} title="Refresh Mind Explorer" aria-label="Refresh Mind Explorer" className="p-1.5 rounded hover:bg-[var(--cel-hover)]" style={{ color: "var(--cel-text-2)" }}>
-            <RefreshCw className={`w-3.5 h-3.5 ${(beliefLoading || blastLoading) ? "animate-spin" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${(beliefLoading || blastLoading || calLoading || cfLoading) ? "animate-spin" : ""}`} />
           </button>
           {onClose && (
             <button type="button" onClick={onClose} title="Close Mind Explorer" aria-label="Close Mind Explorer" className="p-1.5 rounded hover:bg-[var(--cel-hover)]" style={{ color: "var(--cel-text-3)" }}>
@@ -209,7 +287,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
               })}
             </div>
           </>
-        ) : (
+        ) : subTab === "blast" ? (
           <>
             <form onSubmit={handleBlastSubmit} className="flex flex-wrap items-center gap-2">
               <div className="relative flex-1 min-w-[180px]">
@@ -250,6 +328,97 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
                     ))
                   )}
                 </div>
+              </div>
+            )}
+          </>
+        ) : subTab === "calibration" ? (
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {([["Samples", calData?.total_samples ?? 0], ["Brier", (calData?.overall_brier_score ?? 0).toFixed(3)], ["ECE", (calData?.overall_ece ?? 0).toFixed(3)], ["Blind Spots", calData?.blind_spots?.length ?? 0]] as const).map(([label, val]) => (
+                <div key={label} className="rounded-lg border px-2.5 py-1.5" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}>
+                  <div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--cel-text-3)" }}>{label}</div>
+                  <div className="text-sm font-semibold font-mono">{val}</div>
+                </div>
+              ))}
+            </div>
+            <div className="flex flex-wrap items-center gap-2 text-[11.5px]">
+              <input type="text" value={calDomain} onChange={(e) => setCalDomain(e.target.value)} placeholder="Probe domain (optional)" aria-label="Calibration domain" className="rounded-md border px-2 py-1 text-xs outline-none min-w-[140px]" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }} />
+              <input type="number" min="0" max="1" step="0.01" value={calRawConf} onChange={(e) => setCalRawConf(e.target.value)} aria-label="Raw confidence" className="rounded-md border px-2 py-1 text-xs outline-none w-20 font-mono" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }} />
+              {calData?.calibrated_confidence !== undefined && (
+                <span className="font-mono text-[11px]" style={{ color: "var(--cel-cyan)" }}>
+                  {calData.raw_confidence?.toFixed(2)} → {calData.calibrated_confidence.toFixed(3)}
+                </span>
+              )}
+              <span className="ml-auto font-mono text-[10px] uppercase" style={{ color: "var(--cel-text-3)" }}>{calData?.source ?? ""}</span>
+            </div>
+            {calError && (
+              <div className="rounded-lg border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />{calError}
+              </div>
+            )}
+            <div className="space-y-1.5">
+              {calDomains.length === 0 && !calLoading && (
+                <div className="rounded-lg border border-dashed p-4 text-center text-xs" style={{ borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}>
+                  No epistemic calibration observations recorded yet.
+                </div>
+              )}
+              {calDomains.map((d) => (
+                <div key={d.domain} className="rounded-lg border p-2.5 space-y-1" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="font-mono text-xs font-medium">{d.domain}</span>
+                    {d.is_blind_spot && <span className="px-1.5 py-0.5 rounded border text-[9.5px] uppercase font-mono bg-rose-500/15 text-rose-300 border-rose-400/35">blind spot</span>}
+                    {!d.is_blind_spot && d.is_overconfident && <span className="px-1.5 py-0.5 rounded border text-[9.5px] uppercase font-mono bg-amber-500/15 text-amber-300 border-amber-400/35">overconfident</span>}
+                    <span className="ml-auto font-mono text-[11px]" style={{ color: "var(--cel-text-3)" }}>n={d.samples}</span>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-3 text-[10.5px] font-mono" style={{ color: "var(--cel-text-2)" }}>
+                    <span>Brier {d.brier_score.toFixed(3)}</span>
+                    <span>ECE {d.ece.toFixed(3)}</span>
+                    <span>Conf {d.mean_confidence.toFixed(2)} vs Acc {d.empirical_accuracy.toFixed(2)}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          </>
+        ) : (
+          <>
+            <form onSubmit={(ev) => void runCounterfactual(ev)} className="space-y-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <input type="text" value={cfTarget} onChange={(e) => setCfTarget(e.target.value)} placeholder="Relative .py path" aria-label="Counterfactual target file" className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-md border text-xs font-mono outline-none" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }} />
+                <select value={cfMaxHops} onChange={(e) => setCfMaxHops(Number(e.target.value))} aria-label="Counterfactual max hops" className="rounded-md border px-2 py-1.5 text-xs outline-none" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}>
+                  {[1, 2, 3, 4, 5, 6].map((h) => <option key={h} value={h}>{h} hops</option>)}
+                </select>
+                <button type="submit" disabled={cfLoading} className="px-3 py-1.5 rounded-md text-xs font-semibold border transition hover:bg-[var(--cel-hover)]" style={{ borderColor: "var(--cel-cyan)", color: "var(--cel-cyan)" }}>
+                  {cfLoading ? "Simulating..." : "Simulate"}
+                </button>
+              </div>
+              <textarea value={cfSource} onChange={(e) => setCfSource(e.target.value)} rows={6} placeholder="Paste proposed Python source for target_file..." aria-label="Proposed Python source" className="w-full rounded-md border px-2.5 py-1.5 text-[11px] font-mono outline-none resize-y" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }} />
+            </form>
+            {cfError && (
+              <div className="rounded-lg border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />{cfError}
+              </div>
+            )}
+            {cfData && (
+              <div className="space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className={`px-2 py-0.5 rounded border font-mono text-[11px] font-semibold ${riskTone(cfData.risk_score * 100)}`}>Risk {cfData.risk_score.toFixed(2)}</span>
+                  <span className="text-[11px]" style={{ color: "var(--cel-text-2)" }}>{cfData.summary}</span>
+                </div>
+                {cfData.changed_signatures.length > 0 && (
+                  <div className="text-[10.5px] font-mono" style={{ color: "var(--cel-text-3)" }}>
+                    Changed: {cfData.changed_signatures.join(", ")}
+                  </div>
+                )}
+                {cfData.broken_callsites.length > 0 && (
+                  <div className="space-y-1">
+                    {cfData.broken_callsites.map((c, idx) => (
+                      <div key={`${c.file}:${c.line}:${c.symbol}:${idx}`} className="rounded-lg border border-rose-400/35 bg-rose-500/10 px-2.5 py-1.5 text-[11px] space-y-0.5">
+                        <div className="font-mono text-rose-200">{c.file}:{c.line} · {c.symbol} [{c.reason}]</div>
+                        <div className="text-rose-200/85">{c.detail}</div>
+                      </div>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
           </>
