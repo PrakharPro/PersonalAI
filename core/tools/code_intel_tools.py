@@ -11,6 +11,7 @@ import re
 import shutil
 from typing import Any, Final
 
+from core.cognition import autofix_synthesizer
 from core.tools import ast_call_graph_lab_bench
 from core.tools.code_graph import query_code_graph
 from core.tools.dev_tools import _resolve_workspace_and_manager
@@ -901,3 +902,47 @@ def register_code_intel_tools(registry: ToolRegistry) -> None:
 
     if registry.get("code_graph_lab_bench") is None:
         registry.register(ToolSpec(name="code_graph_lab_bench", description="Query the AST call graph for executable edges, run a sandboxed lab_bench micro-experiment on them, and introspect .venv AST signatures with secret redaction.", parameters=ast_call_graph_lab_bench.CODE_GRAPH_LAB_TOOL_PARAMETERS, tier=ToolTier.READ_ONLY, handler=_handle_code_graph_lab_bench, mutating=False, worker_allowed=True, is_dev_tool=True, source="code_intel"))
+
+    async def _handle_autofix_failing_test(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        tb = str(args.get("traceback_text") or "").strip()
+        if not tb:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "traceback_text is required."}), summary="autofix_failing_test: missing traceback_text", is_dev_tool=True)
+        try:
+            root, label = await _resolve_search_root(args, ctx)
+            res = await asyncio.to_thread(
+                autofix_synthesizer.synthesize_and_verify_fix,
+                root.parent if root.is_file() else root,
+                tb,
+                test_cmd=args.get("test_cmd"),
+                max_hops=_clamp_int(args.get("max_hops"), default=4, minimum=1, maximum=6),
+                apply_fix=bool(args.get("apply_fix", True)),
+            )
+        except (WorkspaceSecurityError, WorkspaceAmbiguityError, FileNotFoundError, ValueError) as exc:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"autofix_failing_test error: {exc}"[:120], is_dev_tool=True)
+        payload = {k: res.get(k) for k in ("ok", "fixed", "applied", "live_verified_passed", "target_file", "winning_strategy", "unified_diff", "decoys_untouched", "summary", "claim_verification")}
+        payload["target_root"] = label
+        return ToolResult(ok=bool(res.get("ok")), output=json.dumps(payload, ensure_ascii=False), summary=f"autofix_failing_test: applied={bool(res.get('applied'))}, fixed={bool(res.get('fixed'))}, target={res.get('target_file') or '?'}", is_dev_tool=True)
+
+    if registry.get("autofix_failing_test") is None:
+        registry.register(ToolSpec(
+            name="autofix_failing_test",
+            description="Localize a failing Python traceback, synthesize a minimal AST fix in a sandbox, optionally apply it to the live repository, and re-verify tests.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "traceback_text": {"type": "string", "description": "Python traceback text from the failing test."},
+                    "test_cmd": {"type": ["string", "null"], "description": "Optional pytest/python command to run."},
+                    "path": {"type": ["string", "null"], "description": "Optional repository root directory."},
+                    "workspace": {"type": ["string", "null"], "description": "Optional workspace alias."},
+                    "max_hops": {"type": ["integer", "null"], "description": "Max call-graph hops (1..6, default 4)."},
+                    "apply_fix": {"type": ["boolean", "null"], "description": "Apply and re-verify patch on repo_root (default true)."},
+                },
+                "required": ["traceback_text"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            handler=_handle_autofix_failing_test,
+            mutating=True,
+            worker_allowed=True,
+            is_dev_tool=True,
+            source="code_intel",
+        ))
