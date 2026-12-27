@@ -15,6 +15,7 @@ import time
 from typing import Any
 
 from core.bus import Event, Priority
+from core.synapses import skill_evolution_sibling
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger(__name__)
@@ -109,50 +110,15 @@ def upsert_proactive_automation_record(
     if clean_sig:
         cfg["steward_signature"] = clean_sig
 
-    existing_items = memory.list_automations(enabled_only=False)
-    sig_match: Mapping[str, Any] | None = None
-    name_match: Mapping[str, Any] | None = None
-    for item in existing_items or ():
-        if not isinstance(item, Mapping):
-            continue
-        item_cfg = item.get("trigger_config")
-        if (
-            clean_sig
-            and isinstance(item_cfg, Mapping)
-            and str(item_cfg.get("steward_signature") or "").strip() == clean_sig
-        ):
-            sig_match = item
-            break
-        if (
-            name_match is None
-            and str(item.get("trigger_type") or "").strip() == clean_trigger
-            and str(item.get("name") or "").strip().lower() == clean_name.lower()
-        ):
-            name_match = item
-
-    target = sig_match or name_match
-    if target is not None:
-        aid = _parse_automation_id(target.get("id"))
-        if aid is not None and hasattr(memory, "update_automation"):
-            updated = memory.update_automation(
-                aid,
-                name=clean_name,
-                trigger_type=clean_trigger,
-                trigger_config=cfg,
-                action_prompt=clean_prompt,
-                enabled=bool(enabled),
-            )
-            if isinstance(updated, Mapping):
-                return dict(updated), False
-
-    created = memory.create_automation(
-        name=clean_name,
+    return skill_evolution_sibling.promote_workflow_to_automation(
+        memory,
+        {"name": clean_name, "action_prompt": clean_prompt, "skill_slug": cfg.get("skill_slug") or ""},
         trigger_type=clean_trigger,
         trigger_config=cfg,
-        action_prompt=clean_prompt,
+        dedupe_signature=clean_sig,
+        source=clean_source,
         enabled=bool(enabled),
     )
-    return dict(created), True
 
 
 def upsert_skill_shortcut_record(
@@ -199,44 +165,24 @@ def upsert_skill_shortcut_record(
     if clean_sig:
         trigger_config["playbook_signature"] = clean_sig
 
-    existing_items = memory.list_automations(enabled_only=False)
-    matched: Mapping[str, Any] | None = None
-    sig_match: Mapping[str, Any] | None = None
-    for item in existing_items or ():
-        if not isinstance(item, Mapping) or item.get("trigger_type") != "manual":
-            continue
-        cfg = item.get("trigger_config")
-        if not isinstance(cfg, Mapping):
-            continue
-        if str(cfg.get("skill_slug") or "").strip().lower() == clean_slug:
-            matched = item
-            break
-        if clean_sig and sig_match is None and str(cfg.get("playbook_signature") or "").strip() == clean_sig:
-            sig_match = item
-
-    target = matched or sig_match
-    if target is not None:
-        aid = _parse_automation_id(target.get("id"))
-        if aid is not None and hasattr(memory, "update_automation"):
-            updated = memory.update_automation(
-                aid,
-                name=clean_name,
-                trigger_type="manual",
-                trigger_config=trigger_config,
-                action_prompt=clean_prompt,
-                enabled=bool(enabled),
-            )
-            if isinstance(updated, Mapping):
-                return dict(updated), False
-
-    created = memory.create_automation(
-        name=clean_name,
+    return skill_evolution_sibling.promote_workflow_to_automation(
+        memory,
+        {
+            "slug": clean_slug,
+            "name": clean_name,
+            "action_prompt": clean_prompt,
+            "description": clean_desc,
+            "triggers": triggers_list,
+            "params": params_list,
+            "shortcut_label": clean_label,
+            "playbook_signature": clean_sig,
+        },
         trigger_type="manual",
         trigger_config=trigger_config,
-        action_prompt=clean_prompt,
+        dedupe_signature=clean_sig,
+        source="skill_shortcut",
         enabled=bool(enabled),
     )
-    return dict(created), True
 _DIGITS_RE = re.compile(r"^\d+$")
 _GLOB_META_RE = re.compile(r"[*?[]")
 
