@@ -28,6 +28,7 @@ from core.security import (
     arena_secret_redactor,
     autopsy_arena,
 )
+from core.synapses import arena_admission_redact_sibling
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_arena")
@@ -436,6 +437,7 @@ class SimulationArena:
             "verdict_counts": verdict_counts,
             "avoidance_rules_count": len(self.list_avoidance_rules()),
             "claim_avoidance_rules_count": len(self.list_claim_avoidance_rules()),
+            "admission_audit": arena_admission_redact_sibling.get_admission_audit_stats(),
             "isolated_paths": isolated_paths,
             "findings": findings,
         }
@@ -498,6 +500,37 @@ class SimulationArena:
             clipboard_process=clipboard_process,
         )
 
+    def admit(
+        self,
+        target: str,
+        *,
+        kind: str = "code",
+        test_code: str = "",
+        traceback_text: str = "",
+        git_context: str = "",
+        clipboard_text: str = "",
+        clipboard_app: str = "",
+        clipboard_window_title: str = "",
+        clipboard_process: str = "",
+        repo_root: Path | str | None = None,
+        block_on_falsified_claims: bool = True,
+    ) -> arena_admission_redact_sibling.AdmissionValidationResult:
+        """Enforce secret redaction and claim falsification before simulation start."""
+        eff_repo_root = Path(repo_root) if repo_root is not None else self._repo_root
+        return arena_admission_redact_sibling.validate_admission(
+            target,
+            kind=kind,
+            test_code=test_code,
+            traceback_text=traceback_text,
+            git_context=git_context,
+            clipboard_text=clipboard_text,
+            clipboard_app=clipboard_app,
+            clipboard_window_title=clipboard_window_title,
+            clipboard_process=clipboard_process,
+            repo_root=eff_repo_root,
+            block_on_falsified_claims=block_on_falsified_claims,
+        )
+
     async def stress_test(
         self,
         target: str,
@@ -520,36 +553,6 @@ class SimulationArena:
         immune_system: Any = None,
         repo_root: Path | str | None = None,
     ) -> dict[str, Any]:
-        clean_target = str(target or "").strip()
-        if not clean_target:
-            raise ValueError("Arena stress_test target must not be empty.")
-        clean_target, adm_report = arena_admission_redact_hook.redact_arena_admission_with_report(clean_target, stage="arena_stress_admission")
-        clean_target = str(clean_target)
-        target_stats: dict[str, int] = dict(adm_report.categories)
-        safe_target = arena_local_redact_sense.strip_secrets(clean_target, stats=target_stats)
-        brief = self.build_diagnostic_brief(
-            target=safe_target,
-            traceback_text=traceback_text,
-            git_context=git_context,
-            clipboard_text=clipboard_text,
-            clipboard_app=clipboard_app,
-            clipboard_window_title=clipboard_window_title,
-            clipboard_process=clipboard_process,
-        )
-        merged_counts = dict(brief.redaction_counts)
-        for cat, cnt in target_stats.items():
-            merged_counts[cat] = merged_counts.get(cat, 0) + cnt
-        total_redactions = sum(v for k, v in merged_counts.items() if k != "skipped_password_manager")
-        redaction_summary = {
-            "total_redactions": total_redactions,
-            "categories": merged_counts,
-            "skipped_sources": list(brief.skipped_sources),
-        }
-        diagnostic_brief = brief.brief_text or safe_target
-        eff_kind = str(kind or "code").strip().lower()
-        if eff_kind not in VALID_ARENA_KINDS:
-            eff_kind = "code"
-
         eff_brain = brain if brain is not None else self._brain
         eff_bus = bus if bus is not None else self._bus
         eff_immune = immune_system if immune_system is not None else self._immune_system
@@ -557,14 +560,57 @@ class SimulationArena:
         eff_run_id = str(run_id or "").strip() or f"arena_{uuid.uuid4().hex[:8]}"
         t0 = time.monotonic()
 
+        admission = self.admit(
+            target,
+            kind=kind,
+            test_code=test_code,
+            traceback_text=traceback_text,
+            git_context=git_context,
+            clipboard_text=clipboard_text,
+            clipboard_app=clipboard_app,
+            clipboard_window_title=clipboard_window_title,
+            clipboard_process=clipboard_process,
+            repo_root=eff_repo_root,
+        )
+        safe_target = admission.safe_target
+        safe_test_code = admission.safe_test_code
+        safe_traceback = admission.safe_traceback
+        redaction_summary = dict(admission.redaction_summary)
+        diagnostic_brief = admission.diagnostic_brief or safe_target
+        eff_kind = admission.kind
+
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Arena stress_test cancelled")
+
+        if admission.blocked:
+            claim_avoidance_dict = arena_claim_avoidance_synapse.record_arena_violation(
+                synapse=self._claim_avoidance_synapse,
+                target=safe_target,
+                kind=eff_kind,
+                run_id=eff_run_id,
+                falsified_claims=admission.falsified_claims,
+                verdict="BLOCKED",
+                bus=eff_bus,
+            ).to_dict()
+            blocked_result = arena_admission_redact_sibling.build_blocked_admission_result(
+                admission,
+                run_id=eff_run_id,
+                duration_ms=int((time.monotonic() - t0) * 1000),
+                claim_avoidance=claim_avoidance_dict,
+            )
+            self._runs.append(blocked_result)
+            self._runs = self._runs[-self._max_history :]
+            self._persist()
+            self._emit(eff_bus, "arena.admission.blocked", blocked_result, priority=Priority.HIGH)
+            self._emit(eff_bus, "arena.claim.falsified", blocked_result, priority=Priority.HIGH)
+            self._emit(eff_bus, "arena.finished", blocked_result, priority=Priority.HIGH)
+            return blocked_result
 
         replay = autopsy_arena.check_arena_replay(
             bridge=self._autopsy_bridge,
             target=safe_target,
             kind=eff_kind,
-            test_code=test_code,
+            test_code=safe_test_code,
         )
         if replay.blocked:
             blocked_result = {
@@ -601,7 +647,7 @@ class SimulationArena:
             eff_immune,
             target=safe_target,
             kind=eff_kind,
-            traceback_text=traceback_text,
+            traceback_text=safe_traceback,
         )
         if iso_check.isolated:
             isolated_result = {
@@ -673,9 +719,9 @@ class SimulationArena:
         # Optional executable proof probe
         probe_passed: bool | None = None
         probe_output = ""
-        if str(test_code or "").strip():
+        if str(safe_test_code or "").strip():
             self._emit(eff_bus, "arena.round.update", {"run_id": eff_run_id, "round": "probe"})
-            probe_passed, probe_output = await asyncio.to_thread(_run_probe_sync, test_code)
+            probe_passed, probe_output = await asyncio.to_thread(_run_probe_sync, safe_test_code)
             probe_output = arena_local_redact_sense.strip_secrets(probe_output)
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("Arena stress_test cancelled")
@@ -816,7 +862,7 @@ class SimulationArena:
                 bridge=self._autopsy_bridge,
                 target=safe_target,
                 kind=eff_kind,
-                test_code=test_code,
+                test_code=safe_test_code,
                 vulnerabilities=vulnerabilities,
                 probe_output=probe_output,
                 run_id=eff_run_id,
@@ -833,7 +879,7 @@ class SimulationArena:
                 verdict=verdict,
                 probe_output=probe_output,
                 vulnerabilities=vulnerabilities,
-                traceback_text=traceback_text,
+                traceback_text=safe_traceback,
                 bus=eff_bus,
             ).to_dict()
 
@@ -866,6 +912,7 @@ class SimulationArena:
             "summary_md": summary_md,
             "html_report": html_report,
             "redaction_summary": redaction_summary,
+            "admission": admission.to_dict(),
             "duration_ms": int((time.monotonic() - t0) * 1000),
             "created_at": time.time(),
         }
