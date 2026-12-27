@@ -262,6 +262,8 @@ def synthesize_and_verify_variants(
     test_cases: Sequence[Mapping[str, Any]] | None = None,
     max_variants: int = 3,
     timeout_s: float = 1.0,
+    run_lab_bench: bool = True,
+    workspace_root: Any = None,
 ) -> dict[str, Any]:
     """Synthesize AST-optimized Python variants, redact secrets, and verify input-varying equivalence."""
     cleaned_src, secrets_redacted = _redact_secrets(source_code)
@@ -346,10 +348,25 @@ def synthesize_and_verify_variants(
     best = min(verified_list, key=lambda v: (v["tokens"], v["chars"])) if verified_list else None
     tokens_saved = max(0, baseline_tokens - best["tokens"]) if best else 0
     chars_saved = max(0, baseline_chars - best["chars"]) if best else 0
-    return {
+    result = {
         "ok": True, "entry_func": target_name, "baseline_tokens": baseline_tokens,
         "baseline_chars": baseline_chars, "best_variant": best, "variants": variants,
         "verified_count": len(verified_list), "tokens_saved": tokens_saved, "chars_saved": chars_saved,
         "reduction_pct": round((tokens_saved / baseline_tokens) * 100.0, 2) if (baseline_tokens and best) else 0.0,
         "secrets_redacted": secrets_redacted,
     }
+    if run_lab_bench:
+        from core.synapses import synthesis_lab_bench_verify_synapse
+
+        lab_report = synthesis_lab_bench_verify_synapse.run_verified_variant(
+            result,
+            entry_func=target_name,
+            baseline_code=cleaned_src,
+            test_cases=cases,
+            workspace_root=workspace_root,
+            timeout_s=timeout_s,
+        )
+        result["lab_bench_verification"] = lab_report
+        result["falsification_results"] = lab_report["falsification_results"]
+        result["verified_before_speak"] = bool(lab_report["verified"])
+    return result
