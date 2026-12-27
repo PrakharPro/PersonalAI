@@ -201,7 +201,7 @@ SHADE_UNIVERSAL_TOOLS: Final[frozenset[str]] = frozenset(
 
 AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
     # Logos (reason)
-    "tree_of_thought": ("celestia_reason", "celestia_compute_plan"),
+    "tree_of_thought": ("celestia_reason", "celestia_compute_plan", "celestia_code_graph"),
     "cognitive_council": ("council_deliberate", "council_query_beliefs"),
     "deep_research": ("deep_research", "web_search", "web_fetch", "web_download"),
     "goal_decomposition": (

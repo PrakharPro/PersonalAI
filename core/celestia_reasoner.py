@@ -22,7 +22,8 @@ from core.cognition.celestia_compute_sibling import (
 from core.recall import DEFAULT_RECALL_DB_PATH, TemporalRecallEngine
 from core.synapses.celestia_reasoner_cognition_synapse import CelestiaReasonerCognitionSynapse
 from core.synapses import celestia_reasoner_reasoning_synapse as _rsyn
-from core.tools.registry import ToolRegistry
+from core.tools import code_graph_index
+from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_reasoner")
 
@@ -597,11 +598,72 @@ class CelestiaReasoner:
         return result
 
 
-def register_celestia_reasoner_tools(registry: ToolRegistry, reasoner: CelestiaReasoner | None = None) -> None:
-    """Register `celestia_reason` (`ToolTier.READ_ONLY`) on `ToolRegistry`."""
-    _register_celestia_reasoner_tools(
+    @staticmethod
+    def register_celestia_reasoner_tools(
+        registry: ToolRegistry,
+        reasoner: CelestiaReasoner | None = None,
+        *,
+        workspace_root: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Register `celestia_reason`, `celestia_compute_plan`, and `celestia_code_graph` on `ToolRegistry`."""
+        _register_celestia_reasoner_tools(
+            registry,
+            reasoner,
+            reasoner_factory=CelestiaReasoner,
+            reasoner_type=CelestiaReasoner,
+        )
+        index_root = Path(workspace_root) if workspace_root is not None else (PROJECT_ROOT / "core" / "tools")
+        graph = code_graph_index.build_call_graph(index_root, max_files=64)
+
+        async def _handle_code_graph(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+            target = str(args.get("target") or "").strip()
+            if not target:
+                return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "target is required."}), summary="empty target")
+            ws_root = Path(ctx.active_workspace_path) if getattr(ctx, "active_workspace_path", None) else index_root
+            idx_graph = await asyncio.to_thread(code_graph_index.build_call_graph, ws_root)
+            res = code_graph_index.query_call_paths(
+                idx_graph,
+                target,
+                direction=str(args.get("direction") or "both"),
+                max_hops=int(args.get("max_hops") or 3),
+                limit=int(args.get("limit") or 40),
+            )
+            return ToolResult(
+                ok=True,
+                output=json.dumps({"ok": True, "files_indexed": idx_graph["files_indexed"], **res}, ensure_ascii=False),
+                summary=f"celestia_code_graph {target} callers={len(res['caller_paths'])} callees={len(res['callee_paths'])}",
+            )
+
+        registry.register(ToolSpec(
+            name="celestia_code_graph",
+            description="Query structural AST caller and callee paths for a symbol or file across the active workspace.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "target": {"type": "string", "description": "Symbol name, qualname, or relative .py file path."},
+                    "direction": {"type": "string", "enum": ["both", "callers", "callees"]},
+                    "max_hops": {"type": "integer"},
+                    "limit": {"type": "integer"},
+                },
+                "required": ["target"],
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_code_graph,
+            source="builtin",
+            worker_allowed=True,
+        ))
+        return {"ok": True, "files_indexed": graph["files_indexed"], "symbol_count": len(graph["symbols"])}
+
+
+def register_celestia_reasoner_tools(
+    registry: ToolRegistry,
+    reasoner: CelestiaReasoner | None = None,
+    *,
+    workspace_root: Path | str | None = None,
+) -> dict[str, Any]:
+    """Register `celestia_reason`, `celestia_compute_plan`, and `celestia_code_graph` on `ToolRegistry`."""
+    return CelestiaReasoner.register_celestia_reasoner_tools(
         registry,
         reasoner,
-        reasoner_factory=CelestiaReasoner,
-        reasoner_type=CelestiaReasoner,
+        workspace_root=workspace_root,
     )
