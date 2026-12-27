@@ -12,6 +12,11 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from core.bus import Event, Priority
+from core.synapses.win32_window_miniapps_synapse import (
+    Win32WindowMiniappsSynapse,
+    inject_window_context_shim,
+    register_window_miniapps_synapse,
+)
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger(__name__)
@@ -241,12 +246,18 @@ class AppStudioEngine:
         apps_dir: Path | str = Path("skills/miniapps"),
         bus: Any = None,
         seed_builtins: bool = True,
+        attach_window_synapse: bool = True,
     ) -> None:
         self._apps_dir = Path(apps_dir)
         self._bus = bus
         self._lock = threading.RLock()
+        self._win32_window_synapse: Win32WindowMiniappsSynapse | None = None
+        self._last_window_context: dict[str, Any] = {}
+        self._window_shim_overlays: dict[str, dict[str, Any]] = {}
         if seed_builtins:
             self._seed_builtins()
+        if attach_window_synapse:
+            self._attach_window_synapse()
 
     @property
     def apps_dir(self) -> Path:
@@ -254,6 +265,61 @@ class AppStudioEngine:
 
     def bind_bus(self, bus: Any) -> None:
         self._bus = bus
+        if self._win32_window_synapse is not None:
+            self._win32_window_synapse.bind_bus(bus)
+
+    def _on_window_context_update(self, context: dict[str, Any]) -> None:
+        with self._lock:
+            self._last_window_context = dict(context)
+
+    def _attach_window_synapse(self) -> Win32WindowMiniappsSynapse:
+        if self._win32_window_synapse is not None:
+            self.detach_window_synapse()
+        syn = register_window_miniapps_synapse(self, bus=self._bus)
+        syn.register_callback(self._on_window_context_update, slug="*")
+        self._win32_window_synapse = syn
+        return syn
+
+    def detach_window_synapse(self) -> None:
+        if self._win32_window_synapse is not None:
+            self._win32_window_synapse.detach()
+            self._win32_window_synapse = None
+
+    def get_window_context(self) -> dict[str, Any]:
+        if isinstance(self._win32_window_synapse, Win32WindowMiniappsSynapse):
+            return self._win32_window_synapse.current_context()
+        return {}
+
+    def update_window_context_overlay(
+        self,
+        slug: str,
+        context: Mapping[str, Any],
+        *,
+        command: Mapping[str, Any] | None = None,
+    ) -> bool:
+        """Store an in-memory window-context/command shim overlay without mutating index.html on disk."""
+        clean = _clean_slug(slug)
+        if not clean:
+            return False
+        with self._lock:
+            existing = dict(self._window_shim_overlays.get(clean) or {})
+            existing["context"] = dict(context)
+            if command is not None:
+                existing["command"] = dict(command)
+            self._window_shim_overlays[clean] = existing
+            return True
+
+    def get_window_context_overlay(self, slug: str) -> dict[str, Any]:
+        """Return the in-memory shim overlay for slug, falling back to live window context."""
+        clean = _clean_slug(slug)
+        with self._lock:
+            ov = self._window_shim_overlays.get(clean)
+            if ov is not None:
+                return {
+                    "context": dict(ov.get("context") or {}),
+                    "command": dict(ov["command"]) if isinstance(ov.get("command"), Mapping) else None,
+                }
+        return {"context": self.get_window_context(), "command": None}
 
     def _seed_builtins(self) -> None:
         with self._lock:
@@ -362,7 +428,14 @@ class AppStudioEngine:
             if not meta_path.is_file() or not html_path.is_file():
                 return None
             meta = json.loads(meta_path.read_text(encoding="utf-8"))
-            meta["html"] = html_path.read_text(encoding="utf-8")
+            raw_html = html_path.read_text(encoding="utf-8")
+            overlay = self.get_window_context_overlay(clean)
+            meta["html"] = inject_window_context_shim(
+                clean,
+                raw_html,
+                overlay.get("context") or None,
+                command=overlay.get("command"),
+            )
             meta["state"] = self.get_state(clean)
             return meta
 
@@ -411,6 +484,7 @@ class AppStudioEngine:
             if not app_dir.is_dir():
                 return False
             shutil.rmtree(app_dir, ignore_errors=True)
+            self._window_shim_overlays.pop(clean, None)
             return not app_dir.exists()
 
     def get_state(self, slug: str) -> dict[str, Any]:
@@ -527,6 +601,8 @@ def register_miniapp_tools(
 ) -> AppStudioEngine:
     """Register `app_studio_publish` and `app_studio_manage` for Kiri's Generative Mini-App Studio."""
     eng = engine or get_app_studio_engine()
+    if eng._win32_window_synapse is None:
+        register_window_miniapps_synapse(eng, bus=eng._bus)
 
     async def _handle_publish(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         if ctx.bus is not None and eng._bus is None:
@@ -568,6 +644,49 @@ def register_miniapp_tools(
     def _manage_tier(args: dict[str, Any]) -> ToolTier:
         act = str(args.get("action") or "list").strip().lower()
         return ToolTier.READ_ONLY if act in ("list", "get", "get_state") else ToolTier.SAFE_WRITE
+
+    async def _handle_window_context(_args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
+        payload = {"ok": True, "window_context": eng.get_window_context()}
+        return ToolResult(ok=True, output=json.dumps(payload, ensure_ascii=False), summary="window_context")
+
+    async def _handle_desktop_action(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        if ctx.bus is not None and eng._bus is None:
+            eng.bind_bus(ctx.bus)
+        syn = eng._win32_window_synapse
+        if not isinstance(syn, Win32WindowMiniappsSynapse):
+            syn = register_window_miniapps_synapse(eng, bus=eng._bus)
+        cmd = str(args.get("command") or "").strip().lower()
+        if cmd == "bind_trigger":
+            res = syn.bind_desktop_trigger(
+                slug=str(args.get("slug") or ""),
+                event_kind=str(args.get("event_kind") or "fullscreen_enter"),
+                action_name=str(args.get("action_name") or ""),
+                payload=args.get("payload") if isinstance(args.get("payload"), Mapping) else None,
+                process_pattern=str(args.get("process_pattern") or ""),
+                title_pattern=str(args.get("title_pattern") or ""),
+                trigger_id=str(args.get("trigger_id") or ""),
+            )
+        elif cmd == "clear_trigger":
+            res = syn.clear_desktop_trigger(
+                trigger_id=str(args.get("trigger_id") or ""),
+                slug=str(args.get("slug") or ""),
+            )
+        else:
+            res = syn.dispatch_desktop_action(
+                slug=str(args.get("slug") or ""),
+                command=cmd,
+                action_name=str(args.get("action_name") or ""),
+                payload=args.get("payload") if isinstance(args.get("payload"), Mapping) else None,
+                persist=bool(args.get("persist", False)),
+                confirm=bool(args.get("confirm", False)),
+            )
+        return ToolResult(ok=bool(res.get("ok")), output=json.dumps(res, ensure_ascii=False), summary=f"desktop_action {cmd}")
+
+    def _desktop_action_tier(args: dict[str, Any]) -> ToolTier:
+        cmd = str(args.get("command") or "").strip().lower()
+        if cmd in ("adapt_layout", "dispatch_command") and not bool(args.get("persist", False)):
+            return ToolTier.READ_ONLY
+        return ToolTier.SAFE_WRITE
 
     registry.register(
         ToolSpec(
@@ -612,6 +731,49 @@ def register_miniapp_tools(
             tier=ToolTier.SAFE_WRITE,
             tier_resolver=_manage_tier,
             handler=_handle_manage,
+            mutating=True,
+            worker_allowed=False,
+            source="miniapps",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="app_studio_window_context",
+            description="Read-only inspection of the current live desktop window and fullscreen context.",
+            parameters={"type": "object", "properties": {}},
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_window_context,
+            mutating=False,
+            worker_allowed=True,
+            source="miniapps",
+        )
+    )
+    registry.register(
+        ToolSpec(
+            name="app_studio_desktop_action",
+            description=(
+                "Send a bounded desktop layout adaptation or command into a mini-app's in-memory overlay, "
+                "or bind/clear reactive window-transition triggers. Persisting to state.json requires confirm=true."
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "command": {"type": "string", "enum": ["adapt_layout", "dispatch_command", "bind_trigger", "clear_trigger"]},
+                    "slug": {"type": ["string", "null"]},
+                    "action_name": {"type": ["string", "null"]},
+                    "payload": {"type": ["object", "null"]},
+                    "event_kind": {"type": ["string", "null"], "enum": ["fullscreen_enter", "fullscreen_exit", "window_focus", None]},
+                    "process_pattern": {"type": ["string", "null"]},
+                    "title_pattern": {"type": ["string", "null"]},
+                    "trigger_id": {"type": ["string", "null"]},
+                    "persist": {"type": ["boolean", "null"]},
+                    "confirm": {"type": ["boolean", "null"]},
+                },
+                "required": ["command"],
+            },
+            tier=ToolTier.SAFE_WRITE,
+            tier_resolver=_desktop_action_tier,
+            handler=_handle_desktop_action,
             mutating=True,
             worker_allowed=False,
             source="miniapps",
