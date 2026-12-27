@@ -29,6 +29,7 @@ from core.synapses import win32_window_steward_synapse
 from core.synapses.steward_miniapps_synapse import StewardMiniAppsSynapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.tools import skill_evolution
+from core.cognition import dev_wingman
 from core.tools.workspace import hidden_window_creationflags
 from plugins.senses.dev_log_tailer import DevLogTracebackTailerSense
 
@@ -716,6 +717,7 @@ def _default_stats(date_str: str) -> dict[str, Any]:
         "processes_reaped": 0,
         "dev_ports_flagged": 0,
         "diagnostic_miniapps_spawned": 0,
+        "dev_wingman_briefs_emitted": 0,
         "workspace_auto_syncs": 0,
         "ghost_shifts_run": 0,
         "shadow_patches_verified": 0,
@@ -2255,6 +2257,8 @@ class StewardEngine:
         dev_log_tailer_enabled: bool = True,
         dev_log_tailer: DevLogTracebackTailerSense | None = None,
         dev_log_paths: Sequence[Path | str] | None = None,
+        dev_wingman_enabled: bool = True,
+        dev_wingman_detector: dev_wingman.DevWingmanDetector | None = None,
         ghost_shift_enabled: bool = True,
         auto_apply_verified_patches: bool = False,
         speculative_solver_enabled: bool = True,
@@ -2307,6 +2311,7 @@ class StewardEngine:
         self._diagnostic_synapse = diagnostic_synapse
         self._som_rescue_synapse: Any = None
         self._dev_log_tailer = dev_log_tailer or DevLogTracebackTailerSense(clock=clock)
+        self._dev_wingman = dev_wingman_detector or dev_wingman.DevWingmanDetector(clock=clock)
         self._dev_log_paths: list[Path] | None = (
             [Path(p) for p in dev_log_paths] if dev_log_paths is not None else None
         )
@@ -2341,6 +2346,7 @@ class StewardEngine:
             "auto_triage_downloads": bool(auto_triage_downloads),
             "dev_port_medic_enabled": bool(dev_port_medic_enabled),
             "dev_log_tailer_enabled": bool(dev_log_tailer_enabled),
+            "dev_wingman_enabled": bool(dev_wingman_enabled),
             "ghost_shift_enabled": bool(ghost_shift_enabled),
             "auto_apply_verified_patches": bool(auto_apply_verified_patches),
             "speculative_solver_enabled": bool(speculative_solver_enabled),
@@ -2776,6 +2782,8 @@ class StewardEngine:
                 self._bus.subscribe("steward.process.reaped", self._handle_friction_diagnostic_event, priority=Priority.LOW, name="steward.reaped_diag"),
                 self._bus.subscribe("steward.dev_port.collision", self._handle_friction_diagnostic_event, priority=Priority.LOW, name="steward.port_diag"),
                 self._bus.subscribe("steward.visual.diagnosis", self._handle_friction_diagnostic_event, priority=Priority.LOW, name="steward.visual_diag"),
+                self._bus.subscribe("sense.clipboard.classified", self._handle_wingman_clipboard_event, priority=Priority.LOW, name="steward.wingman_clipboard"),
+                self._bus.subscribe("sense.git.velocity_thrash", self._handle_wingman_velocity_event, priority=Priority.LOW, name="steward.wingman_velocity"),
             ]
         self._stop_event.clear()
         if self._task is None or self._task.done():
@@ -2855,6 +2863,14 @@ class StewardEngine:
         if not bool(self._config.get("enabled", True)):
             return
         await self.on_debug_spiral_event(ev.payload if isinstance(ev.payload, Mapping) else {})
+
+    def _handle_wingman_clipboard_event(self, ev: Event) -> None:
+        if bool(self._config.get("enabled", True)) and isinstance(ev.payload, Mapping):
+            self._dev_wingman.record_clipboard_signal(ev.payload)
+
+    def _handle_wingman_velocity_event(self, ev: Event) -> None:
+        if bool(self._config.get("enabled", True)) and isinstance(ev.payload, Mapping):
+            self._dev_wingman.record_git_velocity(ev.payload)
 
     def _handle_indexer_progress_event(self, ev: Event) -> None:
         if not bool(self._config.get("enabled", True)):
@@ -3485,6 +3501,45 @@ class StewardEngine:
                 metadata=crash,
             )
         return report
+
+    async def inspect_dev_wingman(
+        self,
+        *,
+        workspace_path: str | None = None,
+        crashes: Sequence[Mapping[str, Any]] | None = None,
+        error_text: str = "",
+        changed_files: Sequence[str] | None = None,
+        git_velocity: Mapping[str, Any] | None = None,
+        clipboard_text: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Fuse tracebacks, git velocity, and clipboard clues into a redacted diagnostic brief."""
+        if not bool(self._config.get("dev_wingman_enabled", True)):
+            return {"ok": True, "skipped": True, "emitted": False, "brief": {}}
+        ws = Path(workspace_path) if workspace_path else self._default_workspace_path()
+        brief = dev_wingman.build_diagnostic_brief(
+            traceback_text=error_text,
+            crashes=crashes,
+            changed_files=changed_files,
+            git_velocity=git_velocity or self._dev_wingman.latest_git_velocity(),
+            clipboard_text=clipboard_text,
+            clipboard_signal=self._dev_wingman.latest_clipboard_signal(),
+            repo_root=ws,
+        )
+        emit, reason = self._dev_wingman.should_emit(brief, force=force)
+        if emit:
+            with self._lock:
+                self._stats["dev_wingman_briefs_emitted"] = int(self._stats.get("dev_wingman_briefs_emitted", 0)) + 1
+            self._emit("steward.dev_wingman.brief", brief, priority=Priority.HIGH)
+            self._record_ledger(
+                ring=0,
+                kind="dev_wingman_brief",
+                title=str(brief.get("title") or "DevWingman diagnostic brief"),
+                summary=str(brief.get("summary") or ""),
+                undoable=False,
+                metadata=brief,
+            )
+        return {"ok": True, "emitted": emit, "suppressed_reason": reason, "brief": brief}
 
     def _discover_known_workspaces(self) -> list[Path]:
         if self._explicit_workspaces is not None:
@@ -6123,6 +6178,13 @@ class StewardEngine:
                 results["system_pressure"] = await self.inspect_system_pressure()
             if k in ("all", "system", "dev_logs", "logs"):
                 results["dev_logs"] = await self.inspect_dev_logs(workspace_path=workspace_path)
+            if k in ("all", "system", "dev_logs", "logs", "dev_wingman", "wingman"):
+                results["dev_wingman"] = await self.inspect_dev_wingman(
+                    workspace_path=workspace_path,
+                    crashes=(results.get("dev_logs") or {}).get("crashes"),
+                    error_text=error_text,
+                    force=force,
+                )
             if k in ("memory", "memories", "prune_memories") or (
                 k == "all" and self._resolve(self._memory_store, "memory_store", "memory") is not None
             ):
@@ -6163,6 +6225,7 @@ class StewardEngine:
                 "auto_triage_downloads",
                 "dev_port_medic_enabled",
                 "dev_log_tailer_enabled",
+                "dev_wingman_enabled",
                 "ghost_shift_enabled",
                 "auto_apply_verified_patches",
                 "speculative_solver_enabled",
