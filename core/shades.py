@@ -219,7 +219,7 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "fs_read", "fs_write", "fs_edit", "fs_list", "fs_ops", "fs_multi_edit",
         "fs_apply_patch", "fs_search", "fs_move", "fs_move_copy", "fs_delete",
         "fs_archive", "code_search", "code_symbols", "code_graph", "lab_bench",
-        "code_graph_lab_bench", "venv_introspect", "dev_read_file_slice",
+        "code_graph_lab_bench", "venv_introspect", "autofix_failing_test", "dev_read_file_slice",
         "dev_search_code", "dev_tail_logs", "dev_run_check", "shell_exec", "shell_bg",
         "shell_exec_elevated", "shell_bg_start", "shell_bg_status", "shell_bg_input",
         "shell_bg_list", "python_exec", "doc_read", "doc_create",

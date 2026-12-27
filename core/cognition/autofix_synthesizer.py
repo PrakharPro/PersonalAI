@@ -45,6 +45,17 @@ def _resolve_test_cmd(test_cmd: Sequence[str] | str | None) -> list[str]:
     return raw
 
 
+def _remap_cmd_for_sandbox(cmd: list[str], root: Path, sandbox: Path) -> list[str]:
+    return [str(sandbox / Path(a).resolve().relative_to(root)) if _is_under_root(a, root) else a for a in cmd]
+
+
+def _is_under_root(arg: str, root: Path) -> bool:
+    try:
+        return Path(arg).resolve().is_relative_to(root)
+    except OSError:
+        return False
+
+
 def _run_test_cmd(cmd: list[str], cwd: Path, timeout_sec: float) -> dict[str, Any]:
     env = os.environ.copy()
     env["PYTHONDONTWRITEBYTECODE"] = "1"
@@ -270,8 +281,9 @@ def synthesize_and_verify_fix(
     with tempfile.TemporaryDirectory(prefix="kiri_autofix_") as tmpdir:
         sandbox = Path(tmpdir) / "repo"
         shutil.copytree(root, sandbox, ignore=_ignore_copy)
+        sandbox_cmd = _remap_cmd_for_sandbox(cmd, root, sandbox)
         before_decoys = _hash_files(sandbox, decoys)
-        if _run_test_cmd(cmd, sandbox, timeout_sec)["passed"]:
+        if _run_test_cmd(sandbox_cmd, sandbox, timeout_sec)["passed"]:
             baseline_passed = verified_passed = True
         else:
             for suspect in (inv.get("suspect_details") or ()):
@@ -290,7 +302,7 @@ def synthesize_and_verify_fix(
                 hyp = eff_bg.add_hypothesis(eff_topic, f"Minimal patch in {rel} resolves {exc_type or 'failure'}.", title=f"autofix:{rel}", prior=0.55, metadata={"rel_path": rel, "autofix": True, "decoy": False})
                 for cand in candidates:
                     sandbox_file.write_text(cand["patched_source"], encoding="utf-8")
-                    run_res = _run_test_cmd(cmd, sandbox, timeout_sec)
+                    run_res = _run_test_cmd(sandbox_cmd, sandbox, timeout_sec)
                     passed = bool(run_res["passed"])
                     attempts.append({"rel_path": rel, "strategy": cand["strategy"], "passed": passed, "returncode": run_res["returncode"], "timed_out": run_res["timed_out"]})
                     if passed:

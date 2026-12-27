@@ -306,7 +306,8 @@ def build_summit_frontier_packet(
     iq_gauntlet = evaluate_red_queen_gauntlet(root, synaptogenesis_report=synaptogenesis, claimed_text=claimed_blob)
     noosphere_frontiers = scan_noosphere_frontiers(root, claimed_text=claimed_blob, cursor=cursor)
     saturation_ledger = compute_saturation_ledger(root, recent_merged=recent_merged)
-    next_epic_stages = scan_next_epic_stages(root, claimed_text=claimed_blob, cursor=cursor)
+    frontier_lvl = int((iq_gauntlet.get("darwin_bench") or {}).get("active_frontier_level") or 4)
+    next_epic_stages = scan_next_epic_stages(root, claimed_text=claimed_blob, cursor=cursor, max_unlocked_level=frontier_lvl)
 
     return {
         "theme_cursor": cursor,
@@ -507,10 +508,11 @@ def synthesize_evergreen_blueprints(
             }
         )
 
-    # Source 4: At most 1 non-core/rsi/* monolith_split strictly as last resort
+    # Source 4: Auto-MDL Diet allows up to 2 disjoint monolith splits when codebase health < 60
+    max_splits = 2 if int((packet.get("debaited_health") or {}).get("health_score") or 100) < 60 else 1
     split_added = 0
     for cl in (packet.get("unsplit_monolith_clusters") or ()):
-        if len(results) >= target_n or split_added >= 1:
+        if len(results) >= target_n or split_added >= max_splits:
             break
         src_file = str(cl.get("file") or "").replace("\\", "/").strip()
         if src_file.lower().startswith("core/rsi/"):

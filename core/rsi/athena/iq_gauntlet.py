@@ -292,6 +292,10 @@ def evaluate_red_queen_gauntlet(
         l4_score = float(darwin_bench.get("level4_score") or 0.0)
         l4_passed = int(darwin_bench.get("level4_passed") or 0)
         l4_total = int(darwin_bench.get("level4_total") or 0)
+        l5_score = float(darwin_bench.get("level5_score") or 0.0)
+        l6_score = float(darwin_bench.get("level6_score") or 0.0)
+        l7_score = float(darwin_bench.get("level7_score") or 0.0)
+        l8_score = float(darwin_bench.get("level8_score") or 0.0)
         darwin_failing_blueprints = list(darwin_bench.get("failing_blueprints") or ())
         p7_tier = 1 if d_score < 70.0 else (2 if d_score < 85.0 else 3)
         probes.append(
@@ -341,17 +345,29 @@ def evaluate_red_queen_gauntlet(
             }
         )
 
+        for lvl_t, pid, sc, p_cnt, t_cnt, mod_f, test_f in (
+            (5, "darwin_l5_mcts", l5_score, int(darwin_bench.get("level5_passed") or 0), int(darwin_bench.get("level5_total") or 0), "core/rsi/athena/darwin_l5_mcts.py", "tests/test_darwin_l5_to_l8_endgame.py"),
+            (6, "darwin_l6_alpha_evolve", l6_score, int(darwin_bench.get("level6_passed") or 0), int(darwin_bench.get("level6_total") or 0), "core/rsi/athena/darwin_l6_alpha_evolve.py", "tests/test_darwin_l5_to_l8_endgame.py"),
+            (7, "darwin_l7_godel_mdl", l7_score, int(darwin_bench.get("level7_passed") or 0), int(darwin_bench.get("level7_total") or 0), "core/rsi/athena/darwin_l7_godel_mdl.py", "tests/test_darwin_l5_to_l8_endgame.py"),
+            (8, "darwin_l8_nemesis", l8_score, int(darwin_bench.get("level8_passed") or 0), int(darwin_bench.get("level8_total") or 0), "core/rsi/athena/darwin_l8_nemesis.py", "tests/test_darwin_l5_to_l8_endgame.py"),
+        ):
+            probes.append({"id": pid, "tier": lvl_t, "passed": sc >= 80.0, "detail": f"darwin_l{lvl_t}={p_cnt}/{t_cnt} ({sc:.1f}%, T{lvl_t}>=80%)", "files_in_scope": [mod_f, test_f], "challenge_title": f"Darwin-Bench L{lvl_t}: Conquer Tier-{lvl_t} Frontier", "challenge_arch": f"Pass all Level-{lvl_t} exams in {mod_f}."})
+
+    _gated_ids = {"darwin_singularity_l4_apex", "darwin_l5_mcts", "darwin_l6_alpha_evolve", "darwin_l7_godel_mdl", "darwin_l8_nemesis"}
     passed_count = sum(1 for p in probes if p["passed"])
-    non_l4_probes = [p for p in probes if p["id"] != "darwin_singularity_l4_apex"]
-    l4_probe = next((p for p in probes if p["id"] == "darwin_singularity_l4_apex"), None)
+    base_probes = [p for p in probes if p["id"] not in _gated_ids]
+    p_map = {p["id"]: bool(p["passed"]) for p in probes}
     if passed_count < 3:
         unlocked_tier = 1
-    elif not all(p["passed"] for p in non_l4_probes):
+    elif not all(p["passed"] for p in base_probes):
         unlocked_tier = 2
-    elif l4_probe is not None and l4_probe["passed"]:
-        unlocked_tier = 4
     else:
         unlocked_tier = 3
+        for t_num, t_id in ((4, "darwin_singularity_l4_apex"), (5, "darwin_l5_mcts"), (6, "darwin_l6_alpha_evolve"), (7, "darwin_l7_godel_mdl"), (8, "darwin_l8_nemesis")):
+            if t_id in p_map and p_map[t_id]:
+                unlocked_tier = t_num
+            else:
+                break
 
     if not is_synthetic and darwin_bench is not None:
         combined_score = float(darwin_bench.get("combined_score") or darwin_bench.get("darwin_bench_score") or 0.0)
@@ -384,6 +400,10 @@ def evaluate_red_queen_gauntlet(
             "darwin_ladder_l2_capabilities",
             "darwin_crucible_l3_adversarial",
             "darwin_singularity_l4_apex",
+            "darwin_l5_mcts",
+            "darwin_l6_alpha_evolve",
+            "darwin_l7_godel_mdl",
+            "darwin_l8_nemesis",
         ):
             continue
         if p["passed"] and not (p["id"] == "cross_lobe_connectivity" and not p1_tier3):
@@ -431,6 +451,12 @@ def evaluate_red_queen_gauntlet(
         "darwin_l4_score": float(darwin_bench.get("level4_score") or 0.0) if darwin_bench is not None else None,
         "darwin_l4_passed": int(darwin_bench.get("level4_passed") or 0) if darwin_bench is not None else 0,
         "darwin_l4_total": int(darwin_bench.get("level4_total") or 0) if darwin_bench is not None else 0,
+        "active_frontier_level": int(darwin_bench.get("active_frontier_level") or 4) if darwin_bench is not None else 1,
+        **{
+            f"darwin_l{n}_{suf}": (float(darwin_bench.get(f"level{n}_score") or 0.0) if suf == "score" else int(darwin_bench.get(f"level{n}_{suf}") or 0))
+            if darwin_bench is not None else (None if suf == "score" else 0)
+            for n in (5, 6, 7, 8) for suf in ("score", "passed", "total")
+        },
         "darwin_failing_blueprints": darwin_failing_blueprints,
         "darwin_bench": darwin_bench,
         "probe_results": [
@@ -462,6 +488,8 @@ def append_fitness_snapshot(history_path: Path, snapshot: Mapping[str, Any]) -> 
         "darwin_l4_score": snapshot.get("darwin_l4_score"),
         "darwin_l4_passed": int(snapshot.get("darwin_l4_passed") or 0),
         "darwin_l4_total": int(snapshot.get("darwin_l4_total") or 0),
+        "active_frontier_level": int(snapshot.get("active_frontier_level") or 1),
+        **{f"darwin_l{n}_{suf}": snapshot.get(f"darwin_l{n}_{suf}") if suf == "score" else int(snapshot.get(f"darwin_l{n}_{suf}") or 0) for n in (5, 6, 7, 8) for suf in ("score", "passed", "total")},
         "unlocked_tier": int(snapshot.get("unlocked_tier") or 1),
         "passed_count": int(snapshot.get("passed_count") or 0),
         "total_probes": int(snapshot.get("total_probes") or 0),

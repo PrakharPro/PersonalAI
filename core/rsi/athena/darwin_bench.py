@@ -10,6 +10,10 @@ from typing import Any
 
 from core.belief_graph import BeliefGraph
 from core.rsi.athena.darwin_crucible import run_darwin_crucible
+from core.rsi.athena.darwin_l5_mcts import run_darwin_l5_mcts
+from core.rsi.athena.darwin_l6_alpha_evolve import run_darwin_l6_alpha_evolve
+from core.rsi.athena.darwin_l7_godel_mdl import run_darwin_l7_godel_mdl
+from core.rsi.athena.darwin_l8_nemesis import run_darwin_l8_nemesis
 from core.rsi.athena.darwin_ladder import run_darwin_ladder
 from core.rsi.athena.darwin_singularity import run_darwin_singularity
 from core.cognition.claim_verifier import verify_draft_claims
@@ -292,19 +296,35 @@ def run_darwin_bench(repo_root: Path | None = None) -> dict[str, Any]:
     singularity = run_darwin_singularity(eff_root)
     l4_score = float(singularity.get("level4_score") or 0.0)
     failing_blueprints.extend(list(singularity.get("failing_blueprints") or ()))
+    l5_res = run_darwin_l5_mcts(eff_root)
+    l6_res = run_darwin_l6_alpha_evolve(eff_root)
+    l7_res = run_darwin_l7_godel_mdl(eff_root)
+    l8_res = run_darwin_l8_nemesis(eff_root)
+    l5_score, l6_score = float(l5_res.get("level5_score") or 0.0), float(l6_res.get("level6_score") or 0.0)
+    l7_score, l8_score = float(l7_res.get("level7_score") or 0.0), float(l8_res.get("level8_score") or 0.0)
+    scores_by_lvl = (l1_score, l2_score, l3_score, l4_score, l5_score, l6_score, l7_score, l8_score)
+    active_frontier_level = next((idx for idx, sc in enumerate(scores_by_lvl, 1) if sc < 80.0), 8)
+    if l4_score >= 80.0:
+        failing_blueprints.extend(list(l5_res.get("failing_blueprints") or ()))
+        if l5_score >= 80.0:
+            failing_blueprints.extend(list(l6_res.get("failing_blueprints") or ()))
+            if l6_score >= 80.0:
+                failing_blueprints.extend(list(l7_res.get("failing_blueprints") or ()))
+                if l7_score >= 80.0:
+                    failing_blueprints.extend(list(l8_res.get("failing_blueprints") or ()))
     return {
         "darwin_bench_score": l1_score, "passed_count": passed_count, "total_challenges": total,
         "level1_score": l1_score, "level1_passed": passed_count, "level1_total": total,
-        "level2_score": l2_score, "level2_passed": int(ladder.get("passed_count") or 0),
-        "level2_total": int(ladder.get("total_challenges") or 0),
-        "level2_challenges": list(ladder.get("challenges") or ()),
-        "level3_score": l3_score, "level3_passed": int(crucible.get("passed_count") or 0),
-        "level3_total": int(crucible.get("total_challenges") or 0),
-        "level3_challenges": list(crucible.get("challenges") or ()),
-        "level4_score": l4_score, "level4_passed": int(singularity.get("passed_count") or 0),
-        "level4_total": int(singularity.get("total_challenges") or 0),
-        "level4_challenges": list(singularity.get("challenges") or ()),
-        "combined_score": round(0.25 * l1_score + 0.25 * l2_score + 0.25 * l3_score + 0.25 * l4_score, 1),
+        "level2_score": l2_score, "level2_passed": int(ladder.get("passed_count") or 0), "level2_total": int(ladder.get("total_challenges") or 0), "level2_challenges": list(ladder.get("challenges") or ()),
+        "level3_score": l3_score, "level3_passed": int(crucible.get("passed_count") or 0), "level3_total": int(crucible.get("total_challenges") or 0), "level3_challenges": list(crucible.get("challenges") or ()),
+        "level4_score": l4_score, "level4_passed": int(singularity.get("passed_count") or 0), "level4_total": int(singularity.get("total_challenges") or 0), "level4_challenges": list(singularity.get("challenges") or ()),
+        "level5_score": l5_score, "level5_passed": int(l5_res.get("passed_count") or 0), "level5_total": int(l5_res.get("total_challenges") or 0), "level5_challenges": list(l5_res.get("challenges") or ()),
+        "level6_score": l6_score, "level6_passed": int(l6_res.get("passed_count") or 0), "level6_total": int(l6_res.get("total_challenges") or 0), "level6_challenges": list(l6_res.get("challenges") or ()),
+        "level7_score": l7_score, "level7_passed": int(l7_res.get("passed_count") or 0), "level7_total": int(l7_res.get("total_challenges") or 0), "level7_challenges": list(l7_res.get("challenges") or ()),
+        "level8_score": l8_score, "level8_passed": int(l8_res.get("passed_count") or 0), "level8_total": int(l8_res.get("total_challenges") or 0), "level8_challenges": list(l8_res.get("challenges") or ()),
+        "active_frontier_level": active_frontier_level,
+        "base_l1_l4_combined_score": round(0.25 * (l1_score + l2_score + l3_score + l4_score), 1),
+        "combined_score": round(sum(scores_by_lvl) / 8.0, 1),
         "challenges": results, "failing_blueprints": failing_blueprints,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }

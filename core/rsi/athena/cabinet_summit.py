@@ -390,7 +390,12 @@ class UpgradeCabinetSummitRunner:
 
         batch_target = min(max(1, slots_needed), max(1, int(max_new_per_summit)))
         health_map = await asyncio.to_thread(scan_codebase_health, self.repo_root, max_monoliths=10, max_islands=12)
-        track_quotas = compute_track_quotas(active_items, slots_to_fill=batch_target, weights=track_weights)
+        eff_weights = (
+            {"cognitive_intelligence": 0.40, "new_instruments": 0.20, "iq_gauntlet": 0.15, "monolith_split": 0.25}
+            if int(health_map.get("health_score") or 100) < 60
+            else track_weights
+        )
+        track_quotas = compute_track_quotas(active_items, slots_to_fill=batch_target, weights=eff_weights)
 
         arena_vulns: list[dict[str, Any]] = []
         if self.simulation_arena is not None and hasattr(self.simulation_arena, "list_runs"):

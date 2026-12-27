@@ -62,11 +62,16 @@ def test_darwin_bench_and_gauntlet_expose_l4_and_tier_unlock_logic() -> None:
     db = run_darwin_bench(PROJECT_ROOT)
     assert db["level4_total"] == 5
     assert len(db["level4_challenges"]) == 5
-    expected_combined = round(
+    expected_base = round(
         0.25 * float(db["level1_score"])
         + 0.25 * float(db["level2_score"])
         + 0.25 * float(db["level3_score"])
         + 0.25 * float(db["level4_score"]),
+        1,
+    )
+    assert db["base_l1_l4_combined_score"] == expected_base
+    expected_combined = round(
+        sum(float(db[f"level{n}_score"]) for n in range(1, 9)) / 8.0,
         1,
     )
     assert db["combined_score"] == expected_combined
@@ -78,12 +83,16 @@ def test_darwin_bench_and_gauntlet_expose_l4_and_tier_unlock_logic() -> None:
     assert "darwin_singularity_l4_apex" in by_probe
     assert by_probe["darwin_singularity_l4_apex"]["tier"] == 4
 
-    non_l4_ok = all(p["passed"] for pid, p in by_probe.items() if pid != "darwin_singularity_l4_apex")
+    non_l4_ok = all(
+        p["passed"]
+        for pid, p in by_probe.items()
+        if pid not in ("darwin_singularity_l4_apex", "darwin_l5_mcts", "darwin_l6_alpha_evolve", "darwin_l7_godel_mdl", "darwin_l8_nemesis")
+    )
     l4_ok = bool(by_probe["darwin_singularity_l4_apex"]["passed"])
     if non_l4_ok and not l4_ok:
         assert g["unlocked_tier"] == 3
     elif non_l4_ok and l4_ok:
-        assert g["unlocked_tier"] == 4
+        assert g["unlocked_tier"] >= 4
 
 
 def test_gen4_epic8_coalesces_into_fullstack_2x_capsule(tmp_path: Path) -> None:

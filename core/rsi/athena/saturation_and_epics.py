@@ -11,6 +11,7 @@ import subprocess
 from typing import Any
 
 from core.rsi.athena.gen4_epics import GEN4_SINGULARITY_EPICS
+from core.rsi.athena.gen5_to_8_epics import GEN5_TO_8_ENDGAME_EPICS
 from core.rsi.config import run_git_sync
 
 CANONICAL_CORE_SUBPACKAGES: frozenset[str] = frozenset({"cognition", "tools", "synapses", "security", "rag", "rsi"})
@@ -310,10 +311,10 @@ def _stage_done(root: Path, stage: Mapping[str, Any]) -> bool:
     return False
 
 
-def scan_next_epic_stages(repo_root: Path, *, claimed_text: str = "", cursor: int = 0) -> list[dict[str, Any]]:
-    """Emit ONLY the next unlocked stage of each Superpower Epic (Gen-2 & Gen-4) whose parent files exist."""
+def scan_next_epic_stages(repo_root: Path, *, claimed_text: str = "", cursor: int = 0, max_unlocked_level: int = 8) -> list[dict[str, Any]]:
+    """Emit ONLY the next unlocked stage of each Superpower Epic (Gen-2/4/5-8) within `max_unlocked_level`."""
     root, claimed_low = Path(repo_root).resolve(), str(claimed_text or "").lower()
-    epics = list(ALL_SUPERPOWER_EPICS)
+    epics = [ep for ep in ALL_SUPERPOWER_EPICS if int(ep.get("required_darwin_level") or 1) <= int(max_unlocked_level)]
     if epics:
         shift = max(0, int(cursor)) % len(epics)
         epics = epics[shift:] + epics[:shift]
@@ -331,7 +332,7 @@ def scan_next_epic_stages(repo_root: Path, *, claimed_text: str = "", cursor: in
     return out
 
 
-ALL_SUPERPOWER_EPICS: tuple[dict[str, Any], ...] = (*GEN2_SUPERPOWER_EPICS, *GEN4_SINGULARITY_EPICS)
+ALL_SUPERPOWER_EPICS: tuple[dict[str, Any], ...] = (*GEN2_SUPERPOWER_EPICS, *GEN4_SINGULARITY_EPICS, *GEN5_TO_8_ENDGAME_EPICS)
 
 
 def infer_epic_metadata_for_blueprint(*, files_in_scope: Sequence[str] = (), slug: str = "", title: str = "") -> dict[str, Any] | None:

@@ -221,19 +221,27 @@ export function AthenaChancelleryPanel({
           )}
           {athena?.evolution_fitness && (athena.evolution_fitness.darwin_total ?? 0) > 0 && (
             <StatusChip
-              label={
-                (athena.evolution_fitness.darwin_l4_total ?? 0) > 0
-                  ? `DARWIN L1:${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} · L2:${athena.evolution_fitness.darwin_l2_passed ?? 0}/${athena.evolution_fitness.darwin_l2_total ?? 0} · L3:${athena.evolution_fitness.darwin_l3_passed ?? 0}/${athena.evolution_fitness.darwin_l3_total ?? 0} · L4:${athena.evolution_fitness.darwin_l4_passed ?? 0}/${athena.evolution_fitness.darwin_l4_total ?? 0} · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`
-                  : (athena.evolution_fitness.darwin_l3_total ?? 0) > 0
-                    ? `DARWIN L1:${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} · L2:${athena.evolution_fitness.darwin_l2_passed ?? 0}/${athena.evolution_fitness.darwin_l2_total ?? 0} · L3:${athena.evolution_fitness.darwin_l3_passed ?? 0}/${athena.evolution_fitness.darwin_l3_total ?? 0} · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`
-                    : (athena.evolution_fitness.darwin_l2_total ?? 0) > 0
-                      ? `DARWIN L1:${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} · L2:${athena.evolution_fitness.darwin_l2_passed ?? 0}/${athena.evolution_fitness.darwin_l2_total ?? 0} · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`
-                      : `DARWIN ${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} (${Math.round(athena.evolution_fitness.darwin_bench_score ?? 0)}%) · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`
-              }
+              label={(() => {
+                const ef = athena.evolution_fitness;
+                const deg = (ef.avg_organ_degree ?? 0).toFixed(2);
+                if ((ef.darwin_l5_total ?? 0) > 0) {
+                  const baseP = (ef.darwin_passed ?? 0) + (ef.darwin_l2_passed ?? 0) + (ef.darwin_l3_passed ?? 0) + (ef.darwin_l4_passed ?? 0);
+                  const baseT = (ef.darwin_total ?? 0) + (ef.darwin_l2_total ?? 0) + (ef.darwin_l3_total ?? 0) + (ef.darwin_l4_total ?? 0);
+                  const t = ef.unlocked_tier ?? 1;
+                  const l6 = t >= 5 ? `${ef.darwin_l6_passed ?? 0}/${ef.darwin_l6_total ?? 0}` : "🔒";
+                  const l7 = t >= 6 ? `${ef.darwin_l7_passed ?? 0}/${ef.darwin_l7_total ?? 0}` : "🔒";
+                  const l8 = t >= 7 ? `${ef.darwin_l8_passed ?? 0}/${ef.darwin_l8_total ?? 0}` : "🔒";
+                  return `DARWIN L1-4:${baseP}/${baseT} · L5:${ef.darwin_l5_passed ?? 0}/${ef.darwin_l5_total ?? 0} · L6:${l6} · L7:${l7} · L8:${l8} · DEG ${deg}`;
+                }
+                if ((ef.darwin_l4_total ?? 0) > 0) {
+                  return `DARWIN L1:${ef.darwin_passed ?? 0}/${ef.darwin_total ?? 0} · L2:${ef.darwin_l2_passed ?? 0}/${ef.darwin_l2_total ?? 0} · L3:${ef.darwin_l3_passed ?? 0}/${ef.darwin_l3_total ?? 0} · L4:${ef.darwin_l4_passed ?? 0}/${ef.darwin_l4_total ?? 0} · DEG ${deg}`;
+                }
+                return `DARWIN L1:${ef.darwin_passed ?? 0}/${ef.darwin_total ?? 0} · L2:${ef.darwin_l2_passed ?? 0}/${ef.darwin_l2_total ?? 0} · L3:${ef.darwin_l3_passed ?? 0}/${ef.darwin_l3_total ?? 0} · DEG ${deg}`;
+              })()}
               tone={
-                (athena.evolution_fitness.darwin_l4_score ?? 0) >= 80
+                (athena.evolution_fitness.unlocked_tier ?? 1) >= 8
                   ? "gold"
-                  : (athena.evolution_fitness.darwin_l3_score ?? athena.evolution_fitness.darwin_l2_score ?? athena.evolution_fitness.darwin_bench_score ?? 0) >= 80
+                  : (athena.evolution_fitness.darwin_l4_score ?? 0) >= 80
                     ? "cyan"
                     : "warn"
               }
