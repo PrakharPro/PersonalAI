@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import ast
 from collections.abc import Mapping, Sequence
 import contextlib
 from dataclasses import dataclass
@@ -13,9 +12,9 @@ import time
 from typing import Any
 
 from core.belief_graph import BeliefGraph, DEFAULT_BELIEF_DB_PATH
-from core.tools.code_intel_tools import _extract_python_symbols
+from core.cognition import ast_call_graph_index
+from core.cognition.ast_call_graph_index import ASTCallGraphIndex, extract_ast_call_edges
 
-_PY_FENCE_RE = re.compile(r"```(?:python|py)\s*\n([\s\S]*?)```", re.I)
 _PY_PATH_RE = re.compile(r"\b([A-Za-z0-9_./-]+\.py)\b")
 _PROMPT_EVOLVER_MARKERS = ("prompt_evolver", "PromptEvolverEngine", "_deterministic_mutations", "_deterministic_fitness")
 _SCHEMA_SQL = (
@@ -31,15 +30,6 @@ _SCHEMA_SQL = (
 
 def _norm_topic(topic: str) -> str:
     return " ".join(str(topic or "").split()).strip()
-
-
-def _dotted_name(expr: ast.AST) -> str:
-    parts: list[str] = []
-    cur: ast.AST = expr
-    while isinstance(cur, ast.Attribute):
-        parts.append(cur.attr)
-        cur = cur.value
-    return ".".join(reversed([*parts, cur.id])) if isinstance(cur, ast.Name) else ""
 
 
 def _edge_id(topic: str, hypothesis_id: str, caller: str, callee: str, source_file: str, line_no: int) -> str:
@@ -59,77 +49,6 @@ class ASTCallEdge:
             "line_no": self.line_no, "relation": self.relation, "grounded": self.grounded,
             "confidence": round(self.confidence, 4), "created_at": self.created_at,
         }
-
-
-def extract_ast_call_edges(
-    source_text: str = "", *, file_path: Path | None = None, rel_path: str = "", max_edges: int = 40
-) -> dict[str, Any]:
-    """Extract call-graph edges from Python source or a file on disk using the stdlib AST."""
-    defined_symbols: set[str] = set()
-    eff_rel = rel_path.replace("\\", "/") if rel_path else ""
-    code = ""
-    if file_path is not None and file_path.is_file():
-        eff_rel = eff_rel or file_path.name
-        try:
-            code = file_path.read_text(encoding="utf-8", errors="replace")
-        except OSError as exc:
-            return {"edges": [], "defined_symbols": [], "syntax_error": f"OSError: {exc}"}
-        for sym in _extract_python_symbols(file_path, eff_rel):
-            for key in ("name", "qualname"):
-                if val := str(sym.get(key) or "").strip():
-                    defined_symbols.add(val)
-    elif source_text:
-        fenced = _PY_FENCE_RE.findall(source_text)
-        code = "\n\n".join(m.strip() for m in fenced if m.strip()) if fenced else str(source_text).strip()
-    if not code:
-        return {"edges": [], "defined_symbols": sorted(defined_symbols), "syntax_error": ""}
-    try:
-        tree = ast.parse(code, filename=eff_rel or "<snippet>")
-    except SyntaxError as exc:
-        return {"edges": [], "defined_symbols": sorted(defined_symbols), "syntax_error": f"{exc.msg} (line {exc.lineno})"}
-
-    edges: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, int]] = set()
-    cap = max(1, int(max_edges))
-
-    def _collect(stmts: list[ast.stmt], caller: str, cls_name: str) -> None:
-        for stmt in stmts:
-            if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
-                continue
-            for node in ast.walk(stmt):
-                if not isinstance(node, ast.Call) or not (raw := _dotted_name(node.func)):
-                    continue
-                if cls_name and raw.startswith(("self.", "cls.")):
-                    raw = f"{cls_name}.{raw.split('.', 1)[1]}"
-                ln = int(getattr(node, "lineno", 1) or 1)
-                if (caller, raw, ln) in seen:
-                    continue
-                seen.add((caller, raw, ln))
-                grounded = bool(defined_symbols and (caller in defined_symbols or raw in defined_symbols or raw.rsplit(".", 1)[-1] in defined_symbols))
-                edges.append({"caller": caller, "callee": raw, "source_file": eff_rel, "line_no": ln, "grounded": grounded})
-                if len(edges) >= cap:
-                    return
-
-    def _walk(stmts: list[ast.stmt], owner: str = "", cls_name: str = "") -> None:
-        for node in stmts:
-            if len(edges) >= cap:
-                return
-            if isinstance(node, ast.ClassDef):
-                cname = f"{cls_name}.{node.name}" if cls_name else node.name
-                defined_symbols.add(cname)
-                _walk(node.body, cname, cname)
-            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                qname = f"{owner}.{node.name}" if owner else node.name
-                defined_symbols.update((qname, node.name))
-                _collect(node.body, qname, cls_name)
-                for sub in node.body:
-                    if isinstance(sub, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                        _walk([sub], qname, cls_name)
-        if not owner and len(edges) < cap:
-            _collect(stmts, "<module>", "")
-
-    _walk(tree.body)
-    return {"edges": edges, "defined_symbols": sorted(defined_symbols), "syntax_error": ""}
 
 
 def _resolve_referenced_files(text: str, workspace_root: Path | None, explicit_file: str = "") -> list[tuple[Path, str]]:
@@ -204,7 +123,8 @@ class BeliefLedgerSynapse:
         candidates: list[dict[str, Any]] = []
 
         if code_snippet and str(code_snippet).strip():
-            snip = extract_ast_call_edges(source_text=code_snippet, rel_path=source_file or "<snippet>", max_edges=25)
+            snip_index = ASTCallGraphIndex()
+            snip = snip_index.index_source(code_snippet, rel_path=source_file or "<snippet>", max_edges=25)
             syntax_error = snip["syntax_error"]
             defined_symbols.update(snip["defined_symbols"])
             candidates.extend(snip["edges"])
@@ -212,7 +132,7 @@ class BeliefLedgerSynapse:
         scan_text = " ".join(p for p in (norm_topic, statement, code_snippet, caller, callee) if p)
         ws_path = Path(workspace_root) if workspace_root is not None else None
         for fpath, rel in _resolve_referenced_files(scan_text, ws_path, explicit_file=source_file):
-            f_res = extract_ast_call_edges(file_path=fpath, rel_path=rel, max_edges=40)
+            f_res = ast_call_graph_index.extract_ast_call_edges(file_path=fpath, rel_path=rel, max_edges=40)
             defined_symbols.update(f_res["defined_symbols"])
             f_edges = f_res["edges"]
             if caller or callee:
@@ -279,4 +199,13 @@ class BeliefLedgerSynapse:
             )
             by_hyp[res["hypothesis_id"]], grounded_total = res["edges_recorded"], grounded_total + res["grounded_edges"]
             all_edges.extend(res["edges"])
-        return {"topic": _norm_topic(topic), "total_edges": len(all_edges), "grounded_edges": grounded_total, "by_hypothesis": by_hyp, "edges": all_edges}
+        payload: dict[str, Any] = {
+            "topic": _norm_topic(topic), "total_edges": len(all_edges),
+            "grounded_edges": grounded_total, "by_hypothesis": by_hyp, "edges": all_edges,
+        }
+        src_files = list(dict.fromkeys(e["source_file"] for e in all_edges if e.get("source_file") and e["source_file"] != "<snippet>"))[:5]
+        if workspace_root is not None and src_files:
+            idx = ast_call_graph_index.build_ast_call_graph_index(src_files, workspace_root=Path(workspace_root))
+            payload["index_summary"] = idx.summary()
+            payload["focus_neighborhood"] = idx.neighborhood(all_edges[0]["callee"], depth=1)
+        return payload
