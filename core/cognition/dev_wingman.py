@@ -7,7 +7,9 @@ import re
 import time
 from typing import Any, Final
 
+from core.cognition.failure_autopsy import FailureAutopsyEngine
 from core.security.arena_secret_redactor import redact_text
+from core.tools.code_graph import query_code_graph
 from plugins.senses.dev_log_tailer import (
     extract_tracebacks,
     is_blocked_secret_path as is_blocked_log_path,
@@ -167,6 +169,86 @@ def _normalize_clipboard(
     return cleaned, bool(sig.get("redacted") or c_red)
 
 
+def _compute_blast_radius(
+    root: Path | None, target_files: Sequence[str], *, max_hops: int = 3, limit: int = 20,
+) -> dict[str, Any]:
+    if root is None or not root.is_dir() or not target_files:
+        return {}
+    candidates = [t for t in dict.fromkeys(target_files) if t and not is_blocked_path(t) and (root / t).is_file()][:3]
+    if not candidates:
+        return {}
+    seeds: set[str] = set()
+    affected_map: dict[str, set[str]] = {}
+    callers: list[dict[str, Any]] = []
+    caller_seen: set[str] = set()
+    cochange: list[dict[str, Any]] = []
+    cochange_seen: set[str] = set()
+    risk = 0.0
+    any_ok = False
+    for target in candidates:
+        try:
+            res = query_code_graph(root, mode="blast_radius", target=target, max_hops=max_hops, limit=limit, max_commits=50)
+        except Exception:
+            continue
+        any_ok = True
+        risk = max(risk, float(res.get("risk_score") or 0.0))
+        seeds.update(s for s in (res.get("seed_files") or ()) if isinstance(s, str) and not is_blocked_path(s))
+        for item in res.get("affected_files") or ():
+            if isinstance(item, Mapping) and (rp := str(item.get("rel_path") or "")) and not is_blocked_path(rp):
+                affected_map.setdefault(rp, set()).update(str(r) for r in (item.get("reasons") or ()) if r)
+        for item in res.get("affected_callers") or ():
+            if not isinstance(item, Mapping):
+                continue
+            rp = str(item.get("caller_rel") or item.get("rel_path") or "")
+            if rp and is_blocked_path(rp):
+                continue
+            key = f"{rp}:{item.get('qualname') or item.get('caller_qual') or ''}:{item.get('line') or ''}"
+            if key not in caller_seen and len(callers) < limit:
+                caller_seen.add(key)
+                callers.append(dict(item))
+        for item in res.get("cochange_partners") or ():
+            if not isinstance(item, Mapping):
+                continue
+            rp, seed = str(item.get("rel_path") or ""), str(item.get("seed") or "")
+            if (rp and is_blocked_path(rp)) or (seed and is_blocked_path(seed)):
+                continue
+            key = f"{seed}:{rp}"
+            if key not in cochange_seen and len(cochange) < limit:
+                cochange_seen.add(key)
+                cochange.append(dict(item))
+    if not any_ok:
+        return {}
+    return {
+        "targets": candidates,
+        "seed_files": sorted(seeds),
+        "affected_files": [{"rel_path": f, "reasons": sorted(rs)} for f, rs in sorted(affected_map.items())[:limit]],
+        "affected_callers": callers,
+        "cochange_partners": cochange,
+        "risk_score": round(risk, 1),
+    }
+
+
+def _extract_avoidance_rules(crashes: Sequence[Mapping[str, Any]], *, max_rules: int = 3) -> list[dict[str, Any]]:
+    if not crashes:
+        return []
+    tool_errors = [
+        {
+            "tool": str(c.get("top_frame") or c.get("runtime") or "dev_wingman"),
+            "error": f"{c.get('exception_type') or 'Error'}: {c.get('message') or ''}".strip(),
+        }
+        for c in crashes[:4]
+    ]
+    try:
+        res = FailureAutopsyEngine(max_active_rules=max_rules).record_and_prune(tool_errors=tool_errors, max_rules=max_rules)
+    except Exception:
+        return []
+    return [
+        {k: r.get(k) for k in ("rule_id", "tool_name", "error_type", "avoidance_directive", "check_assertion", "occurrences")}
+        for r in (res.get("active_rules") or ())
+        if isinstance(r, Mapping)
+    ]
+
+
 def build_diagnostic_brief(
     *, traceback_text: str = "", crashes: Sequence[Mapping[str, Any]] | None = None,
     changed_files: Sequence[str] | None = None, git_velocity: Mapping[str, Any] | None = None,
@@ -220,6 +302,16 @@ def build_diagnostic_brief(
             else (f"Cross-check the copied reference URL: {clip_sig.get('summary', '')}" if cat == "doc_url"
                   else "Compare the copied clue against the active traceback to confirm root cause.")
         )
+    blast_targets = correlated or ref_files or git_ctx["changed_files"]
+    blast_radius = _compute_blast_radius(root, blast_targets)
+    avoidance_rules = _extract_avoidance_rules(parsed_crashes)
+    affected_paths = [
+        str(a.get("rel_path") or "")
+        for a in (blast_radius.get("affected_files") or ())
+        if isinstance(a, Mapping) and a.get("rel_path")
+    ]
+    if affected_paths:
+        actions.append(f"Verify upstream blast radius ({len(affected_paths)} file(s)): {', '.join(affected_paths[:4])}.")
     if not actions:
         actions.append("Review changed files and recent runtime output for regression clues.")
 
@@ -235,13 +327,14 @@ def build_diagnostic_brief(
     md_lines = [
         f"### {title}", f"**Severity:** `{severity}` | **Confidence:** `{confidence}`",
         *([f"**Correlated files:** {', '.join(f'`{f}`' for f in correlated[:5])}"] if correlated else []),
+        *([f"**Blast radius ({len(affected_paths)} upstream file(s)):** {', '.join(f'`{f}`' for f in affected_paths[:5])}"] if affected_paths else []),
         *([f"**Summary:** {summary}"] if summary else []), "**Recommended actions:**", *(f"- {a}" for a in actions),
     ]
     brief: dict[str, Any] = {
         "fingerprint": fingerprint, "title": title, "summary": summary, "severity": severity, "confidence": confidence,
-        "signals_present": signals_present, "correlated_files": correlated, "crashes": parsed_crashes,
-        "git_context": git_ctx, "clipboard_clue": clip_sig, "recommended_actions": actions,
-        "brief_markdown": "\n".join(md_lines), "redacted": bool(tb_red or clip_red),
+        "signals_present": signals_present, "correlated_files": correlated, "blast_radius": blast_radius,
+        "avoidance_rules": avoidance_rules, "crashes": parsed_crashes, "git_context": git_ctx, "clipboard_clue": clip_sig,
+        "recommended_actions": actions, "brief_markdown": "\n".join(md_lines), "redacted": bool(tb_red or clip_red),
     }
     redacted_brief, final_red = _redact_payload(brief)
     redacted_brief["redacted"] = bool(brief["redacted"] or final_red)
