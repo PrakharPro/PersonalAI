@@ -15,7 +15,7 @@ from typing import Any
 import uuid
 
 from core.bus import Event, Priority
-from core.security import arena_local_redact_sense, arena_secret_redactor, autopsy_arena
+from core.security import arena_claim_bridge, arena_local_redact_sense, arena_secret_redactor, autopsy_arena
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_arena")
@@ -199,10 +199,14 @@ class SimulationArena:
         max_history: int = 30,
         autopsy_rules_path: Path | str | None = None,
         autopsy_engine: Any = None,
+        immune_system: Any = None,
+        repo_root: Path | str | None = None,
     ) -> None:
         self._arena_path = Path(arena_path)
         self._brain = brain
         self._bus = bus
+        self._immune_system = immune_system
+        self._repo_root = Path(repo_root) if repo_root is not None else PROJECT_ROOT
         self._max_history = max(5, int(max_history))
         self._runs: list[dict[str, Any]] = []
         rules_path = (
@@ -335,6 +339,8 @@ class SimulationArena:
         thread_id: str = "default",
         run_id: str | None = None,
         cancel_event: asyncio.Event | None = None,
+        immune_system: Any = None,
+        repo_root: Path | str | None = None,
     ) -> dict[str, Any]:
         clean_target = str(target or "").strip()
         if not clean_target:
@@ -366,6 +372,8 @@ class SimulationArena:
 
         eff_brain = brain if brain is not None else self._brain
         eff_bus = bus if bus is not None else self._bus
+        eff_immune = immune_system if immune_system is not None else self._immune_system
+        eff_repo_root = Path(repo_root) if repo_root is not None else self._repo_root
         eff_run_id = str(run_id or "").strip() or f"arena_{uuid.uuid4().hex[:8]}"
         t0 = time.monotonic()
 
@@ -424,13 +432,15 @@ class SimulationArena:
         )
 
         async def _run_and_emit(role: str, prompt: str) -> str:
-            text = await self._invoke_role(
-                role,
-                prompt,
-                brain=eff_brain,
-                agent_runner=agent_runner,
-                run_id=eff_run_id,
-                cancel_event=cancel_event,
+            text = arena_claim_bridge.redact_claim_text(
+                await self._invoke_role(
+                    role,
+                    prompt,
+                    brain=eff_brain,
+                    agent_runner=agent_runner,
+                    run_id=eff_run_id,
+                    cancel_event=cancel_event,
+                )
             )
             self._emit(eff_bus, "arena.role.done", {"run_id": eff_run_id, "role": role, "text": text})
             return text
@@ -513,6 +523,37 @@ class SimulationArena:
             if verdict == "VULNERABLE":
                 verdict = "CONDITIONAL"
 
+        # Mandatory secret redaction on judge outputs before telemetry/report emission
+        summary_md = arena_claim_bridge.redact_claim_text(summary_md)
+        vulnerabilities = [arena_claim_bridge.redact_claim_text(v) for v in vulnerabilities]
+        hardening_patches = [arena_claim_bridge.redact_claim_text(p) for p in hardening_patches]
+
+        claim_telemetry: dict[str, Any] | None = None
+        if arena_claim_bridge.is_coding_claim_candidate(
+            safe_target, blue_defense, red_attack, summary_md, *vulnerabilities, *hardening_patches, kind=eff_kind
+        ):
+            claim_brief = arena_claim_bridge.annotate_arena_claims(
+                target=safe_target,
+                blue_defense=blue_defense,
+                red_attack=red_attack,
+                summary_md=summary_md,
+                vulnerabilities=vulnerabilities,
+                hardening_patches=hardening_patches,
+                kind=eff_kind,
+                run_id=eff_run_id,
+                repo_root=eff_repo_root,
+                immune_system=eff_immune,
+                bus=eff_bus,
+            )
+            claim_telemetry = claim_brief.to_dict()
+            if claim_brief.triggered and not claim_brief.passed:
+                note = f"Claim falsification ({claim_brief.falsified_count}): {claim_brief.summary}"
+                if note not in vulnerabilities:
+                    vulnerabilities.insert(0, note)
+                if verdict == "HARDENED":
+                    verdict = "CONDITIONAL"
+                    confidence = min(confidence, 65)
+
         html_report = _render_arena_report_html(
             target=safe_target,
             kind=eff_kind,
@@ -584,6 +625,8 @@ class SimulationArena:
         }
         if autopsy_rule_dict is not None:
             result["autopsy_rule"] = autopsy_rule_dict
+        if claim_telemetry is not None:
+            result["claim_telemetry"] = claim_telemetry
         self._runs.append(result)
         self._runs = self._runs[-self._max_history :]
         self._persist()
@@ -614,6 +657,8 @@ class SimulationArena:
         thread_id: str = "default",
         run_id: str | None = None,
         cancel_event: asyncio.Event | None = None,
+        immune_system: Any = None,
+        repo_root: Path | str | None = None,
     ) -> dict[str, Any]:
         """Run an arena simulation and convert any runtime breach exception into an avoidance rule."""
         eff_bus = bus if bus is not None else self._bus
@@ -636,6 +681,8 @@ class SimulationArena:
                 thread_id=thread_id,
                 run_id=eff_run_id,
                 cancel_event=cancel_event,
+                immune_system=immune_system,
+                repo_root=repo_root,
             )
         except asyncio.CancelledError:
             raise
@@ -664,7 +711,11 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
             cand = getattr(ctx.state, "simulation_arena", None)
             if isinstance(cand, SimulationArena):
                 return cand
-        return SimulationArena(brain=ctx.brain, bus=ctx.bus)
+        return SimulationArena(
+            brain=ctx.brain,
+            bus=ctx.bus,
+            immune_system=getattr(ctx.state, "immune_system", None) if ctx.state is not None else None,
+        )
 
     async def _handle(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         target = str(args.get("target") or "").strip()
@@ -685,14 +736,25 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
             bus=ctx.bus,
             on_artifact=ctx.on_artifact,
             thread_id=ctx.thread_id,
+            immune_system=getattr(ctx.state, "immune_system", None) if ctx.state is not None else None,
         )
         compact = {k: v for k, v in res.items() if k != "html_report"}
         compact["html_published"] = True
         compact["avoidance_rules_count"] = len(eng.list_avoidance_rules())
+        summary = f"arena {res['verdict']} ({res['confidence']}%)"
+        claim_tel = res.get("claim_telemetry")
+        if isinstance(claim_tel, Mapping):
+            compact["operator_brief"] = str(claim_tel.get("operator_brief") or "")
+            compact["recommendations"] = list(claim_tel.get("recommendations") or [])
+            compact["claim_severity"] = str(claim_tel.get("severity") or "ok")
+            falsified_cnt = int(claim_tel.get("falsified_count", 0) or 0)
+            compact["falsified_claims_count"] = falsified_cnt
+            if falsified_cnt > 0:
+                summary += f" | {falsified_cnt} falsified claim(s) [{compact['claim_severity']}]"
         return ToolResult(
             ok=True,
             output=json.dumps(compact, ensure_ascii=False),
-            summary=f"arena {res['verdict']} ({res['confidence']}%)",
+            summary=summary,
         )
 
     registry.register(
