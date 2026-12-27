@@ -14,7 +14,12 @@ import uuid
 
 from core.bus import Event, Priority
 from core.cognition import synthesis_executor
-from core.router_intel import estimate_cost_usd
+from core.token_optimizer_sibling import (
+    TokenPathCache,
+    compute_turn_savings,
+    fold_tool_output,
+    merge_expanded_tool_schemas,
+)
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.token_optimizer")
@@ -284,10 +289,6 @@ _TRIVIAL_GREETING_RE = re.compile(
     r"^\s*(?:hi|hey|hello|yo|sup|hiya|good\s+(?:morning|afternoon|evening|night)|thanks?|thank\s+you|thx|ty|ok(?:ay)?|k|cool|nice|got\s+it|sounds\s+good|bye|see\s+ya|gn|gm|ping|test|lol|haha|yep|yup|nope|yes|no|sure|alright|great|awesome|perfect|done)[!.?,:\s]*$",
     re.I,
 )
-_DIAG_LINE_RE = re.compile(
-    r"(?:Traceback|Error:|Exception:|FAILED\s|AssertionError|SyntaxError|TypeError|ValueError|KeyError|AttributeError|ImportError|ModuleNotFoundError|exit\s+code)",
-    re.I,
-)
 
 _PACK_SIGNALS: Final[dict[str, re.Pattern[str]]] = {
     "web_gui": re.compile(r"\b(?:web|http|url|browse|browser|tab|screen|screenshot|window|gui|uia|desktop|click|ocr|image|website|page|search\s+online)\b", re.I),
@@ -352,6 +353,7 @@ class TokenOptimizer:
             "agent": 0,
             "deep": 0,
         }
+        self._cache = TokenPathCache(max_entries=256)
         self._load()
 
     def _load(self) -> None:
@@ -442,15 +444,13 @@ class TokenOptimizer:
         matched = [pack for pack, pat in _PACK_SIGNALS.items() if pat.search(txt)]
         return sorted(matched)
 
-    def classify_complexity(
+    def _classify_complexity_uncached(
         self,
-        user_text: str,
+        txt: str,
         *,
         has_attachments: bool = False,
-        context_refs: Sequence[str] = (),
+        user_refs: Sequence[str] = (),
     ) -> dict[str, Any]:
-        txt = str(user_text or "").strip()
-        user_refs = _filter_user_context_refs(context_refs)
         has_fence = "```" in txt
         has_path_or_url = bool(_FILE_PATH_OR_URL_RE.search(txt))
         has_shade = bool(_SHADE_DIRECTIVE_RE.match(txt))
@@ -558,6 +558,27 @@ class TokenOptimizer:
             "matched_packs": matched_packs,
             "reason": "long_non_tool_prompt",
         }
+
+    def classify_complexity(
+        self,
+        user_text: str,
+        *,
+        has_attachments: bool = False,
+        context_refs: Sequence[str] = (),
+    ) -> dict[str, Any]:
+        txt = str(user_text or "").strip()
+        user_refs = tuple(_filter_user_context_refs(context_refs))
+        cache_key = self._cache.make_key("classify", txt, bool(has_attachments), user_refs)
+        hit, cached = self._cache.get(cache_key)
+        if hit and isinstance(cached, dict):
+            return {**cached, "matched_packs": list(cached.get("matched_packs") or ())}
+        result = self._classify_complexity_uncached(
+            txt,
+            has_attachments=has_attachments,
+            user_refs=user_refs,
+        )
+        self._cache.set(cache_key, {**result, "matched_packs": list(result.get("matched_packs") or ())})
+        return result
 
     def resolve_effective_tier(
         self,
@@ -748,40 +769,14 @@ class TokenOptimizer:
     ) -> tuple[list[dict[str, Any]], list[str]]:
         if bool(getattr(registry, "is_shade_scoped", False)):
             return list(existing_tools or ()), []
-        pk = str(pack or "all").strip().lower()
         all_tools = registry.get_openai_tools(scope=scope)  # type: ignore[arg-type]
-        by_name: dict[str, dict[str, Any]] = {}
-        prev_names: set[str] = set()
-        for t in existing_tools or ():
-            fn = t.get("function") if isinstance(t, dict) else None
-            name = str(fn.get("name") or "").strip() if isinstance(fn, dict) else ""
-            if name:
-                by_name[name] = t
-                prev_names.add(name)
-
-        target_names: set[str] | None = None
-        if pk == "all":
-            target_names = None
-        elif pk == "core":
-            target_names = set(CORE_ENGINEERING_PACK)
-        elif pk in DOMAIN_PACKS:
-            target_names = set(DOMAIN_PACKS[pk])
-        else:
-            target_names = None
-
-        unlocked: list[str] = []
-        for t in all_tools:
-            fn = t.get("function") if isinstance(t, dict) else None
-            name = str(fn.get("name") or "").strip() if isinstance(fn, dict) else ""
-            if not name:
-                continue
-            if target_names is None or name in target_names:
-                if name not in by_name:
-                    by_name[name] = t
-                    unlocked.append(name)
-
-        merged = [by_name[k] for k in sorted(by_name.keys())]
-        return merged, sorted(unlocked)
+        return merge_expanded_tool_schemas(
+            all_tools,
+            pack=pack,
+            existing_tools=existing_tools,
+            core_pack=CORE_ENGINEERING_PACK,
+            domain_packs=DOMAIN_PACKS,
+        )
 
     def compress_tool_output(
         self,
@@ -790,65 +785,11 @@ class TokenOptimizer:
         tool_name: str = "",
         max_chars: int = 4000,
     ) -> tuple[str, int]:
-        raw = str(text or "")
         with self._lock:
             enabled = self._enabled and self._tool_output_compression
         if not enabled:
-            return raw, 0
-        eff_max = max(400, int(max_chars))
-        t_low = str(tool_name or "").strip().lower()
-        if t_low in ("fs_read", "dev_read_file_slice"):
-            eff_max = max(eff_max, 12_000)
-        elif t_low == "self_inspect":
-            eff_max = max(eff_max, 8_000)
-        if len(raw) <= eff_max:
-            return raw, 0
-
-        head_budget = int(eff_max * 0.45)
-        tail_budget = int(eff_max * 0.45)
-
-        head = raw[:head_budget]
-        if "\n" in head:
-            nl = head.rfind("\n")
-            if nl > head_budget // 2:
-                head = head[:nl]
-
-        tail = raw[-tail_budget:] if tail_budget > 0 else ""
-        if "\n" in tail:
-            nl = tail.find("\n")
-            if 0 <= nl < len(tail) // 2:
-                tail = tail[nl + 1 :]
-
-        mid_start = len(head)
-        mid_end = max(mid_start, len(raw) - len(tail))
-        middle = raw[mid_start:mid_end]
-        omitted_chars = max(0, len(middle))
-        omitted_lines = middle.count("\n")
-
-        diag_lines: list[str] = []
-        seen_diag: set[str] = set()
-        for ln in middle.splitlines():
-            clean_ln = ln.strip()
-            if not clean_ln:
-                continue
-            if _DIAG_LINE_RE.search(clean_ln):
-                clipped = clean_ln[:220]
-                if clipped not in seen_diag:
-                    seen_diag.add(clipped)
-                    diag_lines.append(clipped)
-                if len(diag_lines) >= 12:
-                    break
-
-        diag_block = ""
-        if diag_lines:
-            diag_block = "\n" + "\n".join(diag_lines) + "\n"
-        banner = (
-            f"\n... [TokenOptimizer folded {omitted_chars} chars / {omitted_lines} lines"
-            " | key diagnostics preserved above] ...\n"
-        )
-        folded = f"{head}{diag_block}{banner}{tail}"
-        saved_chars = max(0, len(raw) - len(folded))
-        return folded, saved_chars
+            return str(text or ""), 0
+        return fold_tool_output(text, tool_name=tool_name, max_chars=max_chars, cache=self._cache)
 
     def record_turn_routing(
         self,
@@ -861,26 +802,24 @@ class TokenOptimizer:
         tools_sent: int,
         chars_compressed: int = 0,
     ) -> dict[str, Any]:
-        tier = str(chosen_tier or "agent").strip().lower()
-        if tier not in ("nano", "fast", "agent", "deep"):
-            tier = "agent"
-        t_total = max(0, int(tools_total))
-        t_sent = max(0, int(tools_sent))
-        t_pruned = max(0, t_total - t_sent)
-        schema_tok_saved = t_pruned * _EST_TOKENS_PER_SCHEMA
-        comp_tok_saved = max(0, int(chars_compressed)) // _CHARS_PER_TOKEN
-
-        # Conservative per-turn estimate: baseline agent prompt (~1200 tok + full schemas) vs chosen tier
-        est_in_tok = max(400, 1200 + t_total * _EST_TOKENS_PER_SCHEMA)
-        est_out_tok = 350
-        baseline_cost = estimate_cost_usd(provider, baseline_model, input_tokens=est_in_tok, output_tokens=est_out_tok)
-        chosen_in_tok = max(250, 1200 + t_sent * _EST_TOKENS_PER_SCHEMA - comp_tok_saved)
-        chosen_cost = estimate_cost_usd(provider, chosen_model, input_tokens=chosen_in_tok, output_tokens=est_out_tok)
-        usd_saved = max(0.0, baseline_cost - chosen_cost)
-
-        routing_tok_saved = 0
-        if tier in ("nano", "fast") and baseline_model and chosen_model and baseline_model != chosen_model:
-            routing_tok_saved = max(0, est_out_tok) if tier == "nano" else max(0, est_out_tok // 2)
+        savings = compute_turn_savings(
+            provider=provider,
+            chosen_tier=chosen_tier,
+            chosen_model=chosen_model,
+            baseline_model=baseline_model,
+            tools_total=tools_total,
+            tools_sent=tools_sent,
+            chars_compressed=chars_compressed,
+            est_tokens_per_schema=_EST_TOKENS_PER_SCHEMA,
+            chars_per_token=_CHARS_PER_TOKEN,
+        )
+        tier = savings["tier"]
+        t_sent = savings["tools_sent"]
+        t_pruned = savings["tools_pruned"]
+        schema_tok_saved = savings["schema_tok_saved"]
+        comp_tok_saved = savings["comp_tok_saved"]
+        routing_tok_saved = savings["routing_tok_saved"]
+        usd_saved = savings["usd_saved"]
 
         with self._lock:
             self._turns_routed += 1
@@ -893,7 +832,7 @@ class TokenOptimizer:
             self._persist_locked()
 
         evt_payload = {
-            "complexity": "trivial" if tier == "nano" else ("easy" if tier == "fast" else ("hard" if tier == "deep" else "standard")),
+            "complexity": savings["complexity"],
             "tier": tier,
             "model": str(chosen_model or ""),
             "tools_sent": t_sent,
@@ -921,6 +860,7 @@ class TokenOptimizer:
                 self._dynamic_schema_pruning = bool(dynamic_schema_pruning)
             if tool_output_compression is not None:
                 self._tool_output_compression = bool(tool_output_compression)
+            self._cache.clear()
             self._persist_locked()
         return self.get_stats()
 
@@ -945,6 +885,7 @@ class TokenOptimizer:
                 "est_usd_saved": round(self._est_usd_saved, 6),
                 "tier_distribution": dict(self._tier_distribution),
                 "available_packs": list(TOOL_EXPAND_NAMES),
+                "cache": self._cache.stats(),
                 "ts": time.time(),
             }
 
