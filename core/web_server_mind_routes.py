@@ -22,7 +22,7 @@ from core.belief_graph import BeliefGraph
 from core.cognition.counterfactual_simulator import simulate_edit_impact
 from core.cognition.epistemic_calibrator import EpistemicCalibrator
 from core.cognition.mcts_search import get_mcts_telemetry_snapshot, run_adaptive_mcts
-from core.rsi.config import is_forbidden_secret_path
+from core.rsi.config import is_forbidden_secret_path, sanitize_rsi_text
 from core.tools.code_graph import CodeGraphIndex
 
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
@@ -170,17 +170,55 @@ def _query_epistemic_calibration(
     return payload
 
 
-def _score_probe_candidate(candidate: str, *, target: str, pool_len: int, index_map: dict[str, int]) -> float:
-    if target:
-        return 1.0 if candidate == target else round(0.15 + 0.05 * (index_map.get(candidate, 0) % 4), 4)
-    idx = index_map.get(candidate, 0)
-    span = max(1, pool_len - 1)
-    # Deterministic non-trivial ordering weighted by content hash and position.
-    weight = sum(ord(ch) for ch in candidate) % 17
-    return round(0.2 + 0.55 * (idx / span) + 0.25 * (weight / 16.0), 4)
+def _redact_mcts_value(obj: Any) -> Any:
+    if isinstance(obj, str):
+        return sanitize_rsi_text(obj, max_len=256, single_line=True)
+    if isinstance(obj, dict):
+        return {str(k): _redact_mcts_value(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_redact_mcts_value(v) for v in obj]
+    return obj
+
+
+def _build_cognition_scorer(
+    wctx: Any,
+    repo_root: Path,
+    *,
+    target: str,
+) -> tuple[Callable[[Any], float], EpistemicCalibrator, BeliefGraph | None, str]:
+    cal, cal_source = _resolve_epistemic_calibrator(wctx, repo_root)
+    bg = _resolve_belief_graph(wctx, repo_root)
+    belief_scores: dict[str, float] = {}
+    if bg is not None:
+        for h in bg.rank_hypotheses(include_disproven=True, limit=64):
+            eff = 0.05 if h.status == "disproven" else max(0.0, min(1.0, float(h.confidence)))
+            for raw_key in (h.topic, h.title, h.id):
+                k = str(raw_key or "").strip().lower()
+                if k and (k not in belief_scores or eff > belief_scores[k]):
+                    belief_scores[k] = eff
+    scoring_source = "belief_graph+epistemic_calibrator" if (bg is not None and belief_scores) else f"epistemic_calibrator:{cal_source}"
+    clean_target = target.strip().lower()
+
+    def _score(cand: Any) -> float:
+        key = str(cand or "").strip().lower()
+        if clean_target and key == clean_target:
+            base = 1.0
+        elif key in belief_scores:
+            base = belief_scores[key]
+        else:
+            stats = cal.domain_stats(key or "general")
+            if int(stats.get("samples") or 0) > 0:
+                base = max(0.0, min(1.0, float(stats["empirical_accuracy"]) * (1.0 - 0.5 * float(stats["brier_score"]))))
+            else:
+                base = 0.25 if clean_target else 0.5
+        return float(cal.calibrate(key or "general", base))
+
+    return _score, cal, bg, scoring_source
 
 
 def _query_mcts_search(
+    wctx: Any,
+    repo_root: Path,
     *,
     limit: int,
     probe: bool,
@@ -188,35 +226,48 @@ def _query_mcts_search(
     gear: str,
     calibrated_confidence: float,
     max_nodes: int | None,
-    raw_candidates: str,
+    candidates: list[str],
     target: str,
 ) -> dict[str, Any]:
     probe_result: dict[str, Any] | None = None
+    scoring_source = ""
     if probe:
-        parsed = [c.strip() for c in raw_candidates.split(",") if c.strip()][:12]
-        if parsed:
-            pool = parsed
-        elif mode == "background":
-            pool = [f"n{i}" for i in range(max_nodes or 10)]
-        else:
-            pool = ["c0", "c1", "c2", "c3"]
-        index_map = {cand: idx for idx, cand in enumerate(pool)}
         clean_target = target.strip()
-        probe_result = run_adaptive_mcts(
+        score_fn, cal, bg, scoring_source = _build_cognition_scorer(wctx, repo_root, target=clean_target)
+        desired = (max_nodes or 10) if mode == "background" else 4
+        if candidates:
+            pool = candidates[:12]
+        else:
+            pool = []
+            if bg is not None:
+                seen_topics: set[str] = set()
+                for h in bg.rank_hypotheses(include_disproven=False, limit=12):
+                    tok = sanitize_rsi_text(h.topic or h.title or h.id, max_len=64, single_line=True)
+                    if tok and tok not in seen_topics:
+                        seen_topics.add(tok)
+                        pool.append(tok)
+            defaults = [f"n{i}" for i in range(desired)] if mode == "background" else ["c0", "c1", "c2", "c3"]
+            for d in defaults:
+                if len(pool) >= desired:
+                    break
+                if d not in pool:
+                    pool.append(d)
+        probe_domain = clean_target or (pool[0] if pool else "general")
+        effective_conf = cal.calibrate(probe_domain, calibrated_confidence)
+        raw_probe = run_adaptive_mcts(
             pool,
-            score_fn=lambda c: _score_probe_candidate(
-                str(c), target=clean_target, pool_len=len(pool), index_map=index_map
-            ),
-            calibrated_confidence=calibrated_confidence,
+            score_fn=score_fn,
+            calibrated_confidence=effective_conf,
             mode=mode,
             max_nodes=max_nodes,
             gear=gear or None,
         )
+        probe_result = _redact_mcts_value(raw_probe)
     snap = get_mcts_telemetry_snapshot()
     runs = list(snap.get("recent_runs") or [])
     if gear and not probe:
         runs = [r for r in runs if str(r.get("gear") or "") == gear]
-    runs = runs[-limit:]
+    runs = [_redact_mcts_value(r) for r in runs[-limit:]]
     avg_elapsed = round(sum(float(r.get("elapsed_ms") or 0.0) for r in runs) / len(runs), 3) if runs else 0.0
     mean_score = round(sum(float(r.get("best_score") or 0.0) for r in runs) / len(runs), 4) if runs else 0.0
     payload: dict[str, Any] = {
@@ -232,6 +283,7 @@ def _query_mcts_search(
         "recent_runs": runs,
     }
     if probe_result is not None:
+        payload["scoring_source"] = scoring_source
         payload["probe_result"] = probe_result
     return payload
 
@@ -484,19 +536,36 @@ def build_mind_routes(
         raw_candidates = str(qp.get("candidates") or "")
         if len(raw_candidates) > 512:
             return JSONResponse({"ok": False, "error": "candidates parameter is too long"}, status_code=400)
-        target = str(qp.get("target") or "")
-        if len(target) > 64:
+        raw_target = str(qp.get("target") or "")
+        if len(raw_target) > 64:
             return JSONResponse({"ok": False, "error": "target parameter is too long"}, status_code=400)
+        clean_candidates: list[str] = []
+        for tok in raw_candidates.split(","):
+            piece = tok.strip()
+            if not piece:
+                continue
+            if is_forbidden_secret_path(piece):
+                return JSONResponse({"ok": False, "error": "Access to sensitive path is forbidden"}, status_code=400)
+            sanitized = sanitize_rsi_text(piece, max_len=64, single_line=True)
+            if sanitized:
+                clean_candidates.append(sanitized)
+        clean_target = raw_target.strip()
+        if clean_target:
+            if is_forbidden_secret_path(clean_target):
+                return JSONResponse({"ok": False, "error": "Access to sensitive path is forbidden"}, status_code=400)
+            clean_target = sanitize_rsi_text(clean_target, max_len=64, single_line=True)
         payload = await asyncio.to_thread(
             _query_mcts_search,
+            wctx,
+            repo_resolver(wctx),
             limit=limit,
             probe=probe,
             mode=mode,
             gear=gear,
             calibrated_confidence=conf,
             max_nodes=max_nodes,
-            raw_candidates=raw_candidates,
-            target=target,
+            candidates=clean_candidates,
+            target=clean_target,
         )
         return JSONResponse(to_jsonable(payload))
 

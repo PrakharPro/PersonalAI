@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from starlette.testclient import TestClient
 
+from core.belief_graph import BeliefGraph
+from core.cognition.epistemic_calibrator import EpistemicCalibrator
 from core.rsi.athena.darwin_l5_mcts import _l5_mind_mcts_telemetry_cockpit
 from core.web_server import WorkbenchContext, build_workbench_app
 
@@ -105,3 +108,74 @@ def test_darwin_l5_mind_mcts_telemetry_cockpit_passes() -> None:
         encoding="utf-8"
     )
     assert "/api/mind/mcts-search" in panel
+
+
+def test_mcts_probe_uses_belief_graph_and_calibrator_scoring(tmp_path: Path) -> None:
+    db_path = tmp_path / "belief.sqlite3"
+    bg = BeliefGraph(db_path=db_path)
+    h_good = bg.add_hypothesis("good_cache", "Cache reduces tail latency", prior=0.85)
+    bg.record_evidence(h_good.id, polarity="support", weight=3.0, summary="Confirmed", source="bench")
+    h_bad = bg.add_hypothesis("bad_cache", "No cache is faster", prior=0.8)
+    bg.record_evidence(h_bad.id, polarity="refute", weight=2.5, summary="False", source="bench", is_falsifier=True)
+
+    client = TestClient(
+        build_workbench_app(WorkbenchContext(repo_root=tmp_path, config={"belief_db_path": str(db_path)}))
+    )
+    resp = client.get(
+        "/api/mind/mcts-search",
+        params={
+            "probe": "true",
+            "mode": "live",
+            "calibrated_confidence": "0.35",
+            "candidates": "bad_cache,good_cache,neutral_a,neutral_b",
+        },
+    )
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["scoring_source"] == "belief_graph+epistemic_calibrator"
+    assert body["probe_result"]["best"] == "good_cache"
+
+
+def test_mcts_probe_calibrator_blind_spot_escalates_gear(tmp_path: Path) -> None:
+    cal = EpistemicCalibrator()
+    for i in range(10):
+        cal.record_outcome("concurrency_race", 0.92, 1 if i < 2 else 0)
+    assert cal.calibrate("concurrency_race", 0.90) < 0.75
+
+    client = TestClient(
+        build_workbench_app(WorkbenchContext(repo_root=tmp_path, state=SimpleNamespace(epistemic_calibrator=cal)))
+    )
+    resp = client.get(
+        "/api/mind/mcts-search",
+        params={
+            "probe": "true",
+            "mode": "live",
+            "calibrated_confidence": "0.90",
+            "target": "concurrency_race",
+            "candidates": "concurrency_race,other_a,other_b,other_c",
+        },
+    )
+    assert resp.status_code == 200
+    probe = resp.json()["probe_result"]
+    assert probe["gear"] == "parallel_live"
+    assert probe["calibrated_confidence"] < 0.75
+
+
+def test_mcts_probe_blocks_secret_paths_and_redacts_secrets(tmp_path: Path) -> None:
+    client = TestClient(build_workbench_app(WorkbenchContext(repo_root=tmp_path)))
+    assert client.get("/api/mind/mcts-search", params={"probe": "true", "candidates": ".env,safe"}).status_code == 400
+    assert client.get("/api/mind/mcts-search", params={"probe": "true", "target": ".git/config"}).status_code == 400
+    assert client.get("/api/mind/mcts-search", params={"probe": "true", "target": "../secrets.key"}).status_code == 400
+
+    secret = "sk-proj-1234567890abcdef1234567890"
+    resp = client.get(
+        "/api/mind/mcts-search",
+        params={
+            "probe": "true",
+            "mode": "live",
+            "calibrated_confidence": "0.35",
+            "candidates": f"Bearer {secret},safe,c2,c3",
+        },
+    )
+    assert resp.status_code == 200
+    assert secret not in resp.text
