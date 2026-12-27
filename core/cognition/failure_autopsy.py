@@ -354,6 +354,7 @@ class FailureAutopsyEngine:
         source_kind: str | None = None,
         eviction_hook: MemoryEvictionHook | None = None,
         clean_controls: Sequence[str] | None = None,
+        redact_secrets: bool = False,
     ) -> AvoidanceRule:
         """Record an avoidance rule and prune zero-ROI memories on negative replay outcomes."""
         if isinstance(error, Mapping):
@@ -364,6 +365,17 @@ class FailureAutopsyEngine:
             payload = {"tool": tool_name, "error": str(error or "")}
         else:
             payload = error
+
+        if redact_secrets or str(source_kind or "").strip().lower() == "immune_quarantine":
+            from core.security.arena_secret_redactor import redact_text
+
+            if isinstance(payload, Mapping):
+                payload = {
+                    k: redact_text(v) if isinstance(v, str) else v
+                    for k, v in payload.items()
+                }
+            elif isinstance(payload, str):
+                payload = redact_text(payload)
 
         rule = self.record_failure(payload)
         with self._lock:
@@ -794,6 +806,11 @@ class FailureAutopsyEngine:
 
 
 _DEFAULT_ENGINE = FailureAutopsyEngine()
+
+
+def get_default_engine() -> FailureAutopsyEngine:
+    """Return the process-wide default FailureAutopsyEngine instance."""
+    return _DEFAULT_ENGINE
 
 
 def extract_failure_signature(

@@ -74,6 +74,7 @@ class ImmuneSystem:
         mission_engine: Any = None,
         experience_engine: Any = None,
         bus: Any = None,
+        autopsy_engine: Any = None,
     ) -> None:
         self.ledger_path = Path(ledger_path)
         self.data_dir = Path(data_dir)
@@ -84,6 +85,8 @@ class ImmuneSystem:
         self._brain = brain
         self._mission_engine = mission_engine
         self._experience_engine = experience_engine
+        self._autopsy_engine = autopsy_engine
+        self._quarantine_listeners: list[Any] = []
         self._bus: Any = None
         self._attached_bus_id: int | None = None
         self._lock = threading.RLock()
@@ -172,6 +175,42 @@ class ImmuneSystem:
             )
         except Exception:
             pass
+
+    def attach_quarantine_listener(self, listener: Any) -> None:
+        """Register an idempotent callback invoked whenever ImmuneSystem quarantines a threat."""
+        if not callable(listener):
+            return
+        with self._lock:
+            if listener not in self._quarantine_listeners:
+                self._quarantine_listeners.append(listener)
+
+    def _dispatch_quarantine_verdict(self, verdict: dict[str, Any]) -> list[dict[str, Any]]:
+        """Dispatch a quarantine verdict to registered listeners or the default autopsy engine."""
+        with self._lock:
+            listeners = list(self._quarantine_listeners)
+            autopsy_engine = self._autopsy_engine
+        results: list[dict[str, Any]] = []
+        if listeners:
+            for listener in listeners:
+                try:
+                    res = listener(verdict)
+                    if isinstance(res, dict):
+                        results.append(res)
+                except Exception as exc:
+                    logger.debug("Quarantine listener error: %s", exc)
+            return results
+        if autopsy_engine is not None:
+            try:
+                from core.synapses import immune_autopsy_synapse
+
+                res = immune_autopsy_synapse.on_quarantine_verdict(
+                    verdict, autopsy_engine=autopsy_engine
+                )
+                if isinstance(res, dict):
+                    results.append(res)
+            except Exception as exc:
+                logger.debug("Default quarantine autopsy hook error: %s", exc)
+        return results
 
     def _append_incident(self, kind: str, summary: str, *, details: dict[str, Any] | None = None, healed: bool = True) -> dict[str, Any]:
         inc = {
@@ -382,6 +421,19 @@ class ImmuneSystem:
         self._emit_event("immune.arena.failure_recorded", receipt, bus=bus)
         if newly_isolated:
             self._emit_event("immune.arena.isolated", receipt, bus=bus)
+        if is_isolated:
+            avoidance_results = self._dispatch_quarantine_verdict(
+                {
+                    **receipt,
+                    "summary": eff_summary,
+                    "severity": eff_severity,
+                    "breach_source": eff_source,
+                    "kind": eff_kind,
+                    "quarantined": True,
+                }
+            )
+            if avoidance_results:
+                receipt["avoidance_rules"] = avoidance_results
         return receipt
 
     def is_path_isolated(self, target_or_path: str, *, signature_id: str = "") -> dict[str, Any] | None:
@@ -628,6 +680,7 @@ class ImmuneSystem:
                     logger.warning("WAL checkpoint failed for %s: %s", dbp, exc)
 
         # 2. Quarantine failing enabled forged tools
+        avoidance_rules: list[dict[str, Any]] = []
         if eff_forge is not None:
             for chk in self._inspect_forged_tools(eff_forge):
                 if not chk["ok"]:
@@ -640,6 +693,19 @@ class ImmuneSystem:
                             details={"tool": tname, "error": chk["error"]},
                         )
                         actions.append(inc)
+                        avoidance_rules.extend(
+                            self._dispatch_quarantine_verdict(
+                                {
+                                    "kind": "forged_tool_quarantine",
+                                    "tool": tname,
+                                    "error": chk["error"],
+                                    "summary": inc["summary"],
+                                    "quarantined": True,
+                                    "isolated": True,
+                                    "severity": "high",
+                                }
+                            )
+                        )
                     except Exception as exc:
                         logger.warning("Failed to quarantine forged tool %s: %s", tname, exc)
 
@@ -692,10 +758,14 @@ class ImmuneSystem:
             "actions": actions,
             "health_after": health_after,
         }
+        if avoidance_rules:
+            result["avoidance_rules"] = avoidance_rules
         self._emit_event("immune.healed", result, bus=bus)
         return result
 
     def get_status(self) -> dict[str, Any]:
+        from core.synapses import immune_autopsy_synapse
+
         with self._lock:
             clusters = sorted(
                 self._error_clusters.values(),
@@ -711,6 +781,7 @@ class ImmuneSystem:
                 "error_clusters": clusters[:20],
                 "isolated_paths": self.list_isolated_paths(active_only=True),
                 "arena_failure_signatures_count": len(self._arena_failure_signatures),
+                "autopsy_bridge": immune_autopsy_synapse.get_bridge_stats(),
                 "running": bool(self._task is not None and not self._task.done()),
             }
 
@@ -750,8 +821,26 @@ class ImmuneSystem:
             self._task = None
 
 
-def register_immune_tools(registry: ToolRegistry, immune: ImmuneSystem) -> None:
-    """Register `immune_status` and `immune_heal_now` on `registry`."""
+def register_immune_tools(
+    registry: ToolRegistry,
+    immune: ImmuneSystem,
+    *,
+    autopsy_engine: Any = None,
+) -> None:
+    """Register `immune_status` and `immune_heal_now` on `registry` and wire quarantine->autopsy."""
+    from core.synapses import immune_autopsy_synapse
+
+    def _on_quarantine_bridge(verdict: dict[str, Any]) -> dict[str, Any]:
+        target_engine = (
+            autopsy_engine
+            if autopsy_engine is not None
+            else getattr(immune, "_autopsy_engine", None)
+        )
+        return immune_autopsy_synapse.on_quarantine_verdict(
+            verdict, autopsy_engine=target_engine
+        )
+
+    immune.attach_quarantine_listener(_on_quarantine_bridge)
 
     async def _handle_immune_status(_args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         report = await asyncio.to_thread(immune.check_health, bus=getattr(ctx, "bus", None))
