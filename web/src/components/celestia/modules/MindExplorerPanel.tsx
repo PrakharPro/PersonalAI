@@ -47,8 +47,23 @@ interface MctsSearchResponse {
   gear_counts: Record<string, number>; total_branches_evaluated: number; total_nodes_expanded: number;
   average_elapsed_ms: number; mean_best_score: number; recent_runs: MctsRunItem[]; probe_result?: MctsProbeResult;
 }
+interface ParetoCandidate {
+  id: string; correctness: number; latency_ms: number; memory_kb: number; token_cost: number;
+  complexity?: string; speedup?: number;
+}
+interface ParetoRunItem {
+  run_id: string; created_at: number; generations: number; frontier_size: number;
+  hypervolume_proxy: number; frontier: ParetoCandidate[];
+}
+interface ParetoFrontierResponse {
+  ok: boolean; source: string; objectives: string[]; min_correctness: number;
+  total_runs: number; frontier_size: number; hypervolume_proxy: number;
+  best_by_objective: Record<string, { id: string; value: number }>;
+  crowding_distances: Array<number | null>; frontier: ParetoCandidate[];
+  recent_runs: ParetoRunItem[]; algorithmic_speedup?: number;
+}
 export interface MindExplorerPanelProps { density?: "comfortable" | "compact"; isCompactStage?: boolean; onClose?: () => void; }
-type MindSubTab = "beliefs" | "blast" | "calibration" | "counterfactual" | "mcts";
+type MindSubTab = "beliefs" | "blast" | "calibration" | "counterfactual" | "mcts" | "pareto";
 
 const GEAR_BADGE: Record<string, string> = {
   reflex: "bg-emerald-500/15 text-emerald-300 border-emerald-400/35",
@@ -99,6 +114,11 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
   const [mctsConfidence, setMctsConfidence] = useState("0.35");
   const [mctsMaxNodes, setMctsMaxNodes] = useState(10);
   const [mctsGearFilter, setMctsGearFilter] = useState("");
+  const [paretoData, setParetoData] = useState<ParetoFrontierResponse | null>(null);
+  const [paretoLoading, setParetoLoading] = useState(false);
+  const [paretoError, setParetoError] = useState<string | null>(null);
+  const [paretoGenerations, setParetoGenerations] = useState(3);
+  const [paretoSeed, setParetoSeed] = useState("42");
 
   const loadBeliefs = useCallback(async (signal?: AbortSignal) => {
     setBeliefLoading(true);
@@ -229,6 +249,32 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
     void loadMctsSearch(true);
   };
 
+  const loadParetoFrontier = useCallback(async (probe = false, signal?: AbortSignal) => {
+    setParetoLoading(true);
+    setParetoError(null);
+    try {
+      const params = new URLSearchParams({ limit: "10" });
+      if (probe) {
+        params.set("probe", "true");
+        params.set("generations", String(paretoGenerations));
+        params.set("seed", paretoSeed.trim() || "42");
+      }
+      const res = await fetch(`/api/mind/pareto-frontier?${params.toString()}`, { signal });
+      const json = (await res.json()) as ParetoFrontierResponse & { error?: string };
+      if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      setParetoData(json);
+    } catch (err) {
+      if ((err as Error)?.name !== "AbortError") setParetoError((err as Error)?.message || "Failed to load Pareto frontier");
+    } finally {
+      setParetoLoading(false);
+    }
+  }, [paretoGenerations, paretoSeed]);
+
+  const handleParetoProbeSubmit = (ev: FormEvent) => {
+    ev.preventDefault();
+    void loadParetoFrontier(true);
+  };
+
   useEffect(() => {
     const ctrl = new AbortController();
     void loadBeliefs(ctrl.signal);
@@ -249,6 +295,13 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
     return () => ctrl.abort();
   }, [subTab, loadMctsSearch]);
 
+  useEffect(() => {
+    if (subTab !== "pareto") return;
+    const ctrl = new AbortController();
+    void loadParetoFrontier(false, ctrl.signal);
+    return () => ctrl.abort();
+  }, [subTab, loadParetoFrontier]);
+
   const handleBlastSubmit = (ev: FormEvent) => {
     ev.preventDefault();
     void loadBlastRadius(targetInput, false);
@@ -259,6 +312,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
     else if (subTab === "calibration") void loadCalibration();
     else if (subTab === "counterfactual") void runCounterfactual();
     else if (subTab === "mcts") void loadMctsSearch(false);
+    else if (subTab === "pareto") void loadParetoFrontier(false);
   };
 
   const pad = density === "compact" || isCompactStage ? "p-2.5 gap-2.5" : "p-4 gap-3.5";
@@ -269,6 +323,8 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
   const calDomains = Object.values(calData?.domains ?? {});
   const mctsRuns = [...(mctsData?.recent_runs ?? [])].reverse();
   const mctsGearCounts = mctsData?.gear_counts ?? { reflex: 0, parallel_live: 0, uct_background: 0 };
+  const paretoFrontier = paretoData?.frontier ?? [];
+  const paretoRuns = paretoData?.recent_runs ?? [];
 
   return (
     <section
@@ -284,7 +340,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
           <Brain className="w-4 h-4 shrink-0" style={{ color: "var(--cel-cyan)" }} />
           <span className="text-xs font-semibold tracking-wide">Mind Explorer</span>
           <div className="flex items-center rounded-md overflow-hidden border" style={{ borderColor: "var(--cel-hairline)" }}>
-            {([["beliefs", "Belief Graph"], ["blast", "Blast Radius"], ["calibration", "Calibration"], ["counterfactual", "Counterfactual"], ["mcts", "MCTS Search"]] as const).map(([id, label]) => (
+            {([["beliefs", "Belief Graph"], ["blast", "Blast Radius"], ["calibration", "Calibration"], ["counterfactual", "Counterfactual"], ["mcts", "MCTS Search"], ["pareto", "Pareto"]] as const).map(([id, label]) => (
               <button key={id} type="button" onClick={() => setSubTab(id)} className="px-2.5 py-1 text-[11px] font-medium transition" style={{ backgroundColor: subTab === id ? "var(--cel-hover)" : "transparent", color: subTab === id ? "var(--cel-cyan)" : "var(--cel-text-2)" }}>
                 {label}
               </button>
@@ -293,7 +349,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
         </div>
         <div className="flex items-center gap-1">
           <button type="button" onClick={handleRefresh} title="Refresh Mind Explorer" aria-label="Refresh Mind Explorer" className="p-1.5 rounded hover:bg-[var(--cel-hover)]" style={{ color: "var(--cel-text-2)" }}>
-            <RefreshCw className={`w-3.5 h-3.5 ${(beliefLoading || blastLoading || calLoading || cfLoading || cfFileLoading || mctsLoading) ? "animate-spin" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${(beliefLoading || blastLoading || calLoading || cfLoading || cfFileLoading || mctsLoading || paretoLoading) ? "animate-spin" : ""}`} />
           </button>
           {onClose && (
             <button type="button" onClick={onClose} title="Close Mind Explorer" aria-label="Close Mind Explorer" className="p-1.5 rounded hover:bg-[var(--cel-hover)]" style={{ color: "var(--cel-text-3)" }}>
@@ -513,7 +569,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
               </div>
             )}
           </>
-        ) : (
+        ) : subTab === "mcts" ? (
           <>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
               {([["Total Runs", mctsData?.total_runs ?? 0], ["Branches", mctsData?.total_branches_evaluated ?? 0], ["Nodes Expanded", mctsData?.total_nodes_expanded ?? 0], ["Avg Latency", `${(mctsData?.average_elapsed_ms ?? 0).toFixed(2)} ms`]] as const).map(([label, val]) => (
@@ -582,6 +638,72 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
                 </div>
               ))}
             </div>
+          </>
+        ) : (
+          <>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              {([["Frontier", paretoData?.frontier_size ?? 0], ["Hypervolume", (paretoData?.hypervolume_proxy ?? 0).toFixed(2)], ["Total Runs", paretoData?.total_runs ?? 0], ["Speedup", paretoData?.algorithmic_speedup !== undefined ? `${paretoData.algorithmic_speedup.toFixed(1)}x` : (paretoData?.source ?? "empty")]] as const).map(([label, val]) => (
+                <div key={label} className="rounded-lg border px-2.5 py-1.5" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}>
+                  <div className="text-[10px] uppercase tracking-wider" style={{ color: "var(--cel-text-3)" }}>{label}</div>
+                  <div className="text-sm font-semibold font-mono">{val}</div>
+                </div>
+              ))}
+            </div>
+            <form onSubmit={handleParetoProbeSubmit} className="flex flex-wrap items-center gap-2 text-xs">
+              <select value={paretoGenerations} onChange={(e) => setParetoGenerations(Number(e.target.value))} aria-label="Pareto generations" className="rounded-md border px-2 py-1.5 text-xs outline-none" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}>
+                {[0, 2, 3, 5].map((g) => <option key={g} value={g}>{g} gens</option>)}
+              </select>
+              <input type="number" min="0" max="100000" value={paretoSeed} onChange={(e) => setParetoSeed(e.target.value)} aria-label="Pareto seed" className="rounded-md border px-2 py-1.5 text-xs outline-none w-24 font-mono" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }} />
+              <button type="submit" disabled={paretoLoading} className="px-3 py-1.5 rounded-md text-xs font-semibold border transition hover:bg-[var(--cel-hover)]" style={{ borderColor: "var(--cel-cyan)", color: "var(--cel-cyan)" }}>
+                {paretoLoading ? "Evolving..." : "Run Pareto Probe"}
+              </button>
+            </form>
+            {paretoError && (
+              <div className="rounded-lg border border-rose-400/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200 flex items-center gap-2">
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />{paretoError}
+              </div>
+            )}
+            {paretoData && Object.keys(paretoData.best_by_objective ?? {}).length > 0 && (
+              <div className="flex flex-wrap items-center gap-2 text-[10.5px] font-mono">
+                {Object.entries(paretoData.best_by_objective).map(([obj, winner]) => (
+                  <span key={obj} className="px-2 py-0.5 rounded border border-emerald-400/35 bg-emerald-500/10 text-emerald-300">
+                    best {obj}: {winner.id} ({Number(winner.value).toFixed(2)})
+                  </span>
+                ))}
+              </div>
+            )}
+            <div className="space-y-1.5">
+              {paretoFrontier.length === 0 && !paretoLoading && (
+                <div className="rounded-lg border border-dashed p-4 text-center text-xs" style={{ borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}>
+                  No Pareto frontier recorded yet. Run a Pareto probe above to evaluate non-dominated winners.
+                </div>
+              )}
+              {paretoFrontier.map((c, idx) => (
+                <div key={`${c.id}-${idx}`} className="rounded-lg border px-2.5 py-1.5 flex flex-wrap items-center gap-2 text-[11px] font-mono" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}>
+                  <span className="font-semibold" style={{ color: "var(--cel-cyan)" }}>{c.id}</span>
+                  <span>corr={Number(c.correctness).toFixed(2)}</span>
+                  <span>lat={Number(c.latency_ms).toFixed(3)}ms</span>
+                  <span>mem={Number(c.memory_kb).toFixed(2)}KB</span>
+                  <span>tok={Number(c.token_cost).toFixed(1)}</span>
+                  {paretoData?.crowding_distances?.[idx] != null && (
+                    <span className="ml-auto" style={{ color: "var(--cel-text-3)" }}>crowd={Number(paretoData.crowding_distances[idx]).toFixed(2)}</span>
+                  )}
+                </div>
+              ))}
+            </div>
+            {paretoRuns.length > 0 && (
+              <div className="pt-2 border-t space-y-1" style={{ borderColor: "var(--cel-hairline)" }}>
+                <div className="text-[10px] uppercase tracking-wider font-mono" style={{ color: "var(--cel-text-3)" }}>Recent Runs</div>
+                {paretoRuns.map((r) => (
+                  <div key={r.run_id} className="rounded border px-2 py-1 flex flex-wrap items-center gap-2 text-[10.5px] font-mono" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)" }}>
+                    <span>{r.run_id}</span>
+                    <span>gens={r.generations}</span>
+                    <span>frontier={r.frontier_size}</span>
+                    <span className="ml-auto" style={{ color: "var(--cel-cyan)" }}>hv={r.hypervolume_proxy.toFixed(2)}</span>
+                  </div>
+                ))}
+              </div>
+            )}
           </>
         )}
       </div>
