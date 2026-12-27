@@ -263,7 +263,7 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "automation_delete", "automation_run_now",
     ),
     # Naberius (life)
-    "tool_forge": ("forge_tool", "forge_manage", "tool_evolution_migrate"),
+    "tool_forge": ("forge_tool", "forge_manage", "tool_evolution_migrate", "win32_uia_forge_tool"),
     "prompt_evolution": ("evolver_status", "evolver_run", "persona_configure"),
     "skill_synthesis": ("skill_manage", "skill_create", "skill_list", "skill_read", "skill_delete", "compile_and_verify_skill"),
     "team_spawn": (
