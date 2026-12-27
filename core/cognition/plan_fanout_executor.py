@@ -2,10 +2,32 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Mapping, Sequence, Set as AbstractSet
+import hashlib
+import math
 import time
 from typing import Any
 
+from core.belief_graph import BeliefGraph
+
 StepRunnerFn = Callable[[Any], Awaitable[Any]]
+
+
+def _norm_topic(topic: str | None) -> str:
+    clean = " ".join(str(topic or "").split()).strip()
+    return clean or "plan_branches"
+
+
+def _extract_hypothesis_id(step: Any) -> str:
+    """Extract an optional explicit ``hypothesis_id`` from a mapping, pair, or object."""
+    target = step[1] if isinstance(step, tuple) and len(step) == 2 and (isinstance(step[1], Mapping) or hasattr(step[1], "id")) else step
+    raw_hid = target.get("hypothesis_id") if isinstance(target, Mapping) else getattr(target, "hypothesis_id", None)
+    return str(raw_hid or "").strip()
+
+
+def branch_hypothesis_id(topic: str, step_id: str) -> str:
+    """Return a deterministic, collision-free BeliefGraph hypothesis ID for a branch."""
+    key = f"{_norm_topic(topic)}\0{str(step_id or '').strip()}".encode("utf-8")
+    return f"branch_{hashlib.sha256(key).hexdigest()[:12]}"
 
 
 def _extract_step_meta(step: Any, index: int) -> tuple[str, str, tuple[str, ...]]:
@@ -113,6 +135,77 @@ def merge_wave_results(results: Sequence[Mapping[str, Any]], *, wave_index: int 
     return f"{label}: " + " | ".join(parts)
 
 
+def record_branch_outcome(
+    belief_graph: BeliefGraph,
+    result: Mapping[str, Any],
+    *,
+    topic: str = "plan_branches",
+    wave_index: int = 0,
+    support_weight: float = 1.0,
+    refute_weight: float = 1.0,
+    prior: float = 0.5,
+) -> dict[str, Any]:
+    """Record a single branch execution outcome into ``belief_graph`` and return the updated hypothesis dict."""
+    eff_topic = _norm_topic(topic)
+    sid = str(result.get("id") or "step").strip() or "step"
+    title = str(result.get("title") or sid).strip() or sid
+    ok = bool(result.get("ok"))
+    raw = result.get("raw")
+
+    hid = str(result.get("hypothesis_id") or "").strip() or branch_hypothesis_id(eff_topic, sid)
+    if belief_graph.get_hypothesis(hid) is None:
+        belief_graph.add_hypothesis(
+            topic=eff_topic,
+            statement=title,
+            title=title,
+            prior=prior,
+            hypothesis_id=hid,
+            metadata={"step_id": sid, "wave_index": int(wave_index)},
+        )
+
+    polarity = "support" if ok else "refute"
+    eff_weight = float(support_weight if ok else refute_weight)
+    if not math.isfinite(eff_weight) or eff_weight <= 0.0:
+        eff_weight = 1.0
+    if isinstance(raw, Mapping) and raw.get("evidence_weight") is not None:
+        try:
+            candidate_w = float(raw["evidence_weight"])
+            if math.isfinite(candidate_w) and candidate_w > 0.0:
+                eff_weight = candidate_w
+        except (TypeError, ValueError):
+            pass
+
+    is_falsifier = False if ok else (bool(raw.get("is_falsifier", False)) if isinstance(raw, Mapping) else False)
+    detail = _truncate(str(result.get("output") if ok else (result.get("error") or result.get("output") or "")))
+    summary = detail or (f"Branch {sid} succeeded" if ok else f"Branch {sid} failed")
+
+    hyp = belief_graph.record_evidence(
+        hid,
+        polarity=polarity,
+        weight=eff_weight,
+        source=f"plan_fanout:wave_{int(wave_index) + 1}",
+        summary=summary,
+        is_falsifier=is_falsifier,
+    )
+    return hyp.to_dict()
+
+
+def score_and_rank_branches(
+    belief_graph: BeliefGraph,
+    *,
+    topic: str = "plan_branches",
+    include_disproven: bool = True,
+    limit: int = 50,
+) -> list[dict[str, Any]]:
+    """Return BeliefGraph-ranked branch hypotheses for ``topic`` as dictionaries."""
+    ranked = belief_graph.rank_hypotheses(
+        _norm_topic(topic),
+        include_disproven=include_disproven,
+        limit=limit,
+    )
+    return [h.to_dict() for h in ranked]
+
+
 async def execute_independent_wave(
     steps: Sequence[Any],
     runner: StepRunnerFn,
@@ -121,9 +214,15 @@ async def execute_independent_wave(
     step_timeout_s: float | None = None,
     completed_ids: AbstractSet[str] | None = None,
     wave_index: int = 0,
+    belief_graph: BeliefGraph | None = None,
+    belief_topic: str | None = None,
+    prune_disproven: bool = True,
+    support_weight: float = 1.0,
+    refute_weight: float = 1.0,
 ) -> dict[str, Any]:
     """Execute dependency-ready steps concurrently with bounded parallelism and deterministic merging."""
     eff_max = max(1, int(max_concurrency))
+    eff_topic = _norm_topic(belief_topic) if belief_graph is not None else None
     metas = [_extract_step_meta(step, idx) for idx, step in enumerate(steps)]
     all_ids = {sid for sid, _, _ in metas}
     explicit_done = None if completed_ids is None else {str(d).strip() for d in completed_ids if str(d).strip()}
@@ -141,12 +240,25 @@ async def execute_independent_wave(
         else:
             deferred_ids.append(sid)
 
+    pruned_ids: list[str] = []
+    runnable: list[tuple[int, Any, tuple[str, str, tuple[str, ...]], str]] = []
+    for idx, step, meta in eligible:
+        hid = ""
+        if eff_topic is not None and belief_graph is not None:
+            hid = _extract_hypothesis_id(step) or branch_hypothesis_id(eff_topic, meta[0])
+            if prune_disproven:
+                existing = belief_graph.get_hypothesis(hid)
+                if existing is not None and existing.status == "disproven":
+                    pruned_ids.append(meta[0])
+                    continue
+        runnable.append((idx, step, meta, hid))
+
     sem = asyncio.Semaphore(eff_max)
     in_flight = 0
     peak_concurrency = 0
     wave_t0 = time.monotonic()
 
-    async def _invoke(step: Any, meta: tuple[str, str, tuple[str, ...]]) -> dict[str, Any]:
+    async def _invoke(step: Any, meta: tuple[str, str, tuple[str, ...]], hid: str) -> dict[str, Any]:
         nonlocal in_flight, peak_concurrency
         sid, title, _ = meta
         async with sem:
@@ -168,7 +280,7 @@ async def execute_independent_wave(
                     out = "" if raw is None else str(raw)
                     err = "" if ok else "Step returned False"
                     res_id = sid
-                return {
+                res_dict: dict[str, Any] = {
                     "id": res_id,
                     "title": title,
                     "ok": ok,
@@ -178,7 +290,7 @@ async def execute_independent_wave(
                     "raw": raw,
                 }
             except TimeoutError:
-                return {
+                res_dict = {
                     "id": sid,
                     "title": title,
                     "ok": False,
@@ -188,7 +300,7 @@ async def execute_independent_wave(
                     "raw": None,
                 }
             except Exception as exc:
-                return {
+                res_dict = {
                     "id": sid,
                     "title": title,
                     "ok": False,
@@ -199,19 +311,40 @@ async def execute_independent_wave(
                 }
             finally:
                 in_flight -= 1
+            if hid:
+                res_dict["hypothesis_id"] = hid
+            return res_dict
 
     ordered_results: list[dict[str, Any]] = []
-    if eligible:
-        gathered = await asyncio.gather(*(_invoke(step, meta) for _, step, meta in eligible))
+    if runnable:
+        gathered = await asyncio.gather(*(_invoke(step, meta, hid) for _, step, meta, hid in runnable))
         ordered_results = list(gathered)
+
+    belief_ranking: list[dict[str, Any]] = []
+    belief_summary: dict[str, Any] | None = None
+    if belief_graph is not None and eff_topic is not None:
+        for res in ordered_results:
+            hyp_dict = record_branch_outcome(
+                belief_graph,
+                res,
+                topic=eff_topic,
+                wave_index=wave_index,
+                support_weight=support_weight,
+                refute_weight=refute_weight,
+            )
+            res["hypothesis_id"] = hyp_dict["id"]
+            res["belief_confidence"] = hyp_dict["confidence"]
+            res["belief_status"] = hyp_dict["status"]
+        belief_ranking = score_and_rank_branches(belief_graph, topic=eff_topic, include_disproven=True)
+        belief_summary = belief_graph.summarize_topic(eff_topic)
 
     wave_duration_ms = int((time.monotonic() - wave_t0) * 1000)
     succeeded_ids = [r["id"] for r in ordered_results if r["ok"]]
     failed_ids = [r["id"] for r in ordered_results if not r["ok"]]
 
     return {
-        "ok": bool(not failed_ids and len(ordered_results) == len(eligible)),
-        "wave_size": len(eligible),
+        "ok": bool(not failed_ids and len(ordered_results) == len(runnable)),
+        "wave_size": len(runnable),
         "max_concurrency": eff_max,
         "peak_concurrency": peak_concurrency,
         "wave_duration_ms": wave_duration_ms,
@@ -219,13 +352,20 @@ async def execute_independent_wave(
         "succeeded_ids": succeeded_ids,
         "failed_ids": failed_ids,
         "deferred_ids": deferred_ids,
+        "pruned_ids": pruned_ids,
+        "belief_topic": eff_topic,
+        "belief_ranking": belief_ranking,
+        "belief_summary": belief_summary,
         "merged_summary": merge_wave_results(ordered_results, wave_index=wave_index),
     }
 
 
 __all__ = [
     "StepRunnerFn",
+    "branch_hypothesis_id",
     "execute_independent_wave",
     "merge_wave_results",
     "partition_dependency_waves",
+    "record_branch_outcome",
+    "score_and_rank_branches",
 ]
