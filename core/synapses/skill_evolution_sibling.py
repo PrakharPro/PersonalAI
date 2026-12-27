@@ -7,33 +7,17 @@ import math
 import re
 from typing import Any
 
-_VALID_TRIGGERS: frozenset[str] = frozenset(
-    {"cron", "file_created", "app_event", "system_threshold", "manual"}
-)
+_VALID_TRIGGERS: frozenset[str] = frozenset({"cron", "file_created", "app_event", "system_threshold", "manual"})
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
 _DIGITS_RE = re.compile(r"^\d+$")
-_CRON_FIELD_BOUNDS: tuple[tuple[int, int], ...] = (
-    (0, 59),
-    (0, 23),
-    (1, 31),
-    (1, 12),
-    (0, 7),
-)
-_SECRET_OR_EPHEMERAL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bsk-[A-Za-z0-9_-]{16,}\b"),
-    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{20,}\b"),
-    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
-    re.compile(r"\bAIza[0-9A-Za-z_-]{20,}\b"),
-    re.compile(r"\bxox[baprs]-[0-9A-Za-z-]{10,}\b"),
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"),
-    re.compile(
-        r"(?i)(?:api[_-]?key|secret[_-]?key|access[_-]?token|password|passwd|bearer)"
-        r"\s*[:=]\s*[\"']?(?!\{\{)[A-Za-z0-9_./+=-]{12,}[\"']?"
-    ),
-    re.compile(
-        r"(?i)(?:\b(?:mtg|bb|ov|run|trial|ouro|job|sess|session|req|tmp)-[0-9a-f]{6,}\b"
-        r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b)"
-    ),
+_CRON_BOUNDS: tuple[tuple[int, int], ...] = ((0, 59), (0, 23), (1, 31), (1, 12), (0, 7))
+_SECRET_OR_EPHEMERAL_RE = re.compile(
+    r"(?i)(?:\bsk-[A-Za-z0-9_-]{16,}\b|\bgh[pousr]_[A-Za-z0-9]{20,}\b|\bAKIA[0-9A-Z]{16}\b"
+    r"|\bAIza[0-9A-Za-z_-]{20,}\b|\bxox[baprs]-[0-9A-Za-z-]{10,}\b"
+    r"|-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----"
+    r"|(?:api[_-]?key|secret[_-]?key|access[_-]?token|password|passwd|bearer)\s*[:=]\s*[\"']?(?!\{\{)[A-Za-z0-9_./+=-]{12,}"
+    r"|\b(?:mtg|bb|ov|run|trial|ouro|job|sess|session|req|tmp)-[0-9a-f]{6,}\b"
+    r"|\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b)"
 )
 
 
@@ -47,12 +31,11 @@ def _dedupe_strings(items: Iterable[str] | None, *, limit: int) -> list[str]:
     for raw in items or ():
         s = str(raw or "").strip()
         low = s.lower()
-        if not s or low in seen:
-            continue
-        seen.add(low)
-        out.append(s)
-        if len(out) >= limit:
-            break
+        if s and low not in seen:
+            seen.add(low)
+            out.append(s)
+            if len(out) >= limit:
+                break
     return out
 
 
@@ -62,54 +45,37 @@ def _parse_positive_id(raw: Any) -> int | None:
     if isinstance(raw, int):
         return raw if raw > 0 else None
     if isinstance(raw, float) and math.isfinite(raw) and raw.is_integer():
-        val = int(raw)
-        return val if val > 0 else None
-    if isinstance(raw, str):
-        text = raw.strip()
-        if _DIGITS_RE.fullmatch(text):
-            val = int(text)
-            return val if val > 0 else None
+        return int(raw) if int(raw) > 0 else None
+    if isinstance(raw, str) and _DIGITS_RE.fullmatch(raw.strip()):
+        return int(raw.strip()) if int(raw.strip()) > 0 else None
     return None
 
 
 def _is_valid_cron(expr: Any) -> bool:
-    if not isinstance(expr, str) or not expr.strip():
+    if not isinstance(expr, str) or len(expr.strip().split()) != 5:
         return False
-    parts = expr.strip().split()
-    if len(parts) != 5:
-        return False
-    for field, (lo, hi) in zip(parts, _CRON_FIELD_BOUNDS):
-        for token in field.split(","):
-            tok = token.strip()
+    for field, (lo, hi) in zip(expr.strip().split(), _CRON_BOUNDS):
+        for tok in field.split(","):
+            tok = tok.strip()
             if not tok:
                 return False
-            if "/" in tok:
+            has_step = "/" in tok
+            if has_step:
                 base, step_s = tok.split("/", 1)
                 if not _DIGITS_RE.fullmatch(step_s.strip()) or int(step_s.strip()) <= 0:
                     return False
-                has_step = True
             else:
-                base, has_step = tok, False
+                base = tok
             base = base.strip()
             if base == "*":
                 continue
             if "-" in base:
-                lo_s, hi_s = base.split("-", 1)
-                lo_s, hi_s = lo_s.strip(), hi_s.strip()
-                if not (_DIGITS_RE.fullmatch(lo_s) and _DIGITS_RE.fullmatch(hi_s)):
-                    return False
-                a, b = int(lo_s), int(hi_s)
-                if a < lo or b > hi or a > b:
+                lo_s, hi_s = (p.strip() for p in base.split("-", 1))
+                if not (_DIGITS_RE.fullmatch(lo_s) and _DIGITS_RE.fullmatch(hi_s)) or not (lo <= int(lo_s) <= int(hi_s) <= hi):
                     return False
             elif has_step or not _DIGITS_RE.fullmatch(base) or not (lo <= int(base) <= hi):
                 return False
     return True
-
-
-def _contains_secret_or_ephemeral(text: str) -> bool:
-    if not text:
-        return False
-    return any(pat.search(text) for pat in _SECRET_OR_EPHEMERAL_PATTERNS)
 
 
 def _infer_trigger_spec(
@@ -126,19 +92,13 @@ def _infer_trigger_spec(
     if explicit_type is not None:
         eff_type = str(explicit_type).strip()
         if eff_type not in _VALID_TRIGGERS:
-            allowed = ", ".join(sorted(_VALID_TRIGGERS))
-            raise ValueError(f"Invalid trigger_type (expected one of: {allowed}).")
+            raise ValueError(f"Invalid trigger_type (expected one of: {', '.join(sorted(_VALID_TRIGGERS))}).")
     else:
         cron_cand = workflow.get("cron_expr") or workflow.get("schedule") or cfg.get("expr")
-        file_pat = workflow.get("file_pattern")
-        watch_path = workflow.get("watch_path")
-        app_pat = workflow.get("app_event_pattern")
+        file_pat, watch_path, app_pat = workflow.get("file_pattern"), workflow.get("watch_path"), workflow.get("app_event_pattern")
         if _is_valid_cron(cron_cand):
-            eff_type = "cron"
-            cfg["expr"] = str(cron_cand).strip()
-        elif (isinstance(file_pat, str) and file_pat.strip()) or (
-            isinstance(watch_path, str) and watch_path.strip()
-        ):
+            eff_type, cfg["expr"] = "cron", str(cron_cand).strip()
+        elif (isinstance(file_pat, str) and file_pat.strip()) or (isinstance(watch_path, str) and watch_path.strip()):
             eff_type = "file_created"
             if isinstance(file_pat, str) and file_pat.strip():
                 cfg.setdefault("pattern", file_pat.strip())
@@ -172,15 +132,9 @@ def _infer_trigger_spec(
 
 
 def _find_matching_automation(
-    existing: Iterable[Any],
-    *,
-    trigger_type: str,
-    clean_name: str,
-    clean_slug: str,
-    clean_sig: str,
+    existing: Iterable[Any], *, trigger_type: str, clean_name: str, clean_slug: str, clean_sig: str
 ) -> Mapping[str, Any] | None:
-    name_match: Mapping[str, Any] | None = None
-    sig_match: Mapping[str, Any] | None = None
+    name_match = sig_match = None
     name_low = clean_name.lower()
     for item in existing or ():
         if not isinstance(item, Mapping):
@@ -197,11 +151,7 @@ def _find_matching_automation(
         else:
             if clean_sig and str(cfg.get("steward_signature") or "").strip() == clean_sig:
                 return item
-            if (
-                name_match is None
-                and item_trig == trigger_type
-                and str(item.get("name") or "").strip().lower() == name_low
-            ):
+            if name_match is None and item_trig == trigger_type and str(item.get("name") or "").strip().lower() == name_low:
                 name_match = item
     return sig_match or name_match
 
@@ -217,15 +167,11 @@ def promote_workflow_to_automation(
     source: str = "skill_evolution",
     enabled: bool = True,
 ) -> tuple[dict[str, Any], bool]:
-    """Idempotently promote a validated workflow or skill payload into an automation record.
-
-    Returns ``(automation_record, created)``.
-    """
+    """Idempotently promote a validated workflow/skill payload into an automation record."""
     if memory is None or not (hasattr(memory, "list_automations") and hasattr(memory, "create_automation")):
         raise ValueError("memory store with list_automations/create_automation is required.")
     if not isinstance(workflow, Mapping):
         raise ValueError("workflow must be a mapping.")
-
     raw_slug = workflow.get("slug") or workflow.get("skill_slug") or (
         trigger_config.get("skill_slug") if isinstance(trigger_config, Mapping) else ""
     )
@@ -233,90 +179,43 @@ def promote_workflow_to_automation(
     clean_name = str(workflow.get("name") or clean_slug or "").strip()[:120]
     if not clean_name:
         raise ValueError("name must be a non-empty string.")
-
     clean_prompt = str(
-        workflow.get("action_prompt")
-        or workflow.get("run_prompt")
-        or workflow.get("instructions")
+        workflow.get("action_prompt") or workflow.get("run_prompt") or workflow.get("instructions")
         or (f"Run skill /{clean_slug}" if clean_slug else "")
     ).strip()
     if not clean_prompt:
         raise ValueError("action_prompt must be a non-empty string.")
-
     clean_source = str(source or "skill_evolution").strip()[:40]
-    clean_sig = str(
-        dedupe_signature or workflow.get("playbook_signature") or ""
-    ).strip()[:160]
-
+    clean_sig = str(dedupe_signature or workflow.get("playbook_signature") or "").strip()[:160]
     if clean_source == "skill_evolution":
-        combined = "\n".join(
-            [clean_name, str(workflow.get("description") or ""), clean_prompt, str(workflow.get("instructions") or "")]
-        )
-        if _contains_secret_or_ephemeral(combined):
+        combined = f"{clean_name}\n{workflow.get('description') or ''}\n{clean_prompt}\n{workflow.get('instructions') or ''}"
+        if _SECRET_OR_EPHEMERAL_RE.search(combined):
             raise ValueError("Workflow contains secret or ephemeral content and cannot be promoted.")
 
     eff_trigger, cfg = _infer_trigger_spec(
-        workflow,
-        clean_slug=clean_slug,
-        clean_name=clean_name,
-        explicit_type=trigger_type,
-        explicit_config=trigger_config,
-        clean_sig=clean_sig,
-        clean_source=clean_source,
+        workflow, clean_slug=clean_slug, clean_name=clean_name, explicit_type=trigger_type,
+        explicit_config=trigger_config, clean_sig=clean_sig, clean_source=clean_source,
     )
-
     target = _find_matching_automation(
         memory.list_automations(enabled_only=False),
-        trigger_type=eff_trigger,
-        clean_name=clean_name,
-        clean_slug=clean_slug,
-        clean_sig=clean_sig,
+        trigger_type=eff_trigger, clean_name=clean_name, clean_slug=clean_slug, clean_sig=clean_sig,
     )
-    created = True
-    record: dict[str, Any]
-    if target is not None:
-        aid = _parse_positive_id(target.get("id"))
-        if aid is not None and hasattr(memory, "update_automation"):
-            updated = memory.update_automation(
-                aid,
-                name=clean_name,
-                trigger_type=eff_trigger,
-                trigger_config=cfg,
-                action_prompt=clean_prompt,
-                enabled=bool(enabled),
-            )
-            if isinstance(updated, Mapping):
-                record, created = dict(updated), False
-            else:
-                record = dict(
-                    memory.create_automation(
-                        name=clean_name,
-                        trigger_type=eff_trigger,
-                        trigger_config=cfg,
-                        action_prompt=clean_prompt,
-                        enabled=bool(enabled),
-                    )
-                )
-        else:
-            record = dict(
-                memory.create_automation(
-                    name=clean_name,
-                    trigger_type=eff_trigger,
-                    trigger_config=cfg,
-                    action_prompt=clean_prompt,
-                    enabled=bool(enabled),
-                )
-            )
-    else:
-        record = dict(
-            memory.create_automation(
-                name=clean_name,
-                trigger_type=eff_trigger,
-                trigger_config=cfg,
-                action_prompt=clean_prompt,
-                enabled=bool(enabled),
-            )
+    aid_existing = _parse_positive_id(target.get("id")) if target is not None else None
+    updated = (
+        memory.update_automation(
+            aid_existing, name=clean_name, trigger_type=eff_trigger,
+            trigger_config=cfg, action_prompt=clean_prompt, enabled=bool(enabled),
         )
+        if aid_existing is not None and hasattr(memory, "update_automation")
+        else None
+    )
+    if isinstance(updated, Mapping):
+        record, created = dict(updated), False
+    else:
+        record, created = dict(memory.create_automation(
+            name=clean_name, trigger_type=eff_trigger,
+            trigger_config=cfg, action_prompt=clean_prompt, enabled=bool(enabled),
+        )), True
 
     aid = _parse_positive_id(record.get("id"))
     if aid is not None and clean_slug and skill_manager is not None and hasattr(skill_manager, "edit_skill"):

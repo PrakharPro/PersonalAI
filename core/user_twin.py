@@ -919,6 +919,7 @@ class UserTwinEngine:
                 "active_directive": self.get_turn_directive("general"),
                 "survival_rate": survival_rate,
                 "steward_feedback": {k: dict(v) for k, v in self._steward_feedback.items()},
+                "promoted_shortcuts": list(getattr(self, "_promoted_shortcuts", {}).values()),
                 "stats": dict(self._stats),
             }
 
@@ -1002,6 +1003,45 @@ def register_user_twin_tools(
             tier=ToolTier.SAFE_WRITE,
             source="user_twin",
             handler=_twin_manage,
+        )
+    )
+    async def _twin_promote_shortcut(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        eff_mgr = skill_manager or getattr(ctx, "skill_manager", None)
+        raw_slug = str(args.get("slug") or "").strip()
+        if raw_slug and not args.get("instructions") and eff_mgr is not None and hasattr(eff_mgr, "read_skill"):
+            payload = eff_mgr.read_skill(raw_slug) or {"slug": raw_slug, "name": args.get("name") or raw_slug}
+        else:
+            payload = dict(args)
+        res = promote_skill_to_shortcut(
+            payload, twin=twin, skill_manager=eff_mgr, memory=getattr(ctx, "memory", None), tool_registry=registry,
+        )
+        return ToolResult(
+            ok=bool(res.get("ok", False)),
+            output=json.dumps(res, ensure_ascii=False, indent=2),
+            summary=f"Promote shortcut {raw_slug or payload.get('name') or ''}",
+        )
+
+    registry.register(
+        ToolSpec(
+            name="user_twin_promote_skill_shortcut",
+            description="Validate, safety-gate, and promote a skill into a 1-click User Twin shortcut on demand.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "slug": {"type": "string"},
+                    "name": {"type": "string"},
+                    "description": {"type": "string"},
+                    "instructions": {"type": "string"},
+                    "triggers": {"type": "array", "items": {"type": "string"}},
+                    "params": {"type": "array", "items": {"type": "string"}},
+                    "run_prompt": {"type": "string"},
+                    "shortcut_label": {"type": "string"},
+                    "verified": {"type": "boolean"},
+                },
+            },
+            tier=ToolTier.SAFE_WRITE,
+            source="user_twin",
+            handler=_twin_promote_shortcut,
         )
     )
     candidates = skills

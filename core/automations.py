@@ -409,7 +409,34 @@ class AutomationEngine:
         self._last_minute_key: str = ""
         self._cooldown_until: dict[int, float] = {}
         self._seen_files: dict[int, set[str]] = {}
+        self._active_automations: dict[int, dict[str, Any]] = {}
+        self._active_shortcuts: dict[int, dict[str, Any]] = {}
         self._uia_som_rescue_hook: Any = None
+
+    def _activate_automation(self, item: Mapping[str, Any]) -> bool:
+        aid = _parse_automation_id(item.get("id"))
+        if aid is None:
+            return False
+        self._cooldown_until.pop(aid, None)
+        self._seen_files.pop(aid, None)
+        rec = dict(item)
+        self._active_automations[aid] = rec
+        if rec.get("trigger_type") == "manual":
+            cfg = rec.get("trigger_config") if isinstance(rec.get("trigger_config"), Mapping) else {}
+            self._active_shortcuts[aid] = {
+                "automation_id": aid,
+                "skill_slug": str(cfg.get("skill_slug") or ""),
+                "name": str(rec.get("name") or ""),
+                "shortcut_label": str(cfg.get("shortcut_label") or rec.get("name") or ""),
+                "action_prompt": str(rec.get("action_prompt") or ""),
+                "triggers": list(cfg.get("triggers") or []),
+                "params": list(cfg.get("params") or []),
+                "enabled": bool(rec.get("enabled", True)),
+            }
+            if self._state is not None:
+                self._state.active_skill_shortcuts = list(self._active_shortcuts.values())
+        self.wake()
+        return True
 
     def wake(self) -> None:
         """Wake cron and file-watcher loops immediately after automation CRUD changes."""
@@ -849,6 +876,7 @@ class AutomationEngine:
             return {"ok": False, "error": str(exc)}
 
         aid = _parse_automation_id(item.get("id"))
+        activated = self._activate_automation(item)
         cfg = item.get("trigger_config") if isinstance(item.get("trigger_config"), Mapping) else {}
         ev = Event(
             topic="automation.shortcut.registered",
@@ -873,6 +901,7 @@ class AutomationEngine:
         return {
             "ok": True,
             "created": created,
+            "activated": activated,
             "automation_id": aid,
             "skill_slug": clean_slug,
             "automation": item,
@@ -909,7 +938,7 @@ class AutomationEngine:
         except ValueError as exc:
             return {"ok": False, "error": str(exc)}
 
-        self.wake()
+        activated = self._activate_automation(item)
         aid = _parse_automation_id(item.get("id"))
         ev = Event(
             topic="automation.proactive.registered",
@@ -933,6 +962,7 @@ class AutomationEngine:
         return {
             "ok": True,
             "created": created,
+            "activated": activated,
             "automation_id": aid,
             "automation": item,
         }

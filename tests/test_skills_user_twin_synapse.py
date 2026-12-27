@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
+import json
 from pathlib import Path
 from typing import Any
 
 from core.skills import SkillManager
 from core.synapses.skills_user_twin_synapse import promote_skill_to_shortcut
-from core.tools.registry import ToolRegistry, ToolResult, ToolSpec, ToolTier
+from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.user_twin import UserTwinEngine, register_user_twin_tools
 
 
@@ -213,7 +215,10 @@ def test_live_wiring_in_skill_manager_and_user_twin_engine(tmp_path: Path) -> No
         "instructions": "1. Check modified files.\n2. Summarize diff.",
         "triggers": ["repo check"],
     }
-    mgr.register_skill_tools(reg, new_skills=[sample_skill], twin=twin)
+    reports = mgr.register_skill_tools(reg, new_skills=[sample_skill], twin=twin)
+    assert len(reports) == 1
+    assert reports[0]["shortcut_promotion"]["promoted"] is True
+    assert reports[0]["shortcut"]["slug"] == "repo-check"
     assert len(mgr.last_promoted_shortcuts) == 1
     assert mgr.last_promoted_shortcuts[0]["promoted"] is True
 
@@ -223,8 +228,44 @@ def test_live_wiring_in_skill_manager_and_user_twin_engine(tmp_path: Path) -> No
     assert twin.last_shortcut_promotions[0]["promoted"] is True
     assert reg2.get("user_twin_status") is not None
     assert reg2.get("user_twin_manage") is not None
+    assert reg2.get("user_twin_promote_skill_shortcut") is not None
 
     reg3 = ToolRegistry()
     register_user_twin_tools(reg3, twin, skills=[sample_skill], skill_manager=mgr)
     assert len(twin.last_shortcut_promotions) == 1
     assert twin.last_shortcut_promotions[0]["shortcut"]["slug"] == "repo-check"
+
+
+def test_promoted_shortcut_invocable_and_retrievable_via_live_registry(tmp_path: Path) -> None:
+    mgr = SkillManager(root_dir=tmp_path / "skills")
+    twin = UserTwinEngine(state_path=tmp_path / "twin.json")
+    mem = _FakeMemory()
+    reg = ToolRegistry()
+    mgr.register_skill_tools(reg, twin=twin)
+    twin.register_user_twin_tools(reg, skill_manager=mgr)
+    ctx = ToolContext(skill_manager=mgr, memory=mem, registry=reg)
+
+    created = mgr.create_skill(
+        name="Format Diff",
+        description="Format modified python files.",
+        instructions="1. List changed files.\n2. Run formatter.",
+        triggers=["format diff"],
+    )
+    promo_res = asyncio.run(
+        reg.execute("user_twin_promote_skill_shortcut", {"slug": created["slug"]}, ctx)
+    )
+    assert promo_res.ok is True
+    promo_data = json.loads(promo_res.output)
+    assert promo_data["promoted"] is True
+    assert promo_data["shortcut"]["slug"] == created["slug"]
+    assert promo_data["automation_id"] is not None
+
+    status_res = asyncio.run(reg.execute("user_twin_status", {}, ctx))
+    assert status_res.ok is True
+    status_data = json.loads(status_res.output)["status"]
+    assert any(s["slug"] == created["slug"] for s in status_data["promoted_shortcuts"])
+
+    shortcuts_res = asyncio.run(reg.execute("skill_manage", {"action": "shortcuts"}, ctx))
+    assert shortcuts_res.ok is True
+    sc_data = json.loads(shortcuts_res.output)
+    assert any(s["slug"] == created["slug"] for s in sc_data["shortcuts"])

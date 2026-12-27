@@ -1263,15 +1263,18 @@ class SkillManager:
         evolver: Any = None, workspace_root: Path | None = None, twin: Any = None,
         _already_registered: bool = False,
     ) -> list[dict[str, Any]]:
-        """Register skill tools and verify newly added skill entries via the lab bench hook."""
+        """Register skill tools, verify entries, and return shortcut promotions with reports."""
         if not _already_registered:
             return register_skill_tools(registry, skill_manager=self, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root, twin=twin)
-        reports = [skill_compiler_hook.verify_synthesized_skill(e, evolver=evolver, workspace_root=workspace_root) for e in (new_skills or ())]
+        reports: list[dict[str, Any]] = []
+        for e in new_skills or ():
+            ver = dict(skill_compiler_hook.verify_synthesized_skill(e, evolver=evolver, workspace_root=workspace_root))
+            promo = promote_skill_to_shortcut(e, twin=twin, skill_manager=self, tool_registry=registry)
+            ver["shortcut_promotion"] = promo
+            ver["shortcut"] = promo.get("shortcut")
+            reports.append(ver)
         self.last_verification_reports = reports
-        self.last_promoted_shortcuts = [
-            promote_skill_to_shortcut(e, twin=twin, skill_manager=self, tool_registry=registry)
-            for e in (new_skills or ())
-        ]
+        self.last_promoted_shortcuts = [r["shortcut_promotion"] for r in reports]
         return reports
 
 

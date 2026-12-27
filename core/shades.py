@@ -250,7 +250,7 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "memory_search", "memory_manage", "memory_list", "memory_add", "memory_forget",
         "memory_supersede", "memory_restore", "memory_clear_category", "recall_search",
         "recall_timeline", "recall_clipboard", "experience_query", "experience_record",
-        "user_twin_status", "user_twin_manage",
+        "user_twin_status", "user_twin_manage", "user_twin_promote_skill_shortcut",
         "activity_log_read", "recent_events_read",
     ),
     "rag_index": ("knowledge_search", "knowledge_manage", "code_search", "code_symbols", "code_graph"),

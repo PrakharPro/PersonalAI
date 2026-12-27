@@ -1,11 +1,13 @@
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from core.automations import upsert_proactive_automation_record, upsert_skill_shortcut_record
+from core.automations import AutomationEngine, upsert_proactive_automation_record, upsert_skill_shortcut_record
 from core.skills import SkillManager
 from core.synapses import skill_evolution_sibling
 
@@ -211,3 +213,36 @@ def test_automations_upsert_paths_delegate_to_sibling() -> None:
     )
     assert pc2 is False
     assert pr2["id"] == pr1["id"]
+
+
+def test_automation_engine_activates_promoted_workflows_live() -> None:
+    mem = _FakeMemory()
+    state = SimpleNamespace(active_skill_shortcuts=[])
+    engine = AutomationEngine(memory=mem, state=state)
+
+    sc_res = asyncio.run(
+        engine.upsert_skill_shortcut(
+            "lint-fast",
+            name="Lint Fast",
+            action_prompt="Run ruff check",
+            shortcut_label="Lint",
+            triggers=["lint fast"],
+        )
+    )
+    assert sc_res["ok"] is True and sc_res["activated"] is True
+    aid = sc_res["automation_id"]
+    assert aid in engine._active_shortcuts
+    assert engine._wake_event.is_set() is True
+    assert any(s["automation_id"] == aid and s["skill_slug"] == "lint-fast" for s in state.active_skill_shortcuts)
+
+    pr_res = asyncio.run(
+        engine.upsert_proactive_automation(
+            name="Nightly Health",
+            trigger_type="cron",
+            trigger_config={"expr": "0 3 * * *"},
+            action_prompt="Run health report",
+            dedupe_signature="nightly-health",
+        )
+    )
+    assert pr_res["ok"] is True and pr_res["activated"] is True
+    assert pr_res["automation_id"] in engine._active_automations
