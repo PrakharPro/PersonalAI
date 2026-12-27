@@ -113,3 +113,141 @@ def test_self_dogfood_endgame_modules_under_360_loc() -> None:
         assert p.is_file(), f"Missing {rel}"
         loc = len(p.read_text(encoding="utf-8").splitlines())
         assert loc <= 360, f"{rel} exceeds 360 LOC ({loc})"
+
+
+def test_audit_fixes_l2_skill_compiler_fitness_cache_and_auto_mdl_summit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import asyncio
+    from core.memory import MemoryStore
+    from core.rsi.athena import cabinet_summit as cs_mod
+    from core.rsi.athena.chancellery import _build_fitness_cache
+    from core.shades import AUTHORITY_TOOL_MAP
+
+    # 1. compile_and_verify_skill mapped under skill_synthesis
+    assert "compile_and_verify_skill" in AUTHORITY_TOOL_MAP["skill_synthesis"]
+
+    # 2. _build_fitness_cache retains L4-L8 & active_frontier_level (no bg refresh wipe)
+    fit = {
+        "gauntlet_score": 81.2,
+        "avg_organ_degree": 7.25,
+        "synapse_density_pct": 16.6,
+        "darwin_bench_score": 100.0,
+        "darwin_passed": 7,
+        "darwin_total": 7,
+        "darwin_l2_score": 100.0,
+        "darwin_l2_passed": 7,
+        "darwin_l2_total": 7,
+        "darwin_l3_score": 100.0,
+        "darwin_l3_passed": 5,
+        "darwin_l3_total": 5,
+        "darwin_l4_score": 100.0,
+        "darwin_l4_passed": 5,
+        "darwin_l4_total": 5,
+        "active_frontier_level": 5,
+        "darwin_l5_score": 75.0,
+        "darwin_l5_passed": 3,
+        "darwin_l5_total": 4,
+        "darwin_l6_score": 0.0,
+        "darwin_l6_passed": 0,
+        "darwin_l6_total": 4,
+        "darwin_l7_score": 0.0,
+        "darwin_l7_passed": 0,
+        "darwin_l7_total": 4,
+        "darwin_l8_score": 75.0,
+        "darwin_l8_passed": 3,
+        "darwin_l8_total": 4,
+        "unlocked_tier": 4,
+        "passed_count": 10,
+        "total_probes": 14,
+        "active_synapses_count": 225,
+        "total_organs": 63,
+    }
+    cache = _build_fitness_cache(fit)
+    for key in ("darwin_l4_score", "darwin_l5_score", "darwin_l6_score", "darwin_l7_score", "darwin_l8_score", "active_frontier_level"):
+        assert cache[key] == fit[key]
+
+    # 3. Auto-MDL Diet (health_score < 60): allows 2 splits & injects 1 when LLM returns 0 splits
+    (tmp_path / "core").mkdir(parents=True, exist_ok=True)
+    big_src = "class PromptCatalogEngine:\n" + ("    def m(self):\n        return 1\n" * 60)
+    (tmp_path / "core" / "prompt_registry.py").write_text(big_src, encoding="utf-8")
+    (tmp_path / "core" / "telemetry_dispatcher.py").write_text(
+        "class MetricsFlushWorker:\n" + ("    def run(self):\n        return 2\n" * 60),
+        encoding="utf-8",
+    )
+    (tmp_path / "core" / "live_target.py").write_text("def hello():\n    return 'ok'\n", encoding="utf-8")
+
+    monkeypatch.setattr(cs_mod, "scan_codebase_health", lambda *_a, **_kw: {"health_score": 20, "monoliths": [], "islands": []})
+    fake_pkt = {
+        "debaited_health": {"health_score": 20, "unclaimed_island_candidates": []},
+        "unsplit_monolith_clusters": [
+            {"file": "core/prompt_registry.py", "name": "PromptCatalogEngine", "loc": 180, "start_line": 1, "end_line": 181},
+            {"file": "core/telemetry_dispatcher.py", "name": "MetricsFlushWorker", "loc": 180, "start_line": 1, "end_line": 181},
+        ],
+        "product_horizon_theme": {"title": "Auto-MDL Test"},
+        "attendee_frontier_dossiers": {},
+    }
+    monkeypatch.setattr(cs_mod, "build_summit_frontier_packet", lambda *_a, **_kw: fake_pkt)
+
+    mem = MemoryStore(tmp_path / "mem.db")
+    mem.initialize()
+    runner_inject = cs_mod.UpgradeCabinetSummitRunner(
+        repo_root=tmp_path,
+        memory=mem,
+        summits_path=tmp_path / "summits_inject.jsonl",
+        summit_runner=lambda **_kw: {"opening_statement": "ok", "pitches": [], "closing_decree": "ok"},
+    )
+    res_inject = asyncio.run(runner_inject.convene_summit(high_watermark=12, max_new_per_summit=6))
+    mem.close()
+    assert any("Monolith" in str(it.get("title") or "") for it in res_inject["items"])
+
+    two_splits_payload = {
+        "opening_statement": "ok",
+        "closing_decree": "ok",
+        "pitches": [
+            {
+                "speaker_id": "reason",
+                "speaker_name": "Logos",
+                "track": "monolith_split",
+                "verdict": "APPROVED",
+                "score": 8.6,
+                "blueprint": {
+                    "slug": "extract-prompt-catalog-engine",
+                    "track": "monolith_split",
+                    "title": "Extract PromptCatalogEngine from prompt_registry Monolith",
+                    "problem_statement": "prompt_registry.py embeds PromptCatalogEngine inline.",
+                    "user_value": "Reduces prompt_registry.py size cleanly.",
+                    "proposed_architecture": "Move PromptCatalogEngine into core/prompt_registry_catalog.py.",
+                    "entry_point_wiring": "Re-export PromptCatalogEngine in core/prompt_registry.py.",
+                    "files_in_scope": ["core/prompt_registry.py", "core/prompt_registry_catalog.py", "tests/test_prompt_catalog.py"],
+                },
+            },
+            {
+                "speaker_id": "space",
+                "speaker_name": "Asmoday",
+                "track": "monolith_split",
+                "verdict": "APPROVED",
+                "score": 8.5,
+                "blueprint": {
+                    "slug": "extract-metrics-flush-worker",
+                    "track": "monolith_split",
+                    "title": "Extract MetricsFlushWorker from telemetry_dispatcher Monolith",
+                    "problem_statement": "telemetry_dispatcher.py embeds MetricsFlushWorker inline.",
+                    "user_value": "Reduces telemetry_dispatcher.py size cleanly.",
+                    "proposed_architecture": "Move MetricsFlushWorker into core/telemetry_dispatcher_worker.py.",
+                    "entry_point_wiring": "Re-export MetricsFlushWorker in core/telemetry_dispatcher.py.",
+                    "files_in_scope": ["core/telemetry_dispatcher.py", "core/telemetry_dispatcher_worker.py", "tests/test_metrics_worker.py"],
+                },
+            },
+        ],
+    }
+    mem2 = MemoryStore(tmp_path / "mem2.db")
+    mem2.initialize()
+    runner_two = cs_mod.UpgradeCabinetSummitRunner(
+        repo_root=tmp_path,
+        memory=mem2,
+        summits_path=tmp_path / "summits_two.jsonl",
+        summit_runner=lambda **_kw: two_splits_payload,
+    )
+    res_two = asyncio.run(runner_two.convene_summit(high_watermark=12, max_new_per_summit=6))
+    mem2.close()
+    assert res_two["stocked"] == 2
+    assert "split_quota_full" not in "\n".join(res_two["rejected"])
