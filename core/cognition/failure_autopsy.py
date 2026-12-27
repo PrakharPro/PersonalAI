@@ -9,6 +9,7 @@ import threading
 import time
 from typing import Any
 
+from core.cognition import replay_arena_evaluator
 from core.synapses import recall_autopsy_hook
 
 _OVERBROAD_PATTERNS = frozenset({"", ".", ".*", ".+", "^.*$", r"\s*", r"\w+"})
@@ -674,6 +675,63 @@ class FailureAutopsyEngine:
             "total_tracked": total_tracked,
             "active_count": len(active_dicts),
             "pruned_count": pruned_count,
+            "prompt_block": format_avoidance_rules_block(active_dicts),
+        }
+
+    def post_mortem(
+        self, tool_errors: Sequence[Mapping[str, Any] | str] | None = None, *,
+        error: BaseException | Mapping[str, Any] | str | None = None, tool_name: str | None = None,
+        user_corrections: Sequence[str] | None = None, prevented_rule_ids: Sequence[str] | None = None,
+        replay_cases: Sequence[Any] | None = None, tool_traces: Sequence[Any] | None = None,
+        case_scores: Sequence[Any] | None = None, clean_controls: Sequence[str] | None = None,
+        prompt_text: str = "", mark_injected: bool = False, verify_min_occurrences: int | None = None,
+        max_rules: int | None = None, max_prompt_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        """Synthesize rules from autopsy inputs, then run replay-arena MDL evaluation and pruning."""
+        errors_in: list[Mapping[str, Any] | str] = list(tool_errors or ())
+        if error is not None:
+            raw_err = f"{type(error).__name__}: {error}" if isinstance(error, BaseException) else error
+            entry = dict(raw_err) if isinstance(raw_err, Mapping) else {"tool": tool_name or "tool", "error": str(raw_err)}
+            if tool_name and not (entry.get("tool") or entry.get("tool_name")):
+                entry["tool"] = tool_name
+            errors_in.append(entry)
+        min_occ = max(1, int(verify_min_occurrences)) if verify_min_occurrences is not None else self.verify_min_occurrences
+        cap = max(1, int(max_rules)) if max_rules is not None else self.max_active_rules
+        eff_budget = max(1, int(max_prompt_tokens)) if max_prompt_tokens is not None else self.max_prompt_tokens
+        with self._lock:
+            for err in errors_in:
+                self.record_failure(err)
+            for corr in user_corrections or ():
+                if str(corr or "").strip():
+                    self.record_user_correction(str(corr), tool_name=tool_name or "user_correction")
+            credited_count = self.record_outcome(prevented_rule_ids, prevented_error=True) if prevented_rule_ids else 0
+            report = replay_arena_evaluator.evaluate_and_prune(
+                [r for r in self._rules.values() if r.status == "active"],
+                replay_cases=replay_cases, tool_traces=tool_traces, case_scores=case_scores,
+                prompt_text=prompt_text, clean_controls=clean_controls, min_occurrences=min_occ,
+                rent_grace_period=self.rent_grace_period, min_roi=self.min_roi,
+                max_active_rules=cap, max_prompt_tokens=eff_budget, sync_rules=True,
+            )
+            now = time.time()
+            for ev in report.kept_rules:
+                rule = self._rules.setdefault(ev.rule_id, AvoidanceRule(
+                    rule_id=ev.rule_id, signature_id=ev.signature_id, tool_name=ev.tool_name,
+                    error_type=ev.error_type, trigger_pattern=ev.trigger_pattern, avoidance_directive=ev.avoidance_directive,
+                    check_assertion=f"not match({ev.trigger_pattern!r}) before invoking {ev.tool_name}",
+                    occurrences=ev.occurrences, token_cost=ev.token_cost, created_at=now, last_seen_at=now,
+                    verified=ev.verified, verification_runs=1, verification_passed=1 if ev.verified else 0, source_kind=ev.source_kind,
+                ))
+                if mark_injected:
+                    rule.times_injected += 1
+            active_dicts = [self._rules[ev.rule_id].to_dict() for ev in report.kept_rules if ev.rule_id in self._rules]
+            verified_dicts = [d for d in active_dicts if d.get("verified")]
+            pruned_count = sum(1 for r in self._rules.values() if r.status == "pruned")
+        return {
+            "active_rules": active_dicts, "verified_rules": verified_dicts,
+            "pruned_rules": [ev.to_dict() for ev in report.pruned_rules], "evaluation": report.to_dict(),
+            "active_count": len(active_dicts), "verified_count": len(verified_dicts),
+            "pruned_count": pruned_count, "prevented_credited": credited_count,
+            "prompt_tokens_used": report.prompt_tokens_used, "tokens_pruned": report.tokens_pruned,
             "prompt_block": format_avoidance_rules_block(active_dicts),
         }
 

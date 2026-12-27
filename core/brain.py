@@ -27,7 +27,7 @@ import httpx
 
 from core import rem_recall_surface
 from core.memory_eviction_hook import invalidate_on_recall
-from core.cognition import failure_autopsy, rem_claim_guard_synapse
+from core.cognition import failure_autopsy, rem_claim_guard_synapse, replay_arena
 from core.rag import live_cache_hook, live_recall_hook
 from core.synapses import brain_cognition_recall_synapse
 from core.personalities import (
@@ -6131,14 +6131,24 @@ class HybridBrain:
                         denied=result.denied,
                     )
                 try:
+                    err_text = str(result.output or result.summary or "tool failure")
                     self._apply_autopsy_report(
-                        failure_autopsy.record_and_prune(
-                            tool_errors=[{"tool": tool_name, "error": str(result.output or result.summary or "tool failure")}],
-                            engine=self._failure_autopsy,
+                        self._failure_autopsy.post_mortem(
+                            tool_errors=[{"tool": tool_name, "error": err_text}],
+                            tool_traces=[
+                                replay_arena.ToolTrace(
+                                    tool=tool_name,
+                                    ok=False,
+                                    denied=bool(result.denied),
+                                    latency_ms=float(dur_ms),
+                                    output_tokens=max(1, len(str(result.output or "").split())),
+                                    summary=str(result.summary or err_text)[:200],
+                                )
+                            ],
                         )
                     )
                 except Exception:
-                    logger.debug("failure_autopsy.record_and_prune failed on tool error", exc_info=True)
+                    logger.debug("failure_autopsy.post_mortem failed on tool error", exc_info=True)
             else:
                 try:
                     self._apply_autopsy_report(
