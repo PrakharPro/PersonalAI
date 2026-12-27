@@ -15,6 +15,7 @@ from typing import Any
 import uuid
 
 from core.bus import Event, Priority
+from core.cognition import arena_claim_avoidance_synapse
 from core.security import arena_claim_bridge, arena_local_redact_sense, arena_secret_redactor, autopsy_arena
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -199,6 +200,7 @@ class SimulationArena:
         max_history: int = 30,
         autopsy_rules_path: Path | str | None = None,
         autopsy_engine: Any = None,
+        claim_avoidance_path: Path | str | None = None,
         immune_system: Any = None,
         repo_root: Path | str | None = None,
     ) -> None:
@@ -218,10 +220,15 @@ class SimulationArena:
             rules_path=rules_path,
             engine=autopsy_engine,
         )
+        claim_rules_path = Path(claim_avoidance_path) if claim_avoidance_path is not None else self._arena_path.with_name("arena_claim_avoidance_rules.json")
+        self._claim_avoidance_synapse = arena_claim_avoidance_synapse.ArenaClaimAvoidanceSynapse(rules_path=claim_rules_path)
         self._load()
 
     def list_avoidance_rules(self, *, active_only: bool = True) -> list[dict[str, Any]]:
         return self._autopsy_bridge.list_rules(active_only=active_only)
+
+    def list_claim_avoidance_rules(self, *, active_only: bool = True) -> list[dict[str, Any]]:
+        return self._claim_avoidance_synapse.list_rules(active_only=active_only)
 
     def _load(self) -> None:
         if not self._arena_path.is_file():
@@ -469,11 +476,15 @@ class SimulationArena:
             if probe_passed is not None
             else ""
         )
+        claim_guard_block = arena_claim_avoidance_synapse.get_avoidance_prompt_block(
+            synapse=self._claim_avoidance_synapse
+        )
+        claim_guard_note = f"\n\n{claim_guard_block}" if claim_guard_block else ""
         judge_prompt = (
             f"[ARENA CHIEF JUDGE | {eff_kind.upper()}]\n"
             f"Target:\n{diagnostic_brief}\n\n"
             f"Blue-Team Defense:\n{blue_defense}\n\n"
-            f"Red-Team Attack:\n{red_attack}{probe_note}\n\n"
+            f"Red-Team Attack:\n{red_attack}{probe_note}{claim_guard_note}\n\n"
             "Issue a calibrated JSON verdict:\n"
             '{"verdict": "HARDENED|CONDITIONAL|VULNERABLE", "confidence": 0-100, '
             '"vulnerabilities": ["..."], "hardening_patches": ["..."], "summary_md": "..."}'
@@ -601,6 +612,16 @@ class SimulationArena:
             )
             autopsy_rule_dict = autopsy_res.rule.to_dict()
 
+        claim_avoidance_dict: dict[str, Any] | None = None
+        claim_failed = (isinstance(claim_telemetry, Mapping) and bool(claim_telemetry.get("triggered")) and not bool(claim_telemetry.get("passed"))) or (
+            eff_kind == "claim" and (verdict == "VULNERABLE" or probe_passed is False)
+        )
+        if claim_failed:
+            claim_avoidance_dict = arena_claim_avoidance_synapse.record_arena_violation(
+                synapse=self._claim_avoidance_synapse, target=safe_target, kind=eff_kind, run_id=eff_run_id,
+                claim_telemetry=claim_telemetry, vulnerabilities=vulnerabilities, probe_output=probe_output, verdict=verdict, bus=eff_bus,
+            ).to_dict()
+
         result = {
             "ok": True,
             "blocked": False,
@@ -625,6 +646,8 @@ class SimulationArena:
         }
         if autopsy_rule_dict is not None:
             result["autopsy_rule"] = autopsy_rule_dict
+        if claim_avoidance_dict is not None:
+            result["claim_avoidance"] = claim_avoidance_dict
         if claim_telemetry is not None:
             result["claim_telemetry"] = claim_telemetry
         self._runs.append(result)
@@ -698,6 +721,11 @@ class SimulationArena:
                     breach_source="exception",
                     bus=eff_bus,
                 )
+                if str(kind or "").strip().lower() == "claim":
+                    arena_claim_avoidance_synapse.record_arena_violation(
+                        synapse=self._claim_avoidance_synapse, target=arena_local_redact_sense.strip_secrets(str(target)),
+                        kind=kind, run_id=eff_run_id, error=exc, bus=eff_bus,
+                    )
             raise
 
 
@@ -741,6 +769,12 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
         compact = {k: v for k, v in res.items() if k != "html_report"}
         compact["html_published"] = True
         compact["avoidance_rules_count"] = len(eng.list_avoidance_rules())
+        compact["claim_avoidance_rules_count"] = len(eng.list_claim_avoidance_rules())
+        claim_prompt_block = arena_claim_avoidance_synapse.get_avoidance_prompt_block(
+            synapse=eng._claim_avoidance_synapse
+        )
+        if claim_prompt_block:
+            compact["claim_avoidance_prompt_block"] = claim_prompt_block
         summary = f"arena {res['verdict']} ({res['confidence']}%)"
         claim_tel = res.get("claim_telemetry")
         if isinstance(claim_tel, Mapping):
