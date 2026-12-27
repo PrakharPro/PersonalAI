@@ -14,6 +14,7 @@ import uuid
 from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from core.cognition import plan_fanout_executor
+from core.cognition.counterfactual_simulator import simulate_edit_impact
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.planner")
@@ -330,6 +331,23 @@ class GoalPlannerEngine:
         self._plans.pop(key, None)
         self._persist()
         return True
+
+    def simulate_pre_edit_risk(
+        self,
+        target_file: str,
+        proposed_source: str,
+        *,
+        repo_root: Path | str | None = None,
+        plan_id: str = "",
+    ) -> dict[str, Any]:
+        """Run counterfactual AST blast-radius simulation before writing ``target_file``."""
+        plan = self._plans.get(str(plan_id or "").strip()) if plan_id else None
+        state_ws = getattr(self._state, "active_workspace_path", "") if self._state else ""
+        root = repo_root or (plan.workspace_path if plan and plan.workspace_path else "") or state_ws or PROJECT_ROOT
+        report = simulate_edit_impact(root, target_file, proposed_source)
+        if plan is not None:
+            self._emit_plan_update(plan, event_note=f"simulate_edit:{target_file}", extra={"edit_risk": report})
+        return {"ok": True, **report}
 
     async def create_plan(
         self,
@@ -761,11 +779,22 @@ def register_planner_tools(registry: ToolRegistry, engine: GoalPlannerEngine | N
         if action == "delete":
             ok = eng.delete_plan(pid)
             return ToolResult(ok=ok, output=json.dumps({"ok": ok, "plan_id": pid}), summary=f"delete {pid}: {ok}")
+        if action == "simulate_edit":
+            target_file = str(args.get("target_file") or "").strip()
+            if not target_file or "proposed_source" not in args:
+                return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "target_file and proposed_source are required."}), summary="missing simulate_edit args")
+            res = eng.simulate_pre_edit_risk(
+                target_file,
+                str(args.get("proposed_source") or ""),
+                repo_root=str(args.get("workspace_path") or ctx.active_workspace_path or "") or None,
+                plan_id=pid,
+            )
+            return ToolResult(ok=True, output=json.dumps(res, ensure_ascii=False), summary=str(res.get("summary") or "")[:240])
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unknown action: {action}"}), summary="invalid action")
 
     def _manage_tier(args: dict[str, Any]) -> ToolTier:
         act = str((args or {}).get("action") or "list").strip().lower()
-        return ToolTier.READ_ONLY if act in ("list", "get") else ToolTier.SAFE_WRITE
+        return ToolTier.READ_ONLY if act in ("list", "get", "simulate_edit") else ToolTier.SAFE_WRITE
 
     registry.register(
         ToolSpec(
@@ -795,9 +824,12 @@ def register_planner_tools(registry: ToolRegistry, engine: GoalPlannerEngine | N
             parameters={
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["list", "get", "execute", "skip", "retry", "complete", "delete"]},
+                    "action": {"type": "string", "enum": ["list", "get", "execute", "skip", "retry", "complete", "delete", "simulate_edit"]},
                     "plan_id": {"type": "string", "description": "Goal plan ID."},
                     "task_id": {"type": "string", "description": "Task ID (for skip/retry/complete)."},
+                    "target_file": {"type": "string", "description": "Relative or absolute path of the Python file to simulate editing."},
+                    "proposed_source": {"type": "string", "description": "Proposed replacement source code for counterfactual AST blast-radius simulation."},
+                    "workspace_path": {"type": "string", "description": "Optional repository root override for simulate_edit."},
                     "max_parallel": {"type": "integer", "description": "Max concurrent DAG tasks (default 3)."},
                     "prune_disproven": {"type": "boolean", "description": "Skip tasks already disproven in BeliefGraph (default true)."},
                 },
