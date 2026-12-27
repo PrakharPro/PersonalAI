@@ -96,6 +96,8 @@ class ImmuneSystem:
         self._total_healed: int = 0
         self._incidents: list[dict[str, Any]] = []
         self._error_clusters: dict[str, dict[str, Any]] = {}
+        self._arena_failure_signatures: dict[str, dict[str, Any]] = {}
+        self._isolated_paths: dict[str, dict[str, Any]] = {}
 
         self._load_ledger()
         if bus is not None:
@@ -127,6 +129,16 @@ class ImmuneSystem:
                         for c in clusters
                         if isinstance(c, dict) and c.get("signature")
                     }
+                arena_sigs = raw.get("arena_failure_signatures")
+                if isinstance(arena_sigs, dict):
+                    self._arena_failure_signatures = {
+                        str(k): dict(v) for k, v in arena_sigs.items() if isinstance(v, dict)
+                    }
+                isolated = raw.get("isolated_paths")
+                if isinstance(isolated, dict):
+                    self._isolated_paths = {
+                        str(k): dict(v) for k, v in isolated.items() if isinstance(v, dict)
+                    }
             except Exception as exc:
                 logger.debug("Failed to load immune ledger %s: %s", self.ledger_path, exc)
 
@@ -140,6 +152,8 @@ class ImmuneSystem:
                 "total_healed": self._total_healed,
                 "healed_incidents": self._incidents[-MAX_INCIDENTS:],
                 "error_clusters": self._error_clusters,
+                "arena_failure_signatures": self._arena_failure_signatures,
+                "isolated_paths": self._isolated_paths,
                 "updated_at": _utc_now_iso(),
             }
             swap_path = self.ledger_path.with_suffix(".json.swap")
@@ -285,6 +299,132 @@ class ImmuneSystem:
             "immune.fault_cluster",
             {"signature": sig, "topic": topic, "sample_keys": list(sample.keys())[:8]},
         )
+
+    def register_arena_failure_signature(
+        self,
+        *,
+        signature_id: str,
+        code_path: str = "",
+        kind: str = "code",
+        summary: str = "",
+        severity: str = "high",
+        breach_source: str = "verdict_vulnerable",
+        run_id: str = "",
+        threshold: int = 3,
+        bus: Any = None,
+    ) -> dict[str, Any]:
+        """Record an arena failure signature and isolate the code path once threshold is reached."""
+        sig_id = str(signature_id or "").strip()
+        if not sig_id:
+            raise ValueError("signature_id must not be empty")
+        norm_path = str(code_path or "").strip().replace("\\", "/")
+        eff_kind = str(kind or "code").strip().lower() or "code"
+        eff_severity = str(severity or "high").strip().lower() or "high"
+        eff_source = str(breach_source or "verdict_vulnerable").strip().lower() or "verdict_vulnerable"
+        eff_threshold = max(1, int(threshold))
+        eff_summary = _normalize_error_signature(summary) or f"arena_{eff_source}"
+        isolation_key = norm_path or f"sig:{sig_id}"
+        now, newly_isolated = _utc_now_iso(), False
+
+        with self._lock:
+            entry = self._arena_failure_signatures.get(sig_id)
+            if entry is None:
+                entry = {
+                    "signature_id": sig_id, "isolation_key": isolation_key, "code_path": norm_path,
+                    "kind": eff_kind, "severity": eff_severity, "summary": eff_summary,
+                    "count": 1, "threshold": eff_threshold, "isolated": False,
+                    "breach_sources": [eff_source], "run_ids": [str(run_id)] if run_id else [],
+                    "first_seen": now, "last_seen": now,
+                }
+                self._arena_failure_signatures[sig_id] = entry
+            else:
+                entry["count"] = int(entry.get("count", 0)) + 1
+                entry["last_seen"], entry["summary"], entry["severity"] = now, eff_summary, eff_severity
+                entry["threshold"] = min(int(entry.get("threshold", eff_threshold) or eff_threshold), eff_threshold)
+                if norm_path and not entry.get("code_path"):
+                    entry["code_path"], entry["isolation_key"] = norm_path, norm_path
+                entry["breach_sources"] = list(dict.fromkeys([*(entry.get("breach_sources") or ()), eff_source]))[-10:]
+                if run_id:
+                    entry["run_ids"] = list(dict.fromkeys([*(entry.get("run_ids") or ()), str(run_id)]))[-20:]
+
+            linked = [s for s in self._arena_failure_signatures.values() if str(s.get("isolation_key") or "") == isolation_key]
+            total_count = sum(int(s.get("count", 0) or 0) for s in linked)
+            effective_threshold = min(eff_threshold, *(max(1, int(s.get("threshold", eff_threshold) or eff_threshold)) for s in linked))
+            sig_ids = sorted(str(s.get("signature_id") or "") for s in linked if s.get("signature_id"))
+            existing_rule = self._isolated_paths.get(isolation_key)
+            was_active = bool(isinstance(existing_rule, dict) and existing_rule.get("active", False))
+            is_isolated = was_active or (total_count >= effective_threshold)
+            rule_out: dict[str, Any] | None = None
+            if is_isolated:
+                reason = f"Isolated '{isolation_key}' after {total_count} arena failure(s) (threshold={effective_threshold}, severity={eff_severity}): {eff_summary}"
+                rule_payload = {
+                    "isolation_key": isolation_key, "code_path": norm_path, "kind": eff_kind,
+                    "severity": eff_severity, "reason": reason, "signature_ids": sig_ids,
+                    "failure_count": total_count, "threshold": effective_threshold, "active": True,
+                    "isolated_at": existing_rule.get("isolated_at", now) if (existing_rule and was_active) else now,
+                    "last_seen": now,
+                }
+                self._isolated_paths[isolation_key] = rule_payload
+                for s in linked:
+                    s["isolated"] = True
+                if not was_active:
+                    newly_isolated = True
+                    self._append_incident("arena_path_isolated", reason, details={"isolation_key": isolation_key, "signature_ids": sig_ids, "failure_count": total_count}, healed=True)
+                rule_out = dict(rule_payload)
+            self._save_ledger()
+
+        receipt = {
+            "signature_id": sig_id, "isolation_key": isolation_key, "code_path": norm_path,
+            "count": total_count, "signature_count": int(entry.get("count", 1)),
+            "threshold": effective_threshold, "isolated": is_isolated,
+            "newly_isolated": newly_isolated, "rule": rule_out,
+        }
+        self._emit_event("immune.arena.failure_recorded", receipt, bus=bus)
+        if newly_isolated:
+            self._emit_event("immune.arena.isolated", receipt, bus=bus)
+        return receipt
+
+    def is_path_isolated(self, target_or_path: str, *, signature_id: str = "") -> dict[str, Any] | None:
+        """Return the active isolation rule matching ``target_or_path`` or ``signature_id``, if any."""
+        needle_low = str(target_or_path or "").strip().replace("\\", "/").lower()
+        sig_id = str(signature_id or "").strip()
+        with self._lock:
+            for key, rule in self._isolated_paths.items():
+                if not isinstance(rule, dict) or not rule.get("active", False):
+                    continue
+                rule_key = str(rule.get("isolation_key") or key).lower()
+                rule_path = str(rule.get("code_path") or "").strip().replace("\\", "/").lower()
+                if sig_id and sig_id in {str(s) for s in (rule.get("signature_ids") or ())}:
+                    return dict(rule)
+                if needle_low and (needle_low == rule_key or (rule_path and (needle_low == rule_path or (len(rule_path) >= 4 and rule_path in needle_low)))):
+                    return dict(rule)
+        return None
+
+    def list_isolated_paths(self, *, active_only: bool = True) -> list[dict[str, Any]]:
+        """List arena-triggered isolation rules ordered by most recently seen."""
+        with self._lock:
+            items = [dict(r) for r in self._isolated_paths.values() if isinstance(r, dict) and (not active_only or bool(r.get("active", False)))]
+        return sorted(items, key=lambda r: str(r.get("last_seen", "")), reverse=True)
+
+    def release_isolated_path(self, isolation_key: str, *, bus: Any = None) -> bool:
+        """Deactivate an active isolation rule so the path can be re-evaluated."""
+        key = str(isolation_key or "").strip().replace("\\", "/")
+        if not key:
+            return False
+        released = False
+        with self._lock:
+            rule = self._isolated_paths.get(key)
+            if isinstance(rule, dict) and rule.get("active", False):
+                rule["active"], rule["released_at"] = False, _utc_now_iso()
+                for s in self._arena_failure_signatures.values():
+                    if str(s.get("isolation_key") or "") == key:
+                        s["isolated"] = False
+                self._append_incident("arena_isolation_released", f"Released arena isolation for '{key}'", details={"isolation_key": key}, healed=True)
+                self._save_ledger()
+                released = True
+        if released:
+            self._emit_event("immune.arena.isolation_released", {"isolation_key": key}, bus=bus)
+        return released
 
     def _discover_dbs(self, data_dir: Path, db_paths: list[Path | str] | None) -> list[Path]:
         if db_paths is not None:
@@ -435,6 +575,8 @@ class ImmuneSystem:
             "forged_checks": forged_checks,
             "expired_cooldowns": expired_cooldowns,
             "error_clusters": clusters[:20],
+            "isolated_paths": self.list_isolated_paths(active_only=True),
+            "arena_failure_signatures_count": len(self._arena_failure_signatures),
             "stale_temps": len(stale_tmps),
             "checked_at": checked_at,
         }
@@ -567,6 +709,8 @@ class ImmuneSystem:
                 "total_healed": self._total_healed,
                 "recent_incidents": list(reversed(self._incidents[-25:])),
                 "error_clusters": clusters[:20],
+                "isolated_paths": self.list_isolated_paths(active_only=True),
+                "arena_failure_signatures_count": len(self._arena_failure_signatures),
                 "running": bool(self._task is not None and not self._task.done()),
             }
 
@@ -618,7 +762,12 @@ def register_immune_tools(registry: ToolRegistry, immune: ImmuneSystem) -> None:
         )
 
     async def _handle_immune_heal_now(_args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        result = await asyncio.to_thread(immune.auto_heal, bus=getattr(ctx, "bus", None))
+        bus = getattr(ctx, "bus", None)
+        rel_key = str((_args or {}).get("release_isolation_key") or "").strip()
+        released = immune.release_isolated_path(rel_key, bus=bus) if rel_key else False
+        result = await asyncio.to_thread(immune.auto_heal, bus=bus)
+        if rel_key:
+            result["released_isolation"] = {"isolation_key": rel_key, "released": released}
         return ToolResult(ok=True, output=json.dumps({"ok": True, **result}, ensure_ascii=False))
 
     registry.register(
@@ -642,7 +791,15 @@ def register_immune_tools(registry: ToolRegistry, immune: ImmuneSystem) -> None:
                 "Trigger Kiri's autonomous self-healing reflexes immediately: checkpoint bloated SQLite WALs, "
                 "quarantine broken forged tools, clear expired provider cooldowns, and prune stale temp files."
             ),
-            parameters={"type": "object", "properties": {}},
+            parameters={
+                "type": "object",
+                "properties": {
+                    "release_isolation_key": {
+                        "type": "string",
+                        "description": "Optional arena isolation key/code path to release during healing.",
+                    }
+                },
+            },
             handler=_handle_immune_heal_now,
             tier=ToolTier.SAFE_WRITE,
             worker_allowed=True,
