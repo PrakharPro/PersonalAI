@@ -21,10 +21,6 @@ _PATH_SYM_RE = re.compile(
     rf"(?<![A-Za-z0-9_./\\-])([A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)*\.(?:{_CODE_EXT_PAT})::[A-Za-z_][A-Za-z0-9_.]*(?:\(\))?)",
     re.IGNORECASE,
 )
-_PATH_LINE_RE = re.compile(
-    rf"(?<![A-Za-z0-9_./\\-])([A-Za-z0-9_.-]+(?:[\\/][A-Za-z0-9_.-]+)*\.(?:{_CODE_EXT_PAT})(?:#L\d+(?:-L?\d+)?|:\d+(?:-\d+)?))",
-    re.IGNORECASE,
-)
 _REL_PATH_RE = re.compile(
     rf"(?<![A-Za-z0-9_./\\:-])((?:\.?\.?[\\/])?(?:[A-Za-z0-9_.-]+[\\/])+[A-Za-z0-9_.-]+\.(?:{_CODE_EXT_PAT}))(?![A-Za-z0-9_:])",
     re.IGNORECASE,
@@ -121,7 +117,7 @@ def _augment_inline_citations(text: str) -> str:
     plain = _URL_RE.sub(" ", _INLINE_TICK_RE.sub(" ", masked))
     discovered: list[str] = []
     seen_disc: set[str] = set()
-    for pattern in (_PATH_SYM_RE, _PATH_LINE_RE, _REL_PATH_RE):
+    for pattern in (_PATH_SYM_RE, _REL_PATH_RE):
         for match in pattern.finditer(plain):
             clean = match.group(1).strip().rstrip(".,;:")
             norm = clean.replace("\\", "/")
