@@ -27,6 +27,12 @@ import httpx
 
 from core import rem_recall_surface
 from core.memory_eviction_hook import invalidate_on_recall
+from core.token_optimizer_sibling import (
+    compact_stale_tool_messages,
+    compact_tool_output_for_history,
+    ensure_tool_in_scoped_list,
+    resolve_turn_token_plan,
+)
 from core.cognition import brain_claim_guard, failure_autopsy, rem_claim_guard_synapse, replay_arena
 from core.rag import live_cache_hook, live_recall_hook
 from core.synapses import brain_cognition_recall_synapse, brain_island_synapse
@@ -2405,12 +2411,7 @@ def _assemble_context_ref_blocks(
 
 
 def _compact_tool_output_for_history(content: str, *, max_chars: int = 2400) -> str:
-    raw = str(content or "")
-    if len(raw) <= max_chars:
-        return raw
-    head = raw[: int(max_chars * 0.65)].rstrip()
-    tail = raw[-int(max_chars * 0.25) :].lstrip()
-    return f"{head}\n... [compacted {len(raw) - len(head) - len(tail)} chars for history] ...\n{tail}"
+    return compact_tool_output_for_history(content, max_chars=max_chars)
 
 
 _CONTEXT_CACHE_WORD_RE = re.compile(r"\w+", flags=re.UNICODE)
@@ -5366,48 +5367,13 @@ class HybridBrain:
         max_total_tool_chars: int = 48_000,
         spillover_dir: Path | None = None,
     ) -> int:
-        tool_indices = [i for i, m in enumerate(messages) if i > 0 and str(m.get("role", "")).strip().lower() == "tool"]
-        if len(tool_indices) <= keep_recent_tool_msgs:
-            return 0
-        if sum(len(str(messages[i].get("content") or "")) for i in tool_indices) <= max_total_tool_chars:
-            return 0
-        eff_dir = spillover_dir or (Path(__file__).resolve().parent.parent / "data" / "tool_spillover")
-        safe_tid = re.sub(r"[^A-Za-z0-9_-]+", "_", str(thread_id or "default"))[:32] or "default"
-        compacted = 0
-        for idx in tool_indices[: max(0, len(tool_indices) - keep_recent_tool_msgs)]:
-            raw_content = str(messages[idx].get("content") or "")
-            if len(raw_content) <= 4000:
-                continue
-            tc_id = re.sub(r"[^A-Za-z0-9_-]+", "_", str(messages[idx].get("tool_call_id") or f"m{idx}"))[:40]
-            try:
-                eff_dir.mkdir(parents=True, exist_ok=True)
-                spill_path = eff_dir / f"{safe_tid}_{tc_id}.txt"
-                spill_path.write_text(raw_content, encoding="utf-8")
-                spill_note = f" [Full output ({len(raw_content)} chars) saved to {spill_path}]"
-            except OSError:
-                spill_note = f" [Compacted from {len(raw_content)} chars]"
-            messages[idx] = {
-                **messages[idx],
-                "content": f"{raw_content[:1200].rstrip()}\n... [compacted mid-turn] ...\n{raw_content[-600:].lstrip()}\n{spill_note}",
-            }
-            compacted += 1
-        if compacted > 0:
-            try:
-                now_ts = time.time()
-                spill_files = sorted(
-                    (p for p in eff_dir.glob("*.txt") if p.is_file()),
-                    key=lambda p: p.stat().st_mtime,
-                    reverse=True,
-                )
-                for pos, sp in enumerate(spill_files):
-                    try:
-                        if pos >= 60 or (now_ts - sp.stat().st_mtime) > 86400.0:
-                            sp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-            except OSError:
-                pass
-        return compacted
+        return compact_stale_tool_messages(
+            messages,
+            thread_id=thread_id,
+            keep_recent_tool_msgs=keep_recent_tool_msgs,
+            max_total_tool_chars=max_total_tool_chars,
+            spillover_dir=spillover_dir,
+        )
 
     def _to_ollama_messages(self, messages: list[dict[str, Any]], *, image_b64: str | None) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -6387,9 +6353,8 @@ class HybridBrain:
                         messages.append(tmsg)
                         step_results.append(tmsg)
                         step_trajectory.append({"role": "tool", "tool_call_id": b_id, "content": _compact_tool_output_for_history(result.output)})
-                        if token_optimizer is not None and not is_shade_scoped and spec_b is not None and eff_tools is not None:
-                            if not any((t.get("function") or {}).get("name") == b_name for t in eff_tools if isinstance(t, dict)):
-                                eff_tools = sorted([*eff_tools, spec_b.to_openai_tool()], key=lambda t: str((t.get("function") or {}).get("name") or ""))
+                        if token_optimizer is not None and not is_shade_scoped:
+                            eff_tools = ensure_tool_in_scoped_list(eff_tools, b_name, spec_b)
                     continue
 
                 # Sequential single tool execution (handles malformed JSON, budget, APPROVAL_REQUIRED chaining)
@@ -6573,9 +6538,8 @@ class HybridBrain:
                         )
                         out_content = json.dumps({"ok": True, "pack": pack_arg, "unlocked": unlocked}, ensure_ascii=False)
                     else:
-                        if not is_shade_scoped and spec_exec is not None and eff_tools is not None:
-                            if not any((t.get("function") or {}).get("name") == tool_name for t in eff_tools if isinstance(t, dict)):
-                                eff_tools = sorted([*eff_tools, spec_exec.to_openai_tool()], key=lambda t: str((t.get("function") or {}).get("name") or ""))
+                        if not is_shade_scoped:
+                            eff_tools = ensure_tool_in_scoped_list(eff_tools, tool_name, spec_exec)
                         if hasattr(token_optimizer, "compress_tool_output"):
                             out_content, saved_c = token_optimizer.compress_tool_output(out_content, tool_name=tool_name)
                             chars_compressed_total += saved_c
@@ -7443,54 +7407,33 @@ class HybridBrain:
         opt_tools_total = len(all_openai_tools) if isinstance(all_openai_tools, list) else 0
         opt_tools_sent = opt_tools_total
         opt_routing_meta: dict[str, Any] | None = None
-        if opt_active and not is_worker:
-            try:
-                has_img_att_cls = any(
-                    isinstance(a, Mapping) and (str(a.get("kind") or "").lower() == "image" or str(a.get("mime") or "").lower().startswith("image/"))
-                    for a in (getattr(ctx, "attachments", ()) or ())
-                )
-                gov = getattr(opt_state, "compute_governor", None) if opt_state is not None else None
-                synth_source = getattr(ctx, "synthesis_source_code", None) or getattr(ctx, "source_code", None)
-                synth_entry = getattr(ctx, "synthesis_entry_func", None) or getattr(ctx, "entry_func", None)
-                synth_cases = getattr(ctx, "synthesis_test_cases", None) or getattr(ctx, "test_cases", None)
-                if not synth_source and "```" in user_text:
-                    _py_fence = re.search(r"```(?:python|py)\s*\n(.*?)```", user_text, re.DOTALL | re.IGNORECASE)
-                    if _py_fence:
-                        synth_source = _py_fence.group(1)
-                opt_routing_meta = tok_opt.optimize(
-                    user_text,
-                    has_attachments=bool(image_b64) or has_img_att_cls or bool(getattr(ctx, "attachments", ())),
-                    context_refs=user_supplied_refs,
-                    governor=gov,
-                    source_code=synth_source,
-                    entry_func=synth_entry,
-                    test_cases=synth_cases,
-                )
-                if not model_tier:
-                    eff_model_tier = str(opt_routing_meta.get("effective_tier") or "agent")
-                if allow_tools and registry is not None and not is_shade_scoped:
-                    scoped_tools, _scope_meta = tok_opt.select_scoped_tools(
-                        user_text,
-                        registry,
-                        scope=scope,
-                        needs_tools=bool(opt_routing_meta.get("needs_tools", True)),
-                    )
-                    openai_tools = scoped_tools
-                    opt_tools_sent = len(scoped_tools)
-            except Exception:
-                logger.debug("TokenOptimizer classification skipped", exc_info=True)
-        elif opt_active and is_worker and allow_tools and registry is not None and not is_shade_scoped:
-            try:
-                scoped_tools, _scope_meta = tok_opt.select_scoped_tools(
-                    user_text,
-                    registry,
-                    scope=scope,
-                    needs_tools=True,
-                )
-                openai_tools = scoped_tools
-                opt_tools_sent = len(scoped_tools)
-            except Exception:
-                pass
+        if opt_active:
+            gov = getattr(opt_state, "compute_governor", None) if opt_state is not None else None
+            synth_source = getattr(ctx, "synthesis_source_code", None) or getattr(ctx, "source_code", None)
+            synth_entry = getattr(ctx, "synthesis_entry_func", None) or getattr(ctx, "entry_func", None)
+            synth_cases = getattr(ctx, "synthesis_test_cases", None) or getattr(ctx, "test_cases", None)
+            _plan = resolve_turn_token_plan(
+                tok_opt,
+                user_text=user_text,
+                ctx=ctx,
+                registry=registry,
+                scope=scope,
+                allow_tools=allow_tools,
+                is_worker=is_worker,
+                is_shade_scoped=is_shade_scoped,
+                model_tier=model_tier,
+                image_b64=image_b64,
+                user_supplied_refs=user_supplied_refs,
+                governor=gov,
+                default_tools=openai_tools,
+                source_code=synth_source,
+                entry_func=synth_entry,
+                test_cases=synth_cases,
+            )
+            eff_model_tier = _plan["eff_model_tier"]
+            openai_tools = _plan["openai_tools"]
+            opt_tools_sent = _plan["opt_tools_sent"]
+            opt_routing_meta = _plan["opt_routing_meta"]
         raw_steps = int(max_steps if max_steps is not None else self.config.max_tool_steps)
         raw_calls = int(max_calls if max_calls is not None else self.config.max_tool_calls_per_turn)
         eff_max_steps = -1 if raw_steps < 0 else max(1, raw_steps)

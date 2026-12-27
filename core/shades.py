@@ -277,7 +277,7 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "ouroboros_status", "ouroboros_run_cycle",
     ),
     # Ronova (death)
-    "red_team_arena": ("arena_stress_test", "rsi_inspect", "rsi_read_diff"),
+    "red_team_arena": ("arena_stress_test", "nemesis_dual_oracle", "nemesis_vault", "rsi_inspect", "rsi_read_diff"),
     "immune_healing": ("immune_status", "immune_heal_now", "steward_status", "steward_run_sweep", "steward_act"),
     "sentinel_rollback": ("sentinel_run", "sentinel_history", "checkpoint_manage"),
     "compute_governor": ("governor_status", "governor_configure", "routing_analytics"),
