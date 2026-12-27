@@ -29,6 +29,9 @@ from core.cognition.reasoner_claim_guard import (
 logger = logging.getLogger("desktop_friend.cognition.brain_claim_guard")
 
 _FENCED_SPLIT_RE = re.compile(r"(```[\s\S]*?```)")
+_INLINE_TICK_RE = re.compile(r"`([^`\n]+)`")
+_URL_PREFIX_RE = re.compile(r"^(?:https?|wss?|file|ftp)://", re.IGNORECASE)
+_IDENT_REF_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*(?:\(\))?$")
 _SYMBOL_KINDS: frozenset[str] = frozenset(
     {"path_symbol", "dotted_symbol", "class_member", "context_symbol"}
 )
@@ -58,6 +61,7 @@ class BrainClaimGuardResult:
     elapsed_ms: float
     timed_out: bool
     repo_root: str
+    falsification_probes: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -78,6 +82,7 @@ class BrainClaimGuardResult:
             "elapsed_ms": self.elapsed_ms,
             "timed_out": self.timed_out,
             "repo_root": self.repo_root,
+            "falsification_probes": [dict(item) for item in self.falsification_probes],
         }
 
 
@@ -250,6 +255,89 @@ def _skipped_result(reply: str, reason: str, repo_root: str, topic: str, t0: flo
     )
 
 
+def _extract_unverified_references(
+    non_fenced: str,
+    verified: Sequence[ClaimFinding],
+    falsified: Sequence[ClaimFinding],
+) -> list[str]:
+    """Return inline backtick references not yet accounted for by ``verified`` or ``falsified``."""
+    accounted: set[str] = set()
+    for finding in (*verified, *falsified):
+        raw = str(finding.raw or "").strip()
+        if raw:
+            accounted.add(raw)
+            if raw.endswith("()"):
+                accounted.add(raw[:-2])
+    unverified: list[str] = []
+    seen: set[str] = set()
+    for match in _INLINE_TICK_RE.finditer(non_fenced):
+        tok = match.group(1).strip()
+        if not tok or _URL_PREFIX_RE.match(tok) or tok in seen:
+            continue
+        bare = tok[:-2] if tok.endswith("()") else tok
+        if tok in accounted or bare in accounted:
+            continue
+        seen.add(tok)
+        unverified.append(tok)
+    return unverified
+
+
+def run_falsification_probe(
+    claim: str,
+    reference: str,
+    *,
+    repo_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """Probe a single claim/reference pair against ``repo_root`` and return a verdict."""
+    root = _resolve_root(repo_root, None)
+    claim_text = str(claim or "").strip()
+    ref = str(reference or "").strip().strip("`")
+    probe_draft = f"{claim_text}\n`{ref}`".strip() if ref else claim_text
+    report = verify_draft_claims(probe_draft, repo_root=root)
+    checked_count = report.checked_count
+    verified_count = len(report.verified)
+    falsified_count = len(report.falsified)
+    if report.falsified:
+        first = report.falsified[0]
+        verdict, verified = "falsified", False
+        reason = first.reason or "Reference falsified against repository."
+        falsifiable_rule = f"REJECT unverified ref `{ref or first.raw}`: {reason}"
+    elif report.verified:
+        first = report.verified[0]
+        verdict, verified = "verified", True
+        reason = first.reason or "Reference verified against repository."
+        falsifiable_rule = f"ALLOW verified ref `{ref or first.raw}`"
+    else:
+        clean_ref = ref[:-2] if ref.endswith("()") else ref
+        verdict, verified = "falsified", False
+        reason = "No matching path, module, or AST symbol exists in repo_root."
+        if _IDENT_REF_RE.match(clean_ref):
+            if "." in clean_ref:
+                head = clean_ref.split(".", 1)[0]
+                if not (root / head).is_dir() and not (root / f"{head}.py").is_file():
+                    reason = f"Top-level module/package '{head}' not found in repo_root."
+            elif (root / f"{clean_ref}.py").is_file() or (root / clean_ref / "__init__.py").is_file():
+                verdict, verified = "verified", True
+                reason = f"Module '{clean_ref}' exists in repo_root."
+                checked_count, verified_count, falsified_count = 1, 1, 0
+        if verified:
+            falsifiable_rule = f"ALLOW verified ref `{ref or clean_ref}`"
+        else:
+            falsifiable_rule = f"FLAG unverified ref `{ref or claim_text[:80]}`: {reason}"
+    return {
+        "verdict": verdict,
+        "verified": verified,
+        "claim": claim_text,
+        "reference": ref,
+        "reason": reason,
+        "falsifiable_rule": falsifiable_rule,
+        "checked_count": checked_count,
+        "verified_count": verified_count,
+        "falsified_count": falsified_count,
+        "repo_root": str(root),
+    }
+
+
 def verify_and_annotate_reply(
     reply_text: str,
     *,
@@ -280,7 +368,8 @@ def verify_and_annotate_reply(
     if require_coding_context and not is_coding_reply(text, problem=problem, task_kind=task_kind):
         return _skipped_result(text, "non_coding_reply", root_str, topic, t0)
 
-    chunks = _chunk_non_fenced_text(_extract_non_fenced_text(text), max_chunks=max(1, int(max_chunks)))
+    non_fenced = _extract_non_fenced_text(text)
+    chunks = _chunk_non_fenced_text(non_fenced, max_chunks=max(1, int(max_chunks)))
     verified_findings: list[ClaimFinding] = []
     falsified_findings: list[ClaimFinding] = []
     seen_keys: set[tuple[str, str]] = set()
@@ -303,6 +392,26 @@ def verify_and_annotate_reply(
             timed_out = True
             break
 
+    falsification_probes_list: list[dict[str, Any]] = []
+    if not timed_out:
+        unverified_refs = _extract_unverified_references(
+            non_fenced, verified_findings, falsified_findings
+        )
+        for ref in unverified_refs:
+            probe = run_falsification_probe(topic, ref, repo_root=root)
+            falsification_probes_list.append(probe)
+            if not probe.get("verified"):
+                finding = ClaimFinding(
+                    kind="unverified_claim",
+                    raw=ref,
+                    status="falsified",
+                    reason=str(probe.get("reason") or "Unverified claim falsified by probe."),
+                )
+                if (key := (finding.kind, finding.raw)) not in seen_keys:
+                    seen_keys.add(key)
+                    falsified_findings.append(finding)
+    falsification_probes = tuple(falsification_probes_list)
+
     rows_recorded = 0
     hyp_ids: tuple[str, ...] = ()
     belief_error = ""
@@ -317,8 +426,9 @@ def verify_and_annotate_reply(
             brain=brain,
         )
 
+    probe_failed = any(not bool(p.get("verified")) for p in falsification_probes)
     annotated = _annotate_falsified_reply(text, falsified_findings) if falsified_findings else text
-    passed = not falsified_findings
+    passed = (not falsified_findings) and (not probe_failed)
     mutated = annotated != text
     total_checked = len(verified_findings) + len(falsified_findings)
     if timed_out:
@@ -353,4 +463,5 @@ def verify_and_annotate_reply(
         elapsed_ms=elapsed_ms,
         timed_out=timed_out,
         repo_root=root_str,
+        falsification_probes=falsification_probes,
     )
