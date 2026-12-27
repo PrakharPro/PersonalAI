@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from core.bus import Event, Priority
+from core.cognition import replay_arena
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger(__name__)
@@ -521,6 +522,10 @@ class PromptEvolverEngine:
         alpha: float = 2.0,
         beta: float = 2.0,
         real_trials: int = 0,
+        route_config: dict[str, Any] | None = None,
+        replay_cases: list[Any] | tuple[Any, ...] | None = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
     ) -> tuple[float, float]:
         if callable(judge_fn):
             res = judge_fn(prompt_text, domain, lessons, telemetry)
@@ -530,7 +535,18 @@ class PromptEvolverEngine:
             score = round(float(val), 2)
             return score, round(max(0.0, min(1.0, score / 100.0)), 3)
         prior_fit, _prior_wr = _deterministic_fitness(prompt_text, lessons=lessons, telemetry=telemetry)
-        return _hybrid_bayesian_fitness(prior_fit, alpha=alpha, beta=beta, real_trials=real_trials)
+        arena_report = replay_arena.score_candidate(
+            prompt_text,
+            domain=domain,
+            lessons=lessons,
+            telemetry=telemetry,
+            route_config=route_config,
+            cases=replay_cases,
+            registry=registry,
+            tool_ctx=tool_ctx,
+        )
+        blended_prior = round(0.5 * prior_fit + 0.5 * arena_report.score, 2)
+        return _hybrid_bayesian_fitness(blended_prior, alpha=alpha, beta=beta, real_trials=real_trials)
 
     def record_turn_outcome(
         self,
@@ -636,6 +652,11 @@ class PromptEvolverEngine:
         bus: Any = None,
         require_empirical_signal: bool = False,
         min_real_trials: int = 3,
+        replay_cases: list[Any] | tuple[Any, ...] | None = None,
+        route_config: dict[str, Any] | None = None,
+        enforce_replay_gate: bool | None = None,
+        registry: ToolRegistry | None = None,
+        tool_ctx: ToolContext | None = None,
     ) -> dict[str, Any]:
         dom = _normalize_domain(domain)
         if self._conn is None:
@@ -673,6 +694,10 @@ class PromptEvolverEngine:
             alpha=float(champion.get("alpha", 2.0)),
             beta=float(champion.get("beta", 2.0)),
             real_trials=int(champion.get("real_trials", 0)),
+            route_config=route_config,
+            replay_cases=replay_cases,
+            registry=registry,
+            tool_ctx=tool_ctx,
         )
 
         challengers = await self._generate_challengers(
@@ -691,6 +716,10 @@ class PromptEvolverEngine:
                 lessons=lessons,
                 telemetry=telemetry,
                 judge_fn=judge_fn,
+                route_config=route_config,
+                replay_cases=replay_cases,
+                registry=registry,
+                tool_ctx=tool_ctx,
             )
             scored_challengers.append(
                 {
@@ -705,6 +734,31 @@ class PromptEvolverEngine:
         best = max(scored_challengers, key=lambda c: c["fitness_score"]) if scored_challengers else None
         promoted = bool(best is not None and best["fitness_score"] > champ_score)
         delta_score = round((best["fitness_score"] - champ_score) if best is not None else 0.0, 2)
+        replay_verdict = (
+            replay_arena.compare_candidates(
+                champion["prompt_text"],
+                best["prompt_text"],
+                domain=dom,
+                lessons=lessons,
+                telemetry=telemetry,
+                baseline_route=route_config,
+                candidate_route=route_config,
+                cases=replay_cases,
+                registry=registry,
+                tool_ctx=tool_ctx,
+            )
+            if best is not None
+            else None
+        )
+        eff_enforce_replay = (
+            (judge_fn is None or replay_cases is not None)
+            if enforce_replay_gate is None
+            else bool(enforce_replay_gate)
+        )
+        replay_rejected = False
+        if eff_enforce_replay and promoted and replay_verdict is not None and not replay_verdict.accepted:
+            promoted = False
+            replay_rejected = True
 
         now = time.time()
         champion_after_id = champion["id"]
@@ -753,7 +807,9 @@ class PromptEvolverEngine:
                 new_genome = self._row_to_genome(row) if row is not None else None
 
             summary = (
-                f"Promoted Gen-{next_gen} for {dom} ({champ_score:.1f} -> {best['fitness_score']:.1f}, +{delta_score:.1f})"
+                f"Rejected Gen-{next_gen} for {dom} by replay arena ({replay_verdict.reason}, replay_delta={replay_verdict.score_delta:+.2f})"
+                if replay_rejected and replay_verdict is not None
+                else f"Promoted Gen-{next_gen} for {dom} ({champ_score:.1f} -> {best['fitness_score']:.1f}, +{delta_score:.1f})"
                 if promoted and best is not None
                 else f"Retained Gen-{champion['generation']} champion for {dom} (best challenger {best['fitness_score']:.1f} <= {champ_score:.1f})"
                 if best is not None
@@ -782,6 +838,7 @@ class PromptEvolverEngine:
             "best_challenger": new_genome,
             "challengers_evaluated": len(scored_challengers),
             "lessons_used": len(lessons),
+            "replay_arena": replay_verdict.to_dict() if replay_verdict is not None else None,
             "summary": summary,
         }
 
