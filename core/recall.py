@@ -646,6 +646,9 @@ class TemporalRecallEngine:
             report_out=falsification_report,
         )
         self._last_claim_falsification_report = falsification_report
+        if verified and self._last_dev_log_ingest_report:
+            tailer_meta = dict(self._last_dev_log_ingest_report)
+            verified = [{**item, "dev_log_tailer": tailer_meta} for item in verified]
         return verified
 
     def search(

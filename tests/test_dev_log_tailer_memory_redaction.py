@@ -68,6 +68,9 @@ def test_recall_ingests_workspace_dev_log_and_persists_once(tmp_path: Path) -> N
         assert report["ok"] is True
         assert report["ingested_count"] == 1
         assert report["memory_writes"] == 1
+        assert hits[0]["dev_log_tailer"]["ok"] is True
+        assert hits[0]["dev_log_tailer"]["ingested_count"] == 1
+        assert hits[0]["dev_log_tailer"]["memory_writes"] == 1
 
         mem_hits = store.search_memories("connection timeout")
         assert len(mem_hits) >= 1
@@ -79,6 +82,8 @@ def test_recall_ingests_workspace_dev_log_and_persists_once(tmp_path: Path) -> N
         report_again = engine._last_dev_log_ingest_report
         assert report_again["ingested_count"] == 0
         assert report_again["memory_writes"] == 0
+        assert hits_again[0]["dev_log_tailer"]["ingested_count"] == 0
+        assert hits_again[0]["dev_log_tailer"]["memory_writes"] == 0
     finally:
         engine.close()
         store.close()
@@ -180,6 +185,9 @@ def test_secret_redaction_strips_keys_tokens_env_passwords_and_pem(tmp_path: Pat
             assert secret not in combined_recall_db, f"Leaked secret in recall_snapshots DB: {secret}"
             assert secret not in combined_mem_db, f"Leaked secret in memories DB: {secret}"
 
+        assert results
+        assert results[0]["dev_log_tailer"]["ok"] is True
+        assert results[0]["dev_log_tailer"] == engine._last_dev_log_ingest_report
         assert "[REDACTED:" in combined_returned
         assert "[REDACTED:" in combined_mem_db
     finally:
