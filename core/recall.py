@@ -16,6 +16,7 @@ from typing import Any, Iterator
 
 from core.cognition import rem_consolidation_recall_hook, rem_failure_consolidation_synapse
 from core.synapses import memory_store_sibling
+from core.synapses.dev_log_tailer_recall_synapse import register_dev_log_tailer_recall_hook
 from core.synapses.temporal_recall_sibling import (
     TemporalRecallSibling,
     extract_domain as _extract_domain,
@@ -408,6 +409,7 @@ class TemporalRecallEngine:
     def attach_bus(self, bus: Any) -> None:
         """Subscribe to desktop window & active browser tab sense events to auto-populate recall."""
         self._sibling.attach_bus(bus)
+        register_dev_log_tailer_recall_hook(self, bus=bus)
 
     def _fetch_candidates(
         self,
@@ -721,6 +723,7 @@ def register_recall_tools(registry: ToolRegistry, engine: TemporalRecallEngine) 
         raise ValueError("registry must not be None.")
     if engine is None:
         raise ValueError("engine must not be None.")
+    register_dev_log_tailer_recall_hook(engine)
 
     def _err(msg: str, *, summary: str = "invalid argument") -> ToolResult:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": msg}, ensure_ascii=False), summary=summary)
