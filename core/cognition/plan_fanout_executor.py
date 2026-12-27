@@ -70,10 +70,38 @@ def partition_dependency_waves(
     *,
     completed_ids: AbstractSet[str] | None = None,
     allow_unknown_deps: bool = False,
+    respect_window_state: bool = False,
+    window_snapshot: Any = None,
+    register_window_hook: bool = False,
 ) -> list[list[Any]]:
     """Partition ``steps`` into ordered topological waves preserving input order within each wave."""
+    synapse = None
+    if register_window_hook:
+        from core.synapses import win32_window_plan_fanout_synapse
+
+        synapse = win32_window_plan_fanout_synapse.register_snapshot_hook()
+    elif respect_window_state or window_snapshot is not None:
+        from core.synapses import win32_window_plan_fanout_synapse
+
+        synapse = win32_window_plan_fanout_synapse.get_active_synapse()
+
     if not steps:
         return []
+
+    if respect_window_state or window_snapshot is not None:
+        if synapse is not None:
+            steps = synapse.filter_steps_for_current_window(steps, snapshot=window_snapshot)
+        else:
+            from core.synapses import win32_window_plan_fanout_synapse
+            from plugins.senses.win32_window import evaluate_fullscreen_state, get_last_snapshot
+
+            snap = window_snapshot if window_snapshot is not None else get_last_snapshot()
+            if snap is not None:
+                steps = win32_window_plan_fanout_synapse.filter_steps_for_window_state(
+                    steps, snap, evaluate_fullscreen_state(snap)
+                )
+        if not steps:
+            return []
 
     metas: list[tuple[str, str, tuple[str, ...]]] = []
     known_ids: set[str] = set()
