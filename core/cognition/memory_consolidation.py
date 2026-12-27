@@ -250,6 +250,49 @@ def _extract_unique_signals(leader_text: str, other_texts: Sequence[str]) -> lis
     return signals
 
 
+def consolidate_failure_autopsy_to_rem(
+    *,
+    autopsy_rules: Sequence[Mapping[str, Any] | Any] | None = None,
+    autopsy_engine: Any = None,
+    memory_store: Any = None,
+    query: str = "",
+    recall_results: Sequence[Mapping[str, Any]] | None = None,
+    min_occurrences: int = 2,
+    now: datetime | None = None,
+    half_life_hours: float = DEFAULT_REM_HALF_LIFE_HOURS,
+    max_persisted: int = 5,
+    max_surfaced: int = 3,
+) -> dict[str, Any]:
+    """Consolidate eligible FailureAutopsyEngine avoidance rules into REM episodic open-loops."""
+    from core.cognition import rem_failure_consolidation_synapse
+
+    result = rem_failure_consolidation_synapse.persist_avoidance_to_episodic(
+        query=query,
+        recall_results=recall_results,
+        rules=autopsy_rules,
+        autopsy_engine=autopsy_engine,
+        memory_store=memory_store,
+        min_occurrences=min_occurrences,
+        now=now,
+        max_persisted=max_persisted,
+        max_surfaced=max_surfaced,
+    )
+    if not result.get("markers") and autopsy_rules:
+        eff_min_occ = max(1, int(min_occurrences))
+        built: list[dict[str, Any]] = []
+        for rule in autopsy_rules:
+            occ = max(1, int((rule.get("occurrences") if isinstance(rule, Mapping) else getattr(rule, "occurrences", 1)) or 1))
+            verified = bool(rule.get("verified") if isinstance(rule, Mapping) else getattr(rule, "verified", False))
+            if occ >= eff_min_occ or verified:
+                built.append(
+                    rem_failure_consolidation_synapse.build_avoidance_rem_marker(
+                        rule, now=now, half_life_hours=half_life_hours,
+                    )
+                )
+        result["markers"] = built
+    return result
+
+
 def consolidate_and_supersede(
     records: Sequence[Mapping[str, Any]],
     *,
@@ -260,9 +303,14 @@ def consolidate_and_supersede(
     belief_graph: Any = None,
     belief_db_path: Path | str | None = None,
     belief_topic: str = "",
+    autopsy_rules: Sequence[Mapping[str, Any] | Any] | None = None,
+    autopsy_engine: Any = None,
+    memory_store: Any = None,
+    autopsy_query: str = "",
+    autopsy_min_occurrences: int = 2,
 ) -> dict[str, Any]:
     """Cluster duplicate episodes into causal tuples and supersede stale/conflicting facts."""
-    return rem_consolidation_sibling.consolidate_and_supersede(
+    res = rem_consolidation_sibling.consolidate_and_supersede(
         records,
         workspace_root=workspace_root,
         similarity_threshold=similarity_threshold,
@@ -272,6 +320,24 @@ def consolidate_and_supersede(
         belief_db_path=belief_db_path,
         belief_topic=belief_topic,
     )
+    if autopsy_rules is not None or autopsy_engine is not None:
+        rem_failure = consolidate_failure_autopsy_to_rem(
+            autopsy_rules=autopsy_rules,
+            autopsy_engine=autopsy_engine,
+            memory_store=memory_store,
+            query=autopsy_query,
+            recall_results=res.get("active"),
+            min_occurrences=autopsy_min_occurrences,
+            now=now,
+        )
+        res["failure_autopsy_rem"] = rem_failure
+        res["avoidance_rem_markers"] = list(rem_failure.get("markers") or ())
+        res["avoidance_surfaced"] = list(rem_failure.get("surfaced_rules") or ())
+        stats = dict(res.get("stats") or {})
+        stats["avoidance_markers_count"] = len(res["avoidance_rem_markers"])
+        stats["avoidance_persisted_count"] = int(rem_failure.get("persisted_count") or 0)
+        res["stats"] = stats
+    return res
 
 
 def supersede_stale_claims(
@@ -283,6 +349,11 @@ def supersede_stale_claims(
     belief_graph: Any = None,
     belief_db_path: Path | str | None = None,
     belief_topic: str = "",
+    autopsy_rules: Sequence[Mapping[str, Any] | Any] | None = None,
+    autopsy_engine: Any = None,
+    memory_store: Any = None,
+    autopsy_query: str = "",
+    autopsy_min_occurrences: int = 2,
 ) -> dict[str, Any]:
     """Run REM stale-claim and contradiction superseding, returning active/superseded sets."""
     res = consolidate_and_supersede(
@@ -294,6 +365,11 @@ def supersede_stale_claims(
         belief_graph=belief_graph,
         belief_db_path=belief_db_path,
         belief_topic=belief_topic,
+        autopsy_rules=autopsy_rules,
+        autopsy_engine=autopsy_engine,
+        memory_store=memory_store,
+        autopsy_query=autopsy_query,
+        autopsy_min_occurrences=autopsy_min_occurrences,
     )
     superseded = list(res.get("superseded") or ())
     return {
