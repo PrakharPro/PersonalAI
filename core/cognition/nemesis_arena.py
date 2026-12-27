@@ -1,9 +1,4 @@
-"""Nemesis Arena: Dual-Oracle admission gate, failure-log exam miner, and permanent ratchet vault.
-
-Supports Tier-8 adversarial self-play by rejecting tautological, impossible, slow,
-or external-I/O exams, mining secret-redacted runtime failures into deterministic
-regression exams, and monotonically advancing a persistent ratchet cursor.
-"""
+"""Nemesis Arena: Dual-Oracle admission gate, failure-log exam miner, and permanent ratchet vault."""
 
 from __future__ import annotations
 
@@ -33,7 +28,6 @@ _EXCEPTION_RE = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*(?:Error|Exception|Interru
 _WHITESPACE_RE = re.compile(r"\s+")
 _LINE_NUM_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
 _MEM_ADDR_RE = re.compile(r"0x[0-9a-fA-F]+")
-
 _CATEGORY_MAP: tuple[tuple[tuple[str, ...], str, str], ...] = (
     (("KeyError", "LookupError"), "missing_key", "medium"),
     (("TypeError", "ValueError"), "type_mismatch", "medium"),
@@ -50,8 +44,9 @@ def redact_nemesis_text(text: str) -> str:
     raw = "" if text is None else str(text)
     if not raw:
         return raw
-    cleaned = arena_local_redact_sense.strip_secrets(raw)
-    return _SHORT_PROVIDER_KEY_RE.sub(arena_local_redact_sense.REDACTED_API_KEY, cleaned)
+    return _SHORT_PROVIDER_KEY_RE.sub(
+        arena_local_redact_sense.REDACTED_API_KEY, arena_local_redact_sense.strip_secrets(raw)
+    )
 
 
 def redact_nemesis_payload(value: Any) -> Any:
@@ -78,20 +73,16 @@ def _detect_external_io_ast(code_snippet: str) -> list[str]:
     findings: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                if (root_mod := alias.name.split(".", 1)[0]) in _EXTERNAL_IO_MODULES:
-                    findings.add(root_mod)
+            findings.update(m for a in node.names if (m := a.name.split(".", 1)[0]) in _EXTERNAL_IO_MODULES)
         elif isinstance(node, ast.ImportFrom) and node.module:
-            if (root_mod := node.module.split(".", 1)[0]) in _EXTERNAL_IO_MODULES:
-                findings.add(root_mod)
-        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
-            if node.value.id in _EXTERNAL_IO_MODULES:
-                findings.add(node.value.id)
+            if (m := node.module.split(".", 1)[0]) in _EXTERNAL_IO_MODULES:
+                findings.add(m)
+        elif isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name) and node.value.id in _EXTERNAL_IO_MODULES:
+            findings.add(node.value.id)
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "__import__" and node.args:
             arg0 = node.args[0]
-            if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str):
-                if (root_mod := arg0.value.split(".", 1)[0]) in _EXTERNAL_IO_MODULES:
-                    findings.add(root_mod)
+            if isinstance(arg0, ast.Constant) and isinstance(arg0.value, str) and (m := arg0.value.split(".", 1)[0]) in _EXTERNAL_IO_MODULES:
+                findings.add(m)
     return sorted(findings)
 
 
@@ -120,7 +111,6 @@ def evaluate_dual_oracle_exam(
 
     ast_io_hits = _detect_external_io_ast(code_snippet)
     effective_external_io = bool(has_external_io) or bool(ast_io_hits)
-
     reasons: list[str] = []
     if oracle_ok and baseline_ok:
         reasons.append("tautological")
@@ -159,9 +149,8 @@ def _classify_error(error_type: str) -> tuple[str, str]:
 
 
 def _build_probe_template(error_type: str, target_file: str, category: str) -> str:
-    target = target_file or "<module>"
     return (
-        f"# Regression probe for {error_type} ({category}) in {target}\n"
+        f"# Regression probe for {error_type} ({category}) in {target_file or '<module>'}\n"
         f"def verify_no_{category}(runner):\n"
         f"    try:\n"
         f"        result = runner()\n"
@@ -172,9 +161,7 @@ def _build_probe_template(error_type: str, target_file: str, category: str) -> s
 
 
 def mine_failure_into_exam(
-    failure_record: Mapping[str, Any] | str,
-    *,
-    default_source: str = "runtime_failure",
+    failure_record: Mapping[str, Any] | str, *, default_source: str = "runtime_failure"
 ) -> dict[str, Any]:
     """Mine a runtime failure record into a deterministic, secret-redacted Nemesis exam."""
     if isinstance(failure_record, Mapping):
@@ -187,28 +174,22 @@ def mine_failure_into_exam(
     else:
         raw_error = redact_nemesis_text(str(failure_record or "")).strip()
         raw_tb, target_file, context = "", "", ""
-        source = str(default_source or "runtime_failure").strip() or "runtime_failure"
+        source = str(default_source or "runtime_failure").strip() or default_source
 
     combined = raw_error or raw_tb or "RuntimeError: unspecified failure"
     match = _EXCEPTION_RE.search(combined)
     error_type = match.group(1) if match else "RuntimeError"
     category, severity = _classify_error(error_type)
-
     norm_err = _WHITESPACE_RE.sub(" ", _LINE_NUM_RE.sub("line N", _MEM_ADDR_RE.sub("0xADDR", raw_error or combined))).strip().lower()
-    sig = f"{source.lower()}|{target_file.lower()}|{error_type.lower()}|{norm_err[:240]}"
-    exam_id = f"nx_{hashlib.sha256(sig.encode('utf-8')).hexdigest()[:12]}"
-
+    exam_id = f"nx_{hashlib.sha256(f'{source.lower()}|{target_file.lower()}|{error_type.lower()}|{norm_err[:240]}'.encode('utf-8')).hexdigest()[:12]}"
     short_target = target_file or source
-    problem_statement = redact_nemesis_text(
-        f"Observed {error_type} ({category}) from {source} targeting {short_target}: {combined[:280]}"
-    )
+    problem_statement = f"Observed {error_type} ({category}) from {source} targeting {short_target}: {combined[:280]}"
     if context:
-        problem_statement = redact_nemesis_text(f"{problem_statement} | Context: {context[:160]}")
-
+        problem_statement = f"{problem_statement} | Context: {context[:160]}"
     return redact_nemesis_payload({
         "exam_id": exam_id,
         "title": redact_nemesis_text(f"Prevent {error_type} in {short_target}"),
-        "problem_statement": problem_statement,
+        "problem_statement": redact_nemesis_text(problem_statement),
         "source": redact_nemesis_text(source),
         "target_file": redact_nemesis_text(target_file),
         "error_type": error_type,
@@ -252,20 +233,16 @@ class NemesisVault:
             self._frontier_cursor = max(0, int(raw.get("frontier_cursor", 0)))
         except (TypeError, ValueError):
             self._frontier_cursor = 0
-        raw_exams = raw.get("exams")
-        if isinstance(raw_exams, Mapping):
-            self._exams = {str(k): dict(v) for k, v in raw_exams.items() if isinstance(v, Mapping)}
+        if isinstance(raw.get("exams"), Mapping):
+            self._exams = {str(k): dict(v) for k, v in raw["exams"].items() if isinstance(v, Mapping)}
         raw_log = raw.get("ratchet_log")
         if isinstance(raw_log, Sequence) and not isinstance(raw_log, (str, bytes)):
             self._ratchet_log = [dict(item) for item in raw_log if isinstance(item, Mapping)]
 
     def _persist(self) -> None:
         _write_json_atomic(self._vault_path, redact_nemesis_payload({
-            "version": 1,
-            "frontier_cursor": self._frontier_cursor,
-            "exams": self._exams,
-            "ratchet_log": self._ratchet_log[-200:],
-            "updated_at": time.time(),
+            "version": 1, "frontier_cursor": self._frontier_cursor,
+            "exams": self._exams, "ratchet_log": self._ratchet_log[-200:], "updated_at": time.time(),
         }))
 
     def admit_exam(self, exam: Mapping[str, Any], *, gate_result: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -273,20 +250,17 @@ class NemesisVault:
         if gate_result is not None and not bool(gate_result.get("admitted")):
             raise ValueError(f"Cannot admit exam rejected by Dual-Oracle gate: {gate_result.get('reason') or 'rejected'}")
         safe_exam = redact_nemesis_payload(dict(exam))
-        exam_id = str(safe_exam.get("exam_id") or "").strip()
-        if not exam_id:
-            basis = json.dumps(safe_exam, sort_keys=True, ensure_ascii=False)
-            exam_id = f"nx_{hashlib.sha256(basis.encode('utf-8')).hexdigest()[:12]}"
+        exam_id = str(safe_exam.get("exam_id") or "").strip() or (
+            f"nx_{hashlib.sha256(json.dumps(safe_exam, sort_keys=True, ensure_ascii=False).encode('utf-8')).hexdigest()[:12]}"
+        )
         existing = self._exams.get(exam_id)
         if existing is not None and existing.get("status") == "conquered":
             return dict(existing)
         record = dict(safe_exam)
         record.update({
-            "exam_id": exam_id,
-            "status": "active",
+            "exam_id": exam_id, "status": "active",
             "admitted_at": float(existing.get("admitted_at", time.time())) if existing else time.time(),
-            "conquered_at": None,
-            "solver_run_id": None,
+            "conquered_at": None, "solver_run_id": None,
         })
         if gate_result is not None:
             record["gate_result"] = redact_nemesis_payload(dict(gate_result))
@@ -303,17 +277,12 @@ class NemesisVault:
         if record.get("status") == "conquered":
             return dict(record)
         now = time.time()
-        record["status"] = "conquered"
-        record["conquered_at"] = now
-        record["solver_run_id"] = solver_run_id
+        record.update({"status": "conquered", "conquered_at": now, "solver_run_id": solver_run_id})
         if evidence:
             record["evidence"] = redact_nemesis_text(str(evidence)[:500])
         self._frontier_cursor += 1
         self._ratchet_log.append(redact_nemesis_payload({
-            "exam_id": eid,
-            "cursor": self._frontier_cursor,
-            "solver_run_id": solver_run_id,
-            "conquered_at": now,
+            "exam_id": eid, "cursor": self._frontier_cursor, "solver_run_id": solver_run_id, "conquered_at": now,
         }))
         self._persist()
         return dict(record)
@@ -346,10 +315,8 @@ class NemesisVault:
         active = self.list_exams(status="active")
         conquered = self.list_exams(status="conquered")
         return {
-            "frontier_cursor": self._frontier_cursor,
-            "total_exams": len(self._exams),
-            "active_count": len(active),
-            "conquered_count": len(conquered),
+            "frontier_cursor": self._frontier_cursor, "total_exams": len(self._exams),
+            "active_count": len(active), "conquered_count": len(conquered),
             "active_frontier_exam": self.active_frontier_exam(),
             "recent_ratchets": [dict(entry) for entry in self._ratchet_log[-10:]],
         }

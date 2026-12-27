@@ -200,6 +200,13 @@ def test_celestia_arena_registers_nemesis_tools(tmp_path: Path) -> None:
     assert status_payload["conquered_count"] == 1
     assert status_payload["active_count"] == 1
 
+    l8_res = asyncio.run(registry.execute("nemesis_vault", {"action": "verify_l8"}, ctx))
+    assert l8_res.ok
+    l8_payload = json.loads(l8_res.output)
+    assert l8_payload["gate_passed"]["l8_dual_oracle_admission_gate"] is True
+    assert l8_payload["gate_passed"]["l8_real_failure_log_to_exam_miner"] is True
+    assert l8_payload["gate_passed"]["l8_permanent_ratchet_regression_vault"] is True
+
 
 def test_darwin_l8_nemesis_exams_and_loc_budget() -> None:
     module_path = PROJECT_ROOT / "core" / "cognition" / "nemesis_arena.py"

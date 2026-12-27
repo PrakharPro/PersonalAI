@@ -989,6 +989,17 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
             except KeyError as exc:
                 return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="unknown exam_id")
             return ToolResult(ok=True, output=json.dumps({"ok": True, "exam": rec, "frontier_cursor": vault.frontier_cursor()}, ensure_ascii=False), summary=f"ratcheted {eid}")
+        if action == "verify_l8":
+            from core.rsi.athena.darwin_l8_nemesis import run_darwin_l8_nemesis
+
+            report = run_darwin_l8_nemesis(PROJECT_ROOT)
+            by_id = {c["id"]: bool(c.get("passed")) for c in report.get("challenges", [])}
+            ok_gate = bool(by_id.get("l8_dual_oracle_admission_gate"))
+            return ToolResult(
+                ok=ok_gate,
+                output=json.dumps({"ok": ok_gate, "gate_passed": by_id, "l8_report": report}, ensure_ascii=False),
+                summary=f"nemesis L8 {report.get('passed_count', 0)}/{report.get('total_challenges', 0)}",
+            )
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": f"Unknown action: {action}"}), summary="invalid action")
 
     registry.register(
@@ -1024,7 +1035,7 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
             parameters={
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["status", "mine", "admit", "ratchet"]},
+                    "action": {"type": "string", "enum": ["status", "mine", "admit", "ratchet", "verify_l8"]},
                     "failure_record": {},
                     "source": {"type": "string"},
                     "exam": {"type": "object"},
