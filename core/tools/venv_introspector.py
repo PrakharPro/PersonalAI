@@ -219,6 +219,20 @@ def extract_ast_api(source_path: Path, *, symbol: str = "", include_private: boo
     return {"module_doc": _trunc_doc(ast.get_docstring(tree), max_doc_chars), "symbols": symbols[:limit], "truncated": len(symbols) > limit}
 
 
+def resolve_package_source(site_packages: Path, package: str) -> tuple[Path | None, bool, dict[str, Any] | None]:
+    """Resolve a distribution or dotted module name to its source file and dist-info metadata."""
+    pkg = str(package or "").strip()
+    dists = _iter_dist_metadata(site_packages)
+    top_seg = pkg.split(".", 1)[0]
+    norms = (normalize_dist_name(pkg), normalize_dist_name(top_seg))
+    dist_meta = next((m for m in dists if m["normalized_name"] in norms), None) or next(
+        (m for m in dists if any(t.lower() == top_seg.lower() for t in m["top_level"])),
+        None,
+    )
+    source_path, ext_only = _resolve_module_source(site_packages, pkg, dist_meta)
+    return source_path, ext_only, dist_meta
+
+
 def introspect_venv(*, package: str = "", symbol: str = "", mode: str = "auto", venv_path: str | Path | None = None, include_private: bool = False, limit: int = 80, max_doc_chars: int = 400) -> dict[str, Any]:
     site_packages = find_site_packages(venv_path)
     if site_packages is None:
@@ -227,12 +241,9 @@ def introspect_venv(*, package: str = "", symbol: str = "", mode: str = "auto", 
     if eff_mode == "list" or (eff_mode == "auto" and not pkg):
         pkgs = list_installed_packages(site_packages, query=pkg, limit=limit)
         return {"ok": True, "mode": "list", "site_packages": str(site_packages), "count": len(pkgs), "packages": pkgs}
-    dists = _iter_dist_metadata(site_packages)
-    top_seg = pkg.split(".", 1)[0]
-    norms = (normalize_dist_name(pkg), normalize_dist_name(top_seg))
-    dist_meta = next((m for m in dists if m["normalized_name"] in norms), None) or next((m for m in dists if any(t.lower() == top_seg.lower() for t in m["top_level"])), None)
-    source_path, ext_only = _resolve_module_source(site_packages, pkg, dist_meta)
+    source_path, ext_only, dist_meta = resolve_package_source(site_packages, pkg)
     if source_path is None:
+        dists = _iter_dist_metadata(site_packages)
         if ext_only or dist_meta is not None:
             return {"ok": True, "mode": "inspect", "found": True, "package": pkg, "site_packages": str(site_packages), "extension_only": True, "metadata": dist_meta, "symbols": []}
         pool = list(dict.fromkeys([m["name"] for m in dists] + [t for m in dists for t in m["top_level"]]))
