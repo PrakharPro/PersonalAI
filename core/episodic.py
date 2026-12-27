@@ -350,6 +350,8 @@ class EpisodicEngine:
         now_dt_provider: Callable[[], datetime] = datetime.now,
         wall_clock: Callable[[], float] = time.time,
         now_utc_provider: Callable[[], datetime] | None = None,
+        voice_engine: Any = None,
+        voice_deadline_callback: Callable[[str, Any], Any] | None = None,
     ) -> None:
         self.config: EpisodicConfig = (
             config if isinstance(config, EpisodicConfig) else EpisodicConfig.from_mapping(config)
@@ -357,6 +359,12 @@ class EpisodicEngine:
         self._now_dt_provider = now_dt_provider
         self._wall_clock = wall_clock
         self._now_utc_provider = now_utc_provider
+        self._voice_engine: Any = None
+        self._voice_deadline_callback: Callable[[str, Any], Any] | None = None
+        self.attach_voice_deadline_synapse(
+            voice_engine=voice_engine,
+            callback=voice_deadline_callback,
+        )
 
         self._tracker_date: str = self._today_str()
         self._active_seconds_today: float = 0.0
@@ -371,6 +379,57 @@ class EpisodicEngine:
 
         self._digest_lock = asyncio.Lock()
         self._callback_lock = asyncio.Lock()
+
+    def attach_voice_deadline_synapse(
+        self,
+        *,
+        voice_engine: Any = None,
+        callback: Callable[[str, Any], Any] | None = None,
+        nudge_text_callback: Callable[[str], None] | None = None,
+    ) -> None:
+        """Attach a VoiceEngine and/or callbacks invoked when open loops stall near deadline."""
+        if voice_engine is not None:
+            self._voice_engine = voice_engine
+        if callback is not None:
+            self._voice_deadline_callback = callback
+        if (
+            self._voice_engine is not None
+            and nudge_text_callback is not None
+            and hasattr(self._voice_engine, "set_deadline_nudge_callback")
+        ):
+            self._voice_engine.set_deadline_nudge_callback(nudge_text_callback)
+
+    def check_open_loop_deadlines_for_voice(
+        self,
+        memory: MemoryStore,
+        *,
+        state: CompanionState | None = None,
+        now_wall: float | None = None,
+        voice_engine: Any = None,
+        voice_callback: Callable[[str, Any], Any] | None = None,
+        mark_surfaced: bool = True,
+    ) -> dict[str, Any]:
+        """Delegate stalled open-loop deadline checks to core.synapses.episodic_voice_synapse."""
+        if not self.config.enabled or memory is None:
+            return {"triggered": False, "reason": "disabled", "loop_id": None}
+        if bool(state and getattr(state, "privacy_mode", False)):
+            return {"triggered": False, "reason": "privacy_mode", "loop_id": None}
+        eff_engine = voice_engine if voice_engine is not None else self._voice_engine
+        eff_cb = voice_callback if voice_callback is not None else self._voice_deadline_callback
+        if eff_engine is None and eff_cb is None:
+            return {"triggered": False, "reason": "no_voice_target", "loop_id": None}
+        from core.synapses.episodic_voice_synapse import trigger_deadline_voice_callback
+
+        eff_now = float(self._wall_clock() if now_wall is None else now_wall)
+        return trigger_deadline_voice_callback(
+            memory,
+            voice_engine=eff_engine,
+            voice_callback=eff_cb,
+            now_wall=eff_now,
+            cooldown_s=self.config.open_loop_cooldown_s,
+            grounded_locked=_is_grounded_locked(state),
+            mark_surfaced=mark_surfaced,
+        )
 
     def _today_str(self) -> str:
         return self._now_dt_provider().strftime("%Y-%m-%d")
@@ -963,6 +1022,16 @@ class EpisodicEngine:
                         prune_stats = memory.prune_minor_unresolved_tensions(threshold=0.25)
                     except Exception:
                         logger.debug("NREM tension pruning failed", exc_info=True)
+                voice_nudge_info: dict[str, Any] | None = None
+                if self._voice_engine is not None or self._voice_deadline_callback is not None:
+                    try:
+                        voice_nudge_info = self.check_open_loop_deadlines_for_voice(
+                            memory,
+                            state=state,
+                            now_wall=now_wall,
+                        )
+                    except Exception:
+                        logger.debug("Episodic voice deadline synapse failed", exc_info=True)
                 expired_loops = expire_stale_open_loops(memory, now=now_wall)
 
                 aff_eng, _attached = self._resolve_affect_engine(memory, state)
@@ -973,6 +1042,8 @@ class EpisodicEngine:
                     "t3_updated": False,
                     "downscaled": False,
                 }
+                if voice_nudge_info is not None:
+                    nrem_info["voice_deadline_nudge"] = voice_nudge_info
 
                 nrem_already_done = (
                     self._last_nrem_date == today_str
@@ -1731,6 +1802,17 @@ class EpisodicEngine:
                 else:
                     text = f"Morning. Left off on {short_topic}—still tackling that today, or shelving it for later?"
                 pose = "grounded" if grounded_locked else "chill"
+
+            if not privacy_active and (self._voice_engine is not None or self._voice_deadline_callback is not None):
+                try:
+                    self.check_open_loop_deadlines_for_voice(
+                        memory,
+                        state=state,
+                        now_wall=now_wall,
+                        mark_surfaced=False,
+                    )
+                except Exception:
+                    logger.debug("Open-loop voice deadline dispatch failed", exc_info=True)
 
             def _mark_surfaced() -> dict[str, Any]:
                 updated = surface_open_loop(

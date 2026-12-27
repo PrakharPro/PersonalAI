@@ -99,6 +99,27 @@ _VOICE_MACRO_PATTERNS: Final[tuple[tuple[str, re.Pattern[str]], ...]] = (
         "cancel_turn",
         re.compile(r"^(?:hey\s+kiri[,\s]+|kiri[,\s]+)?(?:cancel|cancel\s+that|abort|stop\s+generating)\.?$", flags=re.IGNORECASE),
     ),
+    (
+        "check_open_loops",
+        re.compile(
+            r"^(?:hey\s+kiri[,\s]+|kiri[,\s]+)?(?:check\s+(?:my\s+)?(?:open\s+loops|deadlines)|deadline\s+reminder|remind\s+me\s+of\s+(?:my\s+)?open\s+loops)\.?$",
+            flags=re.IGNORECASE,
+        ),
+    ),
+    (
+        "resolve_open_loop",
+        re.compile(
+            r"^(?:hey\s+kiri[,\s]+|kiri[,\s]+)?(?:resolve\s+(?:the\s+)?open\s+loop|close\s+(?:the\s+)?open\s+loop|mark\s+loop\s+done|done\s+with\s+that\s+loop)\.?$",
+            flags=re.IGNORECASE,
+        ),
+    ),
+    (
+        "snooze_open_loop",
+        re.compile(
+            r"^(?:hey\s+kiri[,\s]+|kiri[,\s]+)?(?:snooze\s+(?:the\s+)?open\s+loop|snooze\s+reminder|remind\s+me\s+later)\.?$",
+            flags=re.IGNORECASE,
+        ),
+    ),
 )
 
 
@@ -719,6 +740,7 @@ class VoiceEngine:
         self._active_hotkey: str = ""
         self._ptt_callback: Callable[[], None] | None = None
         self._on_barge_in_callback: Callable[[], None] | None = None
+        self._on_deadline_nudge: Callable[[str], None] | None = None
 
         self._live_mode: bool = False
         self._live_stop = threading.Event()
@@ -757,6 +779,28 @@ class VoiceEngine:
     def set_barge_in_callback(self, cb: Callable[[], None] | None) -> None:
         """Register callback invoked on barge-in (e.g. emitting chat.cancel on active voice turns)."""
         self._on_barge_in_callback = cb
+
+    def set_deadline_nudge_callback(self, cb: Callable[[str], None] | None) -> None:
+        """Register callback invoked whenever a spoken open-loop deadline nudge is dispatched."""
+        self._on_deadline_nudge = cb
+
+    def speak_deadline_nudge(
+        self,
+        text: str,
+        *,
+        personality: str = "warm",
+        rate_delta: int = -2,
+        pitch_delta: int = 0,
+    ) -> bool:
+        """Sanitize and dispatch a deadline reminder via TTS (if enabled) and any registered nudge callback."""
+        clean = sanitize_for_speech(text)
+        if not clean:
+            return False
+        if self._enabled:
+            self.speak_async(clean, personality=personality, rate_delta=rate_delta, pitch_delta=pitch_delta)
+        if callable(self._on_deadline_nudge):
+            self._on_deadline_nudge(clean)
+        return bool(self._enabled or callable(self._on_deadline_nudge))
 
     def _notify_state(self, state: str, level: float = 0.0) -> None:
         if callable(self._on_state_change):
@@ -1148,6 +1192,7 @@ class VoiceEngine:
 
         if not wav_bytes:
             return ""
+        transcript = ""
         if self._stt_backend in ("auto", "local"):
             local_text = await asyncio.to_thread(
                 transcribe_local_whisper,
@@ -1155,13 +1200,25 @@ class VoiceEngine:
                 model_size=self._whisper_model_size,
             )
             if local_text:
-                return local_text
-            if self._stt_backend == "local":
+                transcript = local_text
+            elif self._stt_backend == "local":
                 return ""
-        wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
-        if brain is not None and hasattr(brain, "transcribe_audio"):
-            return await brain.transcribe_audio(wav_b64)
-        return ""
+        if not transcript and brain is not None and hasattr(brain, "transcribe_audio"):
+            wav_b64 = base64.b64encode(wav_bytes).decode("ascii")
+            transcript = await brain.transcribe_audio(wav_b64)
+        if transcript and (memory := getattr(brain, "memory", None)) is not None:
+            try:
+                from core.synapses.episodic_voice_synapse import handle_voice_deadline_transcript
+
+                await asyncio.to_thread(
+                    handle_voice_deadline_transcript,
+                    memory,
+                    transcript=transcript,
+                    voice_engine=self,
+                )
+            except Exception:
+                logger.debug("Voice deadline transcript synapse failed", exc_info=True)
+        return transcript
 
     def register_ptt_hotkey(self, hotkey: str, callback: Callable[[], None]) -> None:
         if sys.platform != "win32":
