@@ -71,6 +71,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
   const [cfSource, setCfSource] = useState("");
   const [cfData, setCfData] = useState<CounterfactualImpactResponse | null>(null);
   const [cfLoading, setCfLoading] = useState(false);
+  const [cfFileLoading, setCfFileLoading] = useState(false);
   const [cfError, setCfError] = useState<string | null>(null);
 
   const loadBeliefs = useCallback(async (signal?: AbortSignal) => {
@@ -114,10 +115,10 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
     setCalError(null);
     try {
       const params = new URLSearchParams();
-      if (calDomain.trim()) {
-        params.set("domain", calDomain.trim());
-        if (calRawConf.trim()) params.set("raw_confidence", calRawConf.trim());
-      }
+      const domainTrim = calDomain.trim();
+      const rawTrim = calRawConf.trim();
+      if (domainTrim) params.set("domain", domainTrim);
+      if (rawTrim) params.set("raw_confidence", rawTrim);
       const qs = params.toString();
       const res = await fetch(qs ? `/api/mind/epistemic-calibration?${qs}` : "/api/mind/epistemic-calibration", { signal });
       const json = (await res.json()) as EpistemicCalibrationResponse & { error?: string };
@@ -130,8 +131,25 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
     }
   }, [calDomain, calRawConf]);
 
-  const runCounterfactual = useCallback(async (ev: FormEvent) => {
-    ev.preventDefault();
+  const loadCurrentFile = useCallback(async () => {
+    const clean = cfTarget.trim();
+    if (!clean) return;
+    setCfFileLoading(true);
+    setCfError(null);
+    try {
+      const res = await fetch(`/api/workspace/file?path=${encodeURIComponent(clean)}`);
+      const json = (await res.json()) as { ok?: boolean; exists?: boolean; content?: string; error?: string };
+      if (!res.ok || !json.ok) throw new Error(json.error || `HTTP ${res.status}`);
+      if (json.exists === false) throw new Error(`File not found: ${clean}`);
+      setCfSource(json.content ?? "");
+    } catch (err) {
+      setCfError((err as Error)?.message || "Failed to load target file");
+    } finally {
+      setCfFileLoading(false);
+    }
+  }, [cfTarget]);
+
+  const runCounterfactual = useCallback(async () => {
     const clean = cfTarget.trim();
     if (!clean) return;
     setCfLoading(true);
@@ -151,6 +169,11 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
       setCfLoading(false);
     }
   }, [cfTarget, cfSource, cfMaxHops]);
+
+  const handleCounterfactualSubmit = (ev: FormEvent) => {
+    ev.preventDefault();
+    void runCounterfactual();
+  };
 
   useEffect(() => {
     const ctrl = new AbortController();
@@ -173,6 +196,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
     if (subTab === "beliefs") void loadBeliefs();
     else if (subTab === "blast") void loadBlastRadius(targetInput, true);
     else if (subTab === "calibration") void loadCalibration();
+    else if (subTab === "counterfactual") void runCounterfactual();
   };
 
   const pad = density === "compact" || isCompactStage ? "p-2.5 gap-2.5" : "p-4 gap-3.5";
@@ -205,7 +229,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
         </div>
         <div className="flex items-center gap-1">
           <button type="button" onClick={handleRefresh} title="Refresh Mind Explorer" aria-label="Refresh Mind Explorer" className="p-1.5 rounded hover:bg-[var(--cel-hover)]" style={{ color: "var(--cel-text-2)" }}>
-            <RefreshCw className={`w-3.5 h-3.5 ${(beliefLoading || blastLoading || calLoading || cfLoading) ? "animate-spin" : ""}`} />
+            <RefreshCw className={`w-3.5 h-3.5 ${(beliefLoading || blastLoading || calLoading || cfLoading || cfFileLoading) ? "animate-spin" : ""}`} />
           </button>
           {onClose && (
             <button type="button" onClick={onClose} title="Close Mind Explorer" aria-label="Close Mind Explorer" className="p-1.5 rounded hover:bg-[var(--cel-hover)]" style={{ color: "var(--cel-text-3)" }}>
@@ -359,7 +383,7 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
             <div className="space-y-1.5">
               {calDomains.length === 0 && !calLoading && (
                 <div className="rounded-lg border border-dashed p-4 text-center text-xs" style={{ borderColor: "var(--cel-hairline)", color: "var(--cel-text-3)" }}>
-                  No epistemic calibration observations recorded yet.
+                  Global calibration stats loaded (0 observations). Record resolved outcomes or enter a domain above to probe confidence shrinkage.
                 </div>
               )}
               {calDomains.map((d) => (
@@ -381,12 +405,15 @@ export function MindExplorerPanel({ density = "comfortable", isCompactStage = fa
           </>
         ) : (
           <>
-            <form onSubmit={(ev) => void runCounterfactual(ev)} className="space-y-2">
+            <form onSubmit={handleCounterfactualSubmit} className="space-y-2">
               <div className="flex flex-wrap items-center gap-2">
                 <input type="text" value={cfTarget} onChange={(e) => setCfTarget(e.target.value)} placeholder="Relative .py path" aria-label="Counterfactual target file" className="flex-1 min-w-[180px] px-2.5 py-1.5 rounded-md border text-xs font-mono outline-none" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }} />
                 <select value={cfMaxHops} onChange={(e) => setCfMaxHops(Number(e.target.value))} aria-label="Counterfactual max hops" className="rounded-md border px-2 py-1.5 text-xs outline-none" style={{ backgroundColor: "var(--cel-surface)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}>
                   {[1, 2, 3, 4, 5, 6].map((h) => <option key={h} value={h}>{h} hops</option>)}
                 </select>
+                <button type="button" onClick={() => void loadCurrentFile()} disabled={cfFileLoading || cfLoading} className="px-2.5 py-1.5 rounded-md text-xs font-medium border transition hover:bg-[var(--cel-hover)]" style={{ borderColor: "var(--cel-hairline)", color: "var(--cel-text-2)" }}>
+                  {cfFileLoading ? "Loading..." : "Load current file"}
+                </button>
                 <button type="submit" disabled={cfLoading} className="px-3 py-1.5 rounded-md text-xs font-semibold border transition hover:bg-[var(--cel-hover)]" style={{ borderColor: "var(--cel-cyan)", color: "var(--cel-cyan)" }}>
                   {cfLoading ? "Simulating..." : "Simulate"}
                 </button>
