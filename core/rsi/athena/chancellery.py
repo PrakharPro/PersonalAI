@@ -73,6 +73,37 @@ def _write_json_atomic(path: Path, payload: Any) -> None:
     os.replace(tmp, path)
 
 
+def _build_fitness_cache(fit: Mapping[str, Any]) -> dict[str, Any]:
+    return {
+        "gauntlet_score": fit["gauntlet_score"],
+        "avg_organ_degree": fit.get("avg_organ_degree", 0.0),
+        "synapse_density_pct": fit["synapse_density_pct"],
+        "darwin_bench_score": fit.get("darwin_bench_score"),
+        "darwin_passed": fit.get("darwin_passed", 0),
+        "darwin_total": fit.get("darwin_total", 0),
+        "darwin_l2_score": fit.get("darwin_l2_score"),
+        "darwin_l2_passed": fit.get("darwin_l2_passed", 0),
+        "darwin_l2_total": fit.get("darwin_l2_total", 0),
+        "darwin_l3_score": fit.get("darwin_l3_score"),
+        "darwin_l3_passed": fit.get("darwin_l3_passed", 0),
+        "darwin_l3_total": fit.get("darwin_l3_total", 0),
+        "darwin_l4_score": fit.get("darwin_l4_score"),
+        "darwin_l4_passed": fit.get("darwin_l4_passed", 0),
+        "darwin_l4_total": fit.get("darwin_l4_total", 0),
+        "active_frontier_level": fit.get("active_frontier_level", 1),
+        **{
+            f"darwin_l{n}_{suf}": fit.get(f"darwin_l{n}_{suf}", None if suf == "score" else 0)
+            for n in (5, 6, 7, 8)
+            for suf in ("score", "passed", "total")
+        },
+        "unlocked_tier": fit["unlocked_tier"],
+        "passed_count": fit.get("passed_count", 0),
+        "total_probes": fit.get("total_probes", 0),
+        "active_synapses_count": fit["active_synapses_count"],
+        "total_organs": fit["total_organs"],
+    }
+
+
 @dataclass(slots=True)
 class AthenaChancelleryConfig:
     enabled: bool = False
@@ -508,30 +539,7 @@ class AthenaChancelleryDaemon:
         syn = scan_organ_synaptogenesis(self.repo_root)
         fit = evaluate_red_queen_gauntlet(self.repo_root, synaptogenesis_report=syn)
         self._health_cache = rep
-        self._fitness_cache = {
-            "gauntlet_score": fit["gauntlet_score"],
-            "avg_organ_degree": fit.get("avg_organ_degree", 0.0),
-            "synapse_density_pct": fit["synapse_density_pct"],
-            "darwin_bench_score": fit.get("darwin_bench_score"),
-            "darwin_passed": fit.get("darwin_passed", 0),
-            "darwin_total": fit.get("darwin_total", 0),
-            "darwin_l2_score": fit.get("darwin_l2_score"),
-            "darwin_l2_passed": fit.get("darwin_l2_passed", 0),
-            "darwin_l2_total": fit.get("darwin_l2_total", 0),
-            "darwin_l3_score": fit.get("darwin_l3_score"),
-            "darwin_l3_passed": fit.get("darwin_l3_passed", 0),
-            "darwin_l3_total": fit.get("darwin_l3_total", 0),
-            "darwin_l4_score": fit.get("darwin_l4_score"),
-            "darwin_l4_passed": fit.get("darwin_l4_passed", 0),
-            "darwin_l4_total": fit.get("darwin_l4_total", 0),
-            "active_frontier_level": fit.get("active_frontier_level", 1),
-            **{f"darwin_l{n}_{suf}": fit.get(f"darwin_l{n}_{suf}", None if suf == "score" else 0) for n in (5, 6, 7, 8) for suf in ("score", "passed", "total")},
-            "unlocked_tier": fit["unlocked_tier"],
-            "passed_count": fit.get("passed_count", 0),
-            "total_probes": fit.get("total_probes", 0),
-            "active_synapses_count": fit["active_synapses_count"],
-            "total_organs": fit["total_organs"],
-        }
+        self._fitness_cache = _build_fitness_cache(fit)
         self._health_cache_ts = now_m
         self._persist_state()
         return dict(rep)
@@ -547,25 +555,7 @@ class AthenaChancelleryDaemon:
                 syn = await asyncio.to_thread(scan_organ_synaptogenesis, self.repo_root)
                 fit = await asyncio.to_thread(evaluate_red_queen_gauntlet, self.repo_root, synaptogenesis_report=syn)
                 self._health_cache = rep
-                self._fitness_cache = {
-                    "gauntlet_score": fit["gauntlet_score"],
-                    "avg_organ_degree": fit.get("avg_organ_degree", 0.0),
-                    "synapse_density_pct": fit["synapse_density_pct"],
-                    "darwin_bench_score": fit.get("darwin_bench_score"),
-                    "darwin_passed": fit.get("darwin_passed", 0),
-                    "darwin_total": fit.get("darwin_total", 0),
-                    "darwin_l2_score": fit.get("darwin_l2_score"),
-                    "darwin_l2_passed": fit.get("darwin_l2_passed", 0),
-                    "darwin_l2_total": fit.get("darwin_l2_total", 0),
-                    "darwin_l3_score": fit.get("darwin_l3_score"),
-                    "darwin_l3_passed": fit.get("darwin_l3_passed", 0),
-                    "darwin_l3_total": fit.get("darwin_l3_total", 0),
-                    "unlocked_tier": fit["unlocked_tier"],
-                    "passed_count": fit.get("passed_count", 0),
-                    "total_probes": fit.get("total_probes", 0),
-                    "active_synapses_count": fit["active_synapses_count"],
-                    "total_organs": fit["total_organs"],
-                }
+                self._fitness_cache = _build_fitness_cache(fit)
                 self._health_cache_ts = time.monotonic()
                 self._persist_state()
             except Exception:
@@ -1532,30 +1522,7 @@ class AthenaChancelleryDaemon:
                 try:
                     syn = await asyncio.to_thread(scan_organ_synaptogenesis, self.repo_root)
                     fit = await asyncio.to_thread(evaluate_red_queen_gauntlet, self.repo_root, synaptogenesis_report=syn)
-                    self._fitness_cache = {
-                        "gauntlet_score": fit["gauntlet_score"],
-                        "avg_organ_degree": fit.get("avg_organ_degree", 0.0),
-                        "synapse_density_pct": fit["synapse_density_pct"],
-                        "darwin_bench_score": fit.get("darwin_bench_score"),
-                        "darwin_passed": fit.get("darwin_passed", 0),
-                        "darwin_total": fit.get("darwin_total", 0),
-                        "darwin_l2_score": fit.get("darwin_l2_score"),
-                        "darwin_l2_passed": fit.get("darwin_l2_passed", 0),
-                        "darwin_l2_total": fit.get("darwin_l2_total", 0),
-                        "darwin_l3_score": fit.get("darwin_l3_score"),
-                        "darwin_l3_passed": fit.get("darwin_l3_passed", 0),
-                        "darwin_l3_total": fit.get("darwin_l3_total", 0),
-                        "darwin_l4_score": fit.get("darwin_l4_score"),
-                        "darwin_l4_passed": fit.get("darwin_l4_passed", 0),
-                        "darwin_l4_total": fit.get("darwin_l4_total", 0),
-                        "active_frontier_level": fit.get("active_frontier_level", 1),
-                        **{f"darwin_l{n}_{suf}": fit.get(f"darwin_l{n}_{suf}", None if suf == "score" else 0) for n in (5, 6, 7, 8) for suf in ("score", "passed", "total")},
-                        "unlocked_tier": fit["unlocked_tier"],
-                        "passed_count": fit.get("passed_count", 0),
-                        "total_probes": fit.get("total_probes", 0),
-                        "active_synapses_count": fit["active_synapses_count"],
-                        "total_organs": fit["total_organs"],
-                    }
+                    self._fitness_cache = _build_fitness_cache(fit)
                     await asyncio.to_thread(
                         append_fitness_snapshot,
                         self._fitness_history_path,
