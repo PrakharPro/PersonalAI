@@ -13,7 +13,7 @@ import subprocess
 import tempfile
 from typing import Any, Final
 
-from core.synapses import code_intel_ast_call_graph_sibling
+from core.synapses import code_graph_claim_verifier_sibling, code_intel_ast_call_graph_sibling
 from core.tools import code_graph_exec_synth_sibling
 from core.tools.workspace import build_subprocess_env, hidden_window_creationflags
 
@@ -424,9 +424,16 @@ def query_code_graph(root: Path, *, mode: str, target: str = "", max_hops: int =
         target=target,
         mode=eff_mode,
     )
+    claim_verification = code_graph_claim_verifier_sibling.falsify_cited_symbols(
+        Path(root),
+        {**data, "executable_edges": exec_edges},
+        target=target,
+        limit=limit,
+    )
     return {
         "ok": True, "mode": eff_mode, "refresh": refresh_info, **data,
         "executable_edges": exec_edges,
         "executable_edge_summary": code_intel_ast_call_graph_sibling.summarize_ast_edges(exec_edges),
         "synthesized_executables": synthesized,
+        "claim_verification": claim_verification,
     }
