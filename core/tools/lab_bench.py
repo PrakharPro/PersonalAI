@@ -12,6 +12,7 @@ import statistics
 import time
 from typing import Any, Final
 
+from core.cognition import pareto_evolver
 from core.instruments import claim_verifier_instrument
 from core.tools import lab_bench_call_graph_hook, venv_ast_signature_hook
 from core.tools.workspace import is_reparse_or_junction
@@ -316,6 +317,9 @@ def run_lab_experiment(
     max_hops: int = 3, limit: int = 40, db_path: Path | None = None, timeout_s: float = 3.0,
     code_gen: bool = False, generated_code: str | None = None, claims: list[str] | None = None,
     claim_topic: str = "", belief_graph: Any = None, belief_db_path: str | Path | None = None,
+    candidates: list[dict[str, Any]] | None = None, generations: int = 0, population_size: int = 16,
+    objectives: list[str] | tuple[str, ...] | None = None, min_correctness: float = 1.0,
+    evaluator: Any = None,
 ) -> dict[str, Any]:
     """Run a deterministic, bounded (<5s), workspace-contained empirical micro-experiment with secret redaction."""
     eff_mode, raw_t = str(mode or "").strip().lower(), _to_float(timeout_s)
@@ -363,7 +367,23 @@ def run_lab_experiment(
                 venv_package=venv_package, venv_symbol=venv_symbol, venv_path=venv_path,
                 max_hops=max_hops, limit=limit, timeout_s=eff_timeout, deadline=deadline, db_path=db_path,
             )
-        else: res = {"ok": False, "mode": eff_mode, "error": f"Unsupported mode: {eff_mode!r}. Use regex, stats, profile, property, code_graph, or code_gen."}
+        elif eff_mode in ("pareto", "pareto_evolve"):
+            if candidates is not None:
+                cand_rows = [dict(c) for c in candidates[:_MAX_ROWS] if isinstance(c, dict)]
+            else:
+                _, cand_rows = _load_rows(workspace_root, path, data, fmt, deadline)
+            eff_objectives = tuple(objectives) if objectives else pareto_evolver.DEFAULT_MINIMIZE_OBJECTIVES
+            res = pareto_evolver.run_pareto_evolution(
+                cand_rows,
+                generations=generations,
+                population_size=population_size,
+                objectives=eff_objectives,
+                min_correctness=min_correctness,
+                seed=seed,
+                evaluator=evaluator,
+                deadline=deadline,
+            )
+        else: res = {"ok": False, "mode": eff_mode, "error": f"Unsupported mode: {eff_mode!r}. Use regex, stats, profile, property, code_graph, code_gen, or pareto."}
     except LabContainmentError: raise
     except (_LabTimeoutError, TimeoutError) as exc: res = {"ok": False, "mode": eff_mode, "timed_out": True, "error": str(exc)}
     except (re.error, ValueError, json.JSONDecodeError, FileNotFoundError, OSError) as exc: res = {"ok": False, "mode": eff_mode, "error": str(exc)}
