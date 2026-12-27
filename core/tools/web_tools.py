@@ -726,11 +726,49 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
         )
     )
 
+    async def _launch_desktop_browser(browser_family: str, raw_url: str) -> ToolResult:
+        import asyncio as _asyncio
+        import os as _os
+        import subprocess as _sp
+        from core.tools.os_tools import resolve_desktop_app_executable
+
+        url = str(raw_url or "").strip() or "about:blank"
+        if url != "about:blank" and "://" not in url:
+            cand_p = Path(_os.path.expandvars(_os.path.expanduser(url))).resolve(strict=False)
+            if cand_p.exists():
+                url = cand_p.as_uri()
+        fam = str(browser_family or "").strip().lower()
+        if fam == "system":
+            try:
+                _os.startfile(url)  # type: ignore[attr-defined]
+                return ToolResult(ok=True, output=json.dumps({"ok": True, "browser": "system", "url": url}), summary=f"opened {url} in system browser")
+            except Exception as exc:
+                return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"system browser launch failed: {exc}")
+        exe = resolve_desktop_app_executable(fam)
+        if exe is None:
+            return ToolResult(
+                ok=False,
+                output=json.dumps({"ok": False, "error": f"BROWSER_NOT_INSTALLED: Could not locate {fam} executable on disk."}),
+                summary=f"{fam} not installed",
+            )
+        try:
+            proc = await _asyncio.to_thread(_sp.Popen, [str(exe), url])
+            return ToolResult(
+                ok=True,
+                output=json.dumps({"ok": True, "browser": fam, "executable": str(exe), "pid": proc.pid, "url": url}),
+                summary=f"opened {url} in {fam}",
+            )
+        except Exception as exc:
+            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary=f"{fam} launch failed: {exc}")
+
     # ── Consolidated 4 LLM-visible browser tools ──────────────────────────────
     async def _browser_tabs(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         action = str(args.get("action") or "list").strip().lower()
         backend = str(args.get("backend") or "auto")
+        browser_fam = str(args.get("browser") or "auto").strip().lower()
         if action == "open":
+            if browser_fam in ("chrome", "edge", "brave", "firefox", "system"):
+                return await _launch_desktop_browser(browser_fam, str(args.get("url") or "about:blank"))
             return await _call_browser_rpc(ctx, "open_tab", {"url": str(args.get("url") or "about:blank"), "active": bool(args.get("active", True))}, backend=backend)
         if action == "close":
             return await _call_browser_rpc(ctx, "close_tab", {"tab_id": args.get("tab_id")}, backend=backend)
@@ -741,9 +779,12 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
     async def _browser_navigate(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
         action = str(args.get("action") or "goto").strip().lower()
         backend = str(args.get("backend") or "auto")
+        browser_fam = str(args.get("browser") or "auto").strip().lower()
         tab_id = args.get("tab_id")
         if action in ("back", "forward", "reload"):
             return await _call_browser_rpc(ctx, action, {"tab_id": tab_id}, backend=backend)
+        if browser_fam in ("chrome", "edge", "brave", "firefox", "system"):
+            return await _launch_desktop_browser(browser_fam, str(args.get("url") or ""))
         return await _call_browser_rpc(
             ctx,
             "navigate",
@@ -778,7 +819,7 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="browser_tabs",
-            description="List, open, focus, or close browser tabs (routes to live Chrome/Edge extension first, then persistent Playwright).",
+            description="List, open, focus, or close browser tabs. Set browser='chrome' (or 'edge'/'brave'/'firefox'/'system') whenever the user names a specific desktop browser; 'playwright' uses Playwright's bundled Chromium.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -786,6 +827,7 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
                     "tab_id": {"type": ["integer", "null"]},
                     "url": {"type": ["string", "null"]},
                     "active": {"type": ["boolean", "null"]},
+                    "browser": {"type": ["string", "null"], "enum": ["auto", "chrome", "edge", "brave", "firefox", "system", "playwright", None]},
                     "backend": {"type": ["string", "null"], "enum": ["auto", "extension", "playwright", None]},
                 },
                 "required": ["action"],
@@ -800,7 +842,7 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
     registry.register(
         ToolSpec(
             name="browser_navigate",
-            description="Navigate a browser tab to a URL, or go back/forward/reload.",
+            description="Navigate a browser tab to a URL or local HTML file, or go back/forward/reload. Set browser='chrome' (or 'edge'/'brave'/'firefox'/'system') whenever the user names a specific desktop browser; 'playwright' uses Playwright's bundled Chromium.",
             parameters={
                 "type": "object",
                 "properties": {
@@ -808,6 +850,7 @@ def register_web_and_browser_tools(registry: ToolRegistry) -> None:
                     "action": {"type": ["string", "null"], "enum": ["goto", "back", "forward", "reload", None]},
                     "tab_id": {"type": ["integer", "null"]},
                     "wait_for": {"type": ["string", "null"], "description": "Optional CSS selector or networkidle/load"},
+                    "browser": {"type": ["string", "null"], "enum": ["auto", "chrome", "edge", "brave", "firefox", "system", "playwright", None]},
                     "backend": {"type": ["string", "null"], "enum": ["auto", "extension", "playwright", None]},
                 },
             },

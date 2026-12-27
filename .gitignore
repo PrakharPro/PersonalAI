@@ -48,6 +48,7 @@ data/celestia_reflexes*.json
 data/*.bak
 data/architect_conveyor.json
 data/arena_*.json
+data/turn_snapshots/
 data/athena_*.json
 data/athena_*.jsonl
 data/celestia_*.json

@@ -208,33 +208,37 @@ export function ExecutionTimeline({
   const [manualOpen, setManualOpen] = useState<boolean | null>(null);
   const open = manualOpen ?? defaultOpen;
 
-  const hasTraces = traces.length > 0;
+  const visibleTraces = useMemo(
+    () => traces.filter((t) => t?.tool_name !== "__turn_changes__"),
+    [traces]
+  );
+  const hasTraces = visibleTraces.length > 0;
   const hasThinking = Boolean(thinking && thinking.trim());
 
   const { totalMs, runningCount, errCount } = useMemo(() => {
     let ms = 0;
     let running = 0;
     let errs = 0;
-    for (const t of traces) {
+    for (const t of visibleTraces) {
       ms += Number(t.duration_ms || 0);
       if (t.status === "running") running += 1;
       else if (t.status === "err" || t.status === "error" || t.status === "failed") errs += 1;
     }
     return { totalMs: ms, runningCount: running, errCount: errs };
-  }, [traces]);
+  }, [visibleTraces]);
 
   if (!hasTraces && !hasThinking) return null;
 
   const summaryLabel = (() => {
     if (runningCount > 0) {
-      const cur = traces.find((t) => t.status === "running");
-      return `Running ${cur?.tool_name || "tool"} (${traces.length} step${traces.length === 1 ? "" : "s"})`;
+      const cur = visibleTraces.find((t) => t.status === "running");
+      return `Running ${cur?.tool_name || "tool"} (${visibleTraces.length} step${visibleTraces.length === 1 ? "" : "s"})`;
     }
     if (hasTraces && hasThinking) {
-      return `Thought & executed ${traces.length} step${traces.length === 1 ? "" : "s"}`;
+      return `Thought & executed ${visibleTraces.length} step${visibleTraces.length === 1 ? "" : "s"}`;
     }
     if (hasTraces) {
-      return `Executed ${traces.length} tool step${traces.length === 1 ? "" : "s"}`;
+      return `Executed ${visibleTraces.length} tool step${visibleTraces.length === 1 ? "" : "s"}`;
     }
     return isLive ? "Thinking..." : "Thought process";
   })();
@@ -289,7 +293,7 @@ export function ExecutionTimeline({
 
           {hasTraces && (
             <div className="space-y-1.5">
-              {traces.map((tr, i) => (
+              {visibleTraces.map((tr, i) => (
                 <ToolStepCard key={tr.trace_id || i} trace={tr} />
               ))}
             </div>

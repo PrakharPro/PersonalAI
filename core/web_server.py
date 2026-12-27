@@ -3296,6 +3296,9 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
             if (mem and hasattr(mem, "list_thread_messages"))
             else []
         )
+        from core.cognition.zero_stall_guard import filter_background_chat_noise
+
+        messages = filter_background_chat_noise(messages, thread_id=active_tid)
         artifacts = (
             await asyncio.to_thread(mem.list_thread_artifacts, active_tid, limit=50)
             if (mem and hasattr(mem, "list_thread_artifacts"))
@@ -3460,6 +3463,18 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
                 Event(topic="user.quick_reply", payload=payload, source="web_server", priority=Priority.HIGH)
             )
         return JSONResponse({"ok": True, "thread_id": tid})
+
+    async def api_chat_turn_changes_revert(request: Request) -> JSONResponse:
+        from core.cognition.turn_change_ledger import revert_turn_changes
+
+        body = await _json_body(request)
+        tid = _validate_thread_id(body.get("thread_id") or "default")
+        turn_id = str(body.get("turn_id") or "").strip()
+        if tid is None or not turn_id:
+            return JSONResponse({"ok": False, "error": "Invalid thread_id or missing turn_id"}, status_code=400)
+        snap_root = (wctx.repo_root or Path(__file__).resolve().parent.parent) / "data" / "turn_snapshots"
+        res = await asyncio.to_thread(revert_turn_changes, snap_root, thread_id=tid, turn_id=turn_id)
+        return JSONResponse(_to_jsonable(res), status_code=200 if res.get("ok") else 400)
 
     async def api_chat_cancel(request: Request) -> JSONResponse:
         body = await _json_body(request)
@@ -9281,6 +9296,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/threads/{thread_id}/clear", thread_handlers["clear"], methods=["POST"]),
         Route("/api/chat/send", api_chat_send, methods=["POST"]),
         Route("/api/chat/cancel", api_chat_cancel, methods=["POST"]),
+        Route("/api/chat/turn-changes/revert", api_chat_turn_changes_revert, methods=["POST"]),
         Route("/api/chat/upload", api_chat_upload, methods=["POST"]),
         Route("/api/uploads/{thread_id}/{filename}", api_get_upload, methods=["GET"]),
         Route("/api/vision/capture", api_vision_capture, methods=["POST"]),

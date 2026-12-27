@@ -416,6 +416,37 @@ def list_provider_catalog(brain_config: Any, persona_settings: Any = None) -> li
                 "model_options": model_options,
             }
         )
+    try:
+        from core.cognition.agy_chat_bridge import (
+            AGY_CHAT_MODELS,
+            AGY_DEFAULT_CHAT_MODEL,
+            is_agy_chat_available,
+        )
+
+        if is_agy_chat_available():
+            out.append(
+                {
+                    "id": "agy",
+                    "label": "Antigravity Agent (AGY CLI)",
+                    "protocol": "agy_cli",
+                    "base_url": "local://agy",
+                    "configured": True,
+                    "key_count": 1,
+                    "models": [m[0] for m in AGY_CHAT_MODELS],
+                    "tiers": {
+                        "nano": "gemini-helium-medium",
+                        "fast": "gemini-helium-medium",
+                        "agent": AGY_DEFAULT_CHAT_MODEL,
+                        "deep": "gemini-pro-orchestrator-neon",
+                    },
+                    "model_options": [
+                        {"id": mid, "label": mlabel, "tier": mtier}
+                        for mid, mlabel, mtier in AGY_CHAT_MODELS
+                    ],
+                }
+            )
+    except Exception:
+        pass
     return out
 
 

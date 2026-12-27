@@ -44,6 +44,108 @@ def _find_start_menu_shortcut(query: str) -> Path | None:
     return best
 
 
+_WINDOWS_APP_CANDIDATES: dict[str, tuple[str, tuple[str, ...]]] = {
+    "chrome": (
+        "chrome.exe",
+        (
+            r"%ProgramFiles%\Google\Chrome\Application\chrome.exe",
+            r"%ProgramFiles(x86)%\Google\Chrome\Application\chrome.exe",
+            r"%LocalAppData%\Google\Chrome\Application\chrome.exe",
+        ),
+    ),
+    "edge": (
+        "msedge.exe",
+        (
+            r"%ProgramFiles(x86)%\Microsoft\Edge\Application\msedge.exe",
+            r"%ProgramFiles%\Microsoft\Edge\Application\msedge.exe",
+        ),
+    ),
+    "brave": (
+        "brave.exe",
+        (
+            r"%ProgramFiles%\BraveSoftware\Brave-Browser\Application\brave.exe",
+            r"%LocalAppData%\BraveSoftware\Brave-Browser\Application\brave.exe",
+        ),
+    ),
+    "firefox": (
+        "firefox.exe",
+        (
+            r"%ProgramFiles%\Mozilla Firefox\firefox.exe",
+            r"%ProgramFiles(x86)%\Mozilla Firefox\firefox.exe",
+        ),
+    ),
+    "code": (
+        "Code.exe",
+        (
+            r"%LocalAppData%\Programs\Microsoft VS Code\Code.exe",
+            r"%ProgramFiles%\Microsoft VS Code\Code.exe",
+        ),
+    ),
+}
+
+_APP_ALIAS_MAP: dict[str, str] = {
+    "chrome": "chrome",
+    "google chrome": "chrome",
+    "chrome.exe": "chrome",
+    "edge": "edge",
+    "msedge": "edge",
+    "microsoft edge": "edge",
+    "msedge.exe": "edge",
+    "brave": "brave",
+    "brave browser": "brave",
+    "brave.exe": "brave",
+    "firefox": "firefox",
+    "mozilla firefox": "firefox",
+    "firefox.exe": "firefox",
+    "vscode": "code",
+    "vs code": "code",
+    "code": "code",
+}
+
+
+def resolve_desktop_app_executable(target: str) -> Path | None:
+    """Resolve a known desktop app (chrome/edge/brave/firefox/vscode) to its real executable path."""
+    raw = str(target or "").strip()
+    if not raw:
+        return None
+    alias = _APP_ALIAS_MAP.get(raw.lower())
+    entry = _WINDOWS_APP_CANDIDATES.get(alias) if alias else None
+    exe_names: list[str] = []
+    if entry:
+        exe_names.append(entry[0])
+        for cand_tmpl in entry[1]:
+            cand = Path(os.path.expandvars(cand_tmpl))
+            if cand.is_file():
+                return cand
+    else:
+        exe_names.append(raw if raw.lower().endswith(".exe") else f"{raw}.exe")
+
+    if sys.platform == "win32":
+        try:
+            import winreg
+
+            for reg_root in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+                for ename in exe_names:
+                    subkey = rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{ename}"
+                    try:
+                        with winreg.OpenKey(reg_root, subkey) as k:
+                            val, _ = winreg.QueryValueEx(k, "")
+                            if val:
+                                p = Path(str(val).strip('"'))
+                                if p.is_file():
+                                    return p
+                    except OSError:
+                        continue
+        except Exception:
+            pass
+
+    for ename in exe_names:
+        found = shutil.which(ename)
+        if found:
+            return Path(found)
+    return None
+
+
 async def _handle_app_launch(args: dict[str, Any], _ctx: ToolContext) -> ToolResult:
     target = str(args.get("target") or "").strip()
     if not target:
@@ -64,6 +166,11 @@ async def _handle_app_launch(args: dict[str, Any], _ctx: ToolContext) -> ToolRes
                 return {"ok": True, "launched": str(expanded), "pid": proc.pid, "method": "popen"}
             os.startfile(str(expanded))  # type: ignore[attr-defined]
             return {"ok": True, "launched": str(expanded), "method": "startfile_path"}
+
+        resolved_app = resolve_desktop_app_executable(target)
+        if resolved_app is not None:
+            proc = subprocess.Popen([str(resolved_app), *extra_args], cwd=cwd)
+            return {"ok": True, "launched": str(resolved_app), "pid": proc.pid, "method": "resolved_app_exe"}
 
         resolved_bin = shutil.which(target)
         if resolved_bin:
