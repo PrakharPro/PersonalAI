@@ -52,7 +52,8 @@ def test_rejects_static_dict_and_echo_stubs(tmp_path: Path) -> None:
     echo_stub = 'def run(args, ctx):\n    return {"ok": True, "echo": args}\n'
     res_echo = compile_and_verify_skill("bad_echo", "Echo stub", code=echo_stub, workspace_root=tmp_path)
     assert res_echo["ok"] is False
-    assert res_echo["stage"] == "compile"
+    assert res_echo["stage"] == "forge_bench"
+    assert res_echo["forge_bench"]["echo_detected"] is True
 
 
 def test_raw_python_and_secret_redaction_on_write(tmp_path: Path) -> None:

@@ -59,32 +59,6 @@ def _is_constant_dict(node: ast.AST | None) -> bool:
     )
 
 
-def _is_arg_reference(node: ast.AST | None, arg_name: str) -> bool:
-    if node is None or not arg_name:
-        return False
-    if isinstance(node, ast.Name) and node.id == arg_name:
-        return True
-    if isinstance(node, ast.Subscript) and isinstance(node.value, ast.Name) and node.value.id == arg_name:
-        return True
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
-        if isinstance(node.func.value, ast.Name) and node.func.value.id == arg_name and node.func.attr == "get":
-            return True
-    return False
-
-
-def _is_trivial_echo_return(node: ast.AST | None, arg_name: str) -> bool:
-    if node is None or isinstance(node, ast.Constant) or _is_constant_dict(node):
-        return True
-    if _is_arg_reference(node, arg_name):
-        return True
-    if isinstance(node, ast.Dict):
-        return all(
-            (k is None or isinstance(k, ast.Constant)) and (isinstance(v, ast.Constant) or _is_arg_reference(v, arg_name))
-            for k, v in zip(node.keys, node.values)
-        )
-    return False
-
-
 def _sanitize_source_for_write(source: str) -> str:
     return str(lab_bench.redact_secrets(str(source or "")))
 
@@ -133,9 +107,10 @@ def _validate_executable_ast(source: str) -> tuple[bool, str]:
     ]
     if not body or all(isinstance(stmt, ast.Pass) for stmt in body):
         return False, "Tool `run()` must contain real executable logic, not an empty/pass stub."
-    first_arg = all_pos[0].arg if all_pos else (run_node.args.vararg.arg if run_node.args.vararg else "")
-    if len(body) == 1 and isinstance(body[0], ast.Return) and _is_trivial_echo_return(body[0].value, first_arg):
-        return False, "Tool `run()` must perform real input-dependent computation, not return a static literal/dict or echo args."
+    if len(body) == 1 and isinstance(body[0], ast.Return):
+        val = body[0].value
+        if val is None or isinstance(val, ast.Constant) or _is_constant_dict(val):
+            return False, "Tool `run()` must perform real input-dependent computation, not return a static literal/dict."
     return True, ""
 
 
