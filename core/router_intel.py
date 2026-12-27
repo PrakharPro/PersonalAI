@@ -15,6 +15,7 @@ from typing import Any, Iterator
 from core.bus import Event, Priority
 from core.cognition import compute_escalator
 from core.router import ast_call_graph_instrument
+from core.synapses import git_velocity_router_hook
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.router_intel")
@@ -89,18 +90,24 @@ def classify_task_kind(user_text: str) -> str:
         else None
     )
     if _DEBUG_RE.search(txt):
-        return "debugging"
-    if _VISION_RE.search(txt):
-        return "vision"
-    if _RESEARCH_RE.search(txt):
-        return "research"
-    if _CODING_RE.search(txt):
-        return "coding"
-    if _CREATIVE_RE.search(txt):
-        return "creative"
-    if call_graph is not None and call_graph["analyzed"]:
-        return "coding"
-    return "chat"
+        kind = "debugging"
+    elif _VISION_RE.search(txt):
+        kind = "vision"
+    elif _RESEARCH_RE.search(txt):
+        kind = "research"
+    elif _CODING_RE.search(txt):
+        kind = "coding"
+    elif _CREATIVE_RE.search(txt):
+        kind = "creative"
+    elif call_graph is not None and call_graph["analyzed"]:
+        kind = "coding"
+    else:
+        kind = "chat"
+    try:
+        git_velocity_router_hook.emit_thrash_signal(workspace=PROJECT_ROOT, task_kind=kind)
+    except Exception as exc:
+        logger.debug("git_velocity_router_hook skipped: %s", exc)
+    return kind
 
 
 def estimate_cost_usd(
@@ -151,6 +158,8 @@ class RoutingTelemetryEngine:
         self._escalator = escalator if escalator is not None else compute_escalator.ComputeEscalator()
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        if self._bus is not None:
+            git_velocity_router_hook.configure_hook(bus=self._bus)
         self.initialize()
 
     def _connect(self) -> sqlite3.Connection:
