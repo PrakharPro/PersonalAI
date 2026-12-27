@@ -12,6 +12,7 @@ import sqlite3
 import threading
 from typing import Any, Iterator
 
+from core.cognition.playbook_distiller import PlaybookDistiller, distill_verified_playbooks
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("kiri.learning")
@@ -275,6 +276,8 @@ class ExperienceEngine:
         self._bus = bus
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self._playbook_distiller = PlaybookDistiller()
+        self._recovery_trace_buffer: deque[dict[str, Any]] = deque(maxlen=64)
         self.initialize()
 
     def _open_conn(self) -> sqlite3.Connection:
@@ -838,9 +841,27 @@ class ExperienceEngine:
                     workspace_scope=scope,
                 )
                 fixes_recorded.append(rec)
+                self._recovery_trace_buffer.append(
+                    {"error": _trace_error(fail_tr), "fix_steps": list(fix_parts), "succeeded": True}
+                )
                 resolved_indices.append(p_idx)
             for p_idx in reversed(resolved_indices):
                 pending_failures.pop(p_idx)
+
+        if fixes_recorded:
+            distilled = self._playbook_distiller.distill(
+                list(self._recovery_trace_buffer), min_occurrences=2
+            )
+            for pb in distilled:
+                playbooks_recorded.append(
+                    self.record_playbook(
+                        title=pb["title"],
+                        trigger_pattern=pb["trigger_pattern"],
+                        steps=pb["steps"],
+                        summary=f"Verified causal playbook ({pb['occurrences']}x): {pb['error_signature']}",
+                        workspace_scope=scope,
+                    )
+                )
 
         # (b) Detect successful multi-step procedural playbook (>= 2 successful tool calls)
         ok_traces = [tr for tr in traces if _trace_name(tr) and _trace_ok(tr)]
@@ -1456,7 +1477,68 @@ def register_learning_tools(registry: ToolRegistry, engine: ExperienceEngine) ->
             )
             return ToolResult(ok=True, output=json.dumps({"ok": True, "kind": "link", "record": edge}, ensure_ascii=False))
 
-        return ToolResult(ok=False, error=f"Unsupported kind {kind!r}. Use 'fix', 'playbook', or 'link'.")
+        if kind == "playbook_replay":
+            pb_id = str(args.get("playbook_id") or "").strip()
+            if not pb_id or "succeeded" not in args:
+                return ToolResult(ok=False, error="playbook_id and succeeded are required for kind='playbook_replay'.")
+            succeeded = bool(args.get("succeeded"))
+
+            def _apply_replay() -> tuple[dict[str, Any] | None, int]:
+                upd = engine._playbook_distiller.record_replay_outcome(pb_id, succeeded=succeeded)
+                if upd is not None and not upd["active"]:
+                    with engine._write_tx() as conn:
+                        conn.execute(
+                            "DELETE FROM procedural_playbooks WHERE LOWER(title) = LOWER(?)",
+                            (upd["title"],),
+                        )
+                    engine._emit_event("experience.playbook.evicted", {"playbook": upd})
+                return upd, len(engine._playbook_distiller.active_playbooks())
+
+            updated, active_count = await asyncio.to_thread(_apply_replay)
+            return ToolResult(
+                ok=True,
+                output=json.dumps(
+                    {"ok": True, "kind": "playbook_replay", "updated": updated, "active_count": active_count},
+                    ensure_ascii=False,
+                ),
+            )
+
+        if kind == "distill_playbooks":
+            raw_traces = args.get("traces")
+            traces = [t for t in raw_traces if isinstance(t, dict)] if isinstance(raw_traces, list) else []
+            try:
+                min_occ = max(1, int(args.get("min_occurrences", 2) or 2))
+            except (TypeError, ValueError):
+                min_occ = 2
+            dry_run = bool(args.get("dry_run"))
+
+            def _run_distill() -> list[dict[str, Any]]:
+                if dry_run:
+                    return distill_verified_playbooks(traces, min_occurrences=min_occ)
+                items = engine._playbook_distiller.distill(traces, min_occurrences=min_occ)
+                for pb in items:
+                    engine.record_playbook(
+                        title=pb["title"],
+                        trigger_pattern=pb["trigger_pattern"],
+                        steps=pb["steps"],
+                        summary=f"Verified causal playbook ({pb['occurrences']}x): {pb['error_signature']}",
+                        workspace_scope=ws_scope,
+                    )
+                return items
+
+            playbooks = await asyncio.to_thread(_run_distill)
+            return ToolResult(
+                ok=True,
+                output=json.dumps(
+                    {"ok": True, "kind": "distill_playbooks", "playbooks": playbooks, "dry_run": dry_run},
+                    ensure_ascii=False,
+                ),
+            )
+
+        return ToolResult(
+            ok=False,
+            error=f"Unsupported kind {kind!r}. Use 'fix', 'playbook', 'link', 'playbook_replay', or 'distill_playbooks'.",
+        )
 
     registry.register(
         ToolSpec(
@@ -1492,9 +1574,18 @@ def register_learning_tools(registry: ToolRegistry, engine: ExperienceEngine) ->
                 "properties": {
                     "kind": {
                         "type": "string",
-                        "enum": ["fix", "playbook", "link"],
+                        "enum": ["fix", "playbook", "link", "playbook_replay", "distill_playbooks"],
                         "description": "Type of experience record to persist.",
                     },
+                    "playbook_id": {"type": "string", "description": "Distilled playbook id (kind='playbook_replay')."},
+                    "succeeded": {"type": "boolean", "description": "Replay success flag (kind='playbook_replay')."},
+                    "traces": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "Recovery traces to distill (kind='distill_playbooks').",
+                    },
+                    "min_occurrences": {"type": "integer", "description": "Minimum cluster size (kind='distill_playbooks')."},
+                    "dry_run": {"type": "boolean", "description": "Preview distilled playbooks without persisting."},
                     "error_signature": {"type": "string", "description": "Error message/signature (kind='fix')."},
                     "winning_fix": {"type": "string", "description": "Fix that resolved the error (kind='fix')."},
                     "tool_name": {"type": "string", "description": "Optional tool name associated with the fix."},
