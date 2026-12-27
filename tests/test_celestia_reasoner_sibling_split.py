@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import ast
+import asyncio
 from pathlib import Path
 from typing import Any
 
 import pytest
 
 from core import celestia_reasoner
+from core.bus import EventBus
 from core.celestia_reasoner import CelestiaReasoner
 from core.synapses import celestia_reasoner_reasoning_synapse as reasoning_syn
 
@@ -32,12 +34,7 @@ def test_synapse_module_budget_and_parent_extraction() -> None:
     ):
         assert extracted not in defined_funcs
 
-    assert celestia_reasoner._STRATEGIES is reasoning_syn.REASONING_STRATEGIES
-    assert celestia_reasoner._PY_FENCE_RE is reasoning_syn.PY_FENCE_RE
-    assert celestia_reasoner._hidden_flags is reasoning_syn.hidden_subprocess_flags
-    assert celestia_reasoner._run_python_snippet_sync is reasoning_syn.run_python_snippet_sync
-    assert celestia_reasoner._extract_python_snippet is reasoning_syn.extract_python_snippet
-    assert celestia_reasoner._render_reasoning_tree_html is reasoning_syn.render_reasoning_tree_html
+    assert celestia_reasoner._rsyn is reasoning_syn
 
 
 def test_extract_and_run_python_snippet() -> None:
@@ -210,20 +207,32 @@ async def test_reasoner_delegates_end_to_end_via_synapse(tmp_path: Path) -> None
             "scores": {"correctness": 50, "completeness": 50, "elegance": 50, "edge_cases": 50},
         }
 
-    reasoner = CelestiaReasoner(trees_path=tmp_path / "trees.json")
-    result = await reasoner.reason(
-        "Design a lock-free counter",
-        branches=2,
-        depth=2,
-        verify_code=True,
-        branch_runner=_runner,
-    )
+    bus = EventBus()
+    bus.bind_loop(asyncio.get_running_loop())
+    published_artifacts: list[dict[str, Any]] = []
+    bus.subscribe("chat.artifact", lambda ev: published_artifacts.append(dict(ev.payload)))
+    reasoner = CelestiaReasoner(trees_path=tmp_path / "trees.json", bus=bus)
+    try:
+        result = await reasoner.reason(
+            "Design a lock-free counter",
+            branches=2,
+            depth=2,
+            verify_code=True,
+            branch_runner=_runner,
+        )
+        await bus.drain()
+    finally:
+        await bus.shutdown()
 
     assert result["ok"] is True
     assert result["voi_flipped"] is True
     assert result["winner_id"] == "d1_b2"
     assert "SYN_E2E_OK" in result["synthesis_md"]
     assert "Celestia Reasoning Tree Visualizer" in result["html_report"]
+    assert len(published_artifacts) == 1
+    assert published_artifacts[0]["kind"] == "html"
+    assert published_artifacts[0]["language"] == "html"
+    assert published_artifacts[0]["content"] == result["html_report"]
     by_id = {n["id"]: n for n in result["nodes"]}
     assert by_id["d1_b1"]["pruned"] is True
     assert by_id["d2_b1"]["pruned"] is True

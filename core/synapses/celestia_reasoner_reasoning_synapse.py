@@ -25,7 +25,7 @@ REASONING_STRATEGIES: tuple[tuple[str, str], ...] = (
 PY_FENCE_RE = re.compile(r"```(?:python|py)\s*\n([\s\S]*?)```", re.I)
 
 
-def hidden_subprocess_flags() -> dict[str, Any]:
+def _hidden_subprocess_flags() -> dict[str, Any]:
     """Return platform kwargs that suppress console windows on Windows."""
     if sys.platform == "win32":
         return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)}
@@ -56,7 +56,7 @@ def run_python_snippet_sync(code: str, *, timeout_s: float = 6.0) -> tuple[bool,
             text=True,
             timeout=max(1.0, float(timeout_s)),
             check=False,
-            **hidden_subprocess_flags(),
+            **_hidden_subprocess_flags(),
         )
         out = "\n".join(p for p in ((proc.stdout or "").strip(), (proc.stderr or "").strip()) if p).strip()
         return proc.returncode == 0, (out[:1200] or f"exit={proc.returncode}")

@@ -21,26 +21,7 @@ from core.cognition.celestia_compute_sibling import (
 )
 from core.recall import DEFAULT_RECALL_DB_PATH, TemporalRecallEngine
 from core.synapses.celestia_reasoner_cognition_synapse import CelestiaReasonerCognitionSynapse
-from core.synapses.celestia_reasoner_reasoning_synapse import (
-    PY_FENCE_RE as _PY_FENCE_RE,
-    REASONING_STRATEGIES as _STRATEGIES,
-    build_branch_node,
-    build_branch_prompt,
-    build_fallback_branch_payload,
-    build_synthesis_summary,
-    compute_voi_flipped,
-    extract_python_snippet,
-    hidden_subprocess_flags as _hidden_flags,
-    rank_and_prune_depth1,
-    render_reasoning_tree_html,
-    run_python_snippet_sync,
-    score_reasoning_branch,
-    select_refinement_winner,
-    select_strategies,
-)
-_extract_python_snippet = extract_python_snippet
-_run_python_snippet_sync = run_python_snippet_sync
-_render_reasoning_tree_html = render_reasoning_tree_html
+from core.synapses import celestia_reasoner_reasoning_synapse as _rsyn
 from core.tools.registry import ToolRegistry
 
 logger = logging.getLogger("desktop_friend.celestia_reasoner")
@@ -271,7 +252,7 @@ class CelestiaReasoner:
         if brain is not None and hasattr(brain, "respond"):
             from core.brain import BrainContext
 
-            prompt = build_branch_prompt(problem, strategy_name, strategy_hint, depth, parent_context=parent_context)
+            prompt = _rsyn.build_branch_prompt(problem, strategy_name, strategy_hint, depth, parent_context=parent_context)
             resp = await brain.respond(
                 prompt,
                 context=BrainContext(
@@ -296,11 +277,11 @@ class CelestiaReasoner:
                 return dict(parsed)
             return {"title": strategy_name, "proposal": raw}
 
-        return build_fallback_branch_payload(problem, strategy_name, strategy_hint, depth)
+        return _rsyn.build_fallback_branch_payload(problem, strategy_name, strategy_hint, depth)
 
     @staticmethod
     def _score_branch(raw_scores: Any, verification_ok: bool | None) -> tuple[float, dict[str, int]]:
-        return score_reasoning_branch(raw_scores, verification_ok)
+        return _rsyn.score_reasoning_branch(raw_scores, verification_ok)
 
     async def reason(
         self,
@@ -360,7 +341,7 @@ class CelestiaReasoner:
         edges: list[dict[str, str]] = []
 
         # Depth 1: Expand N orthogonal hypotheses in parallel
-        selected_strats = select_strategies(n_branches)
+        selected_strats = _rsyn.select_strategies(n_branches)
         self._emit(
             eff_bus,
             "celestia.tree.update",
@@ -386,7 +367,7 @@ class CelestiaReasoner:
             if cancel_event is not None and cancel_event.is_set():
                 raise asyncio.CancelledError("Tree-of-Thought cancelled")
             proposal = str(raw.get("proposal") or "").strip()
-            snippet = extract_python_snippet(proposal, str(raw.get("code_snippet") or ""))
+            snippet = _rsyn.extract_python_snippet(proposal, str(raw.get("code_snippet") or ""))
             avoidance_hits = (
                 [h["rule_id"] for h in self._autopsy.test_candidate(f"{proposal}\n{snippet}")]
                 if avoidance_rules
@@ -395,19 +376,12 @@ class CelestiaReasoner:
             ver_ok: bool | None = None
             ver_out = ""
             if eff_verify_code and snippet:
-                ver_ok, ver_out = await asyncio.to_thread(run_python_snippet_sync, snippet)
+                ver_ok, ver_out = await asyncio.to_thread(_rsyn.run_python_snippet_sync, snippet)
                 if ver_ok is False:
                     self._captured_tool_errors.append({"tool": "python_verify", "error": ver_out})
-            node_obj = build_branch_node(
-                node_id=nid,
-                parent_id=parent_id,
-                depth=d,
-                strategy_name=s_name,
-                raw=raw,
-                snippet=snippet,
-                avoidance_hits=avoidance_hits,
-                verification_ok=ver_ok,
-                verification_output=ver_out,
+            node_obj = _rsyn.build_branch_node(
+                node_id=nid, parent_id=parent_id, depth=d, strategy_name=s_name, raw=raw,
+                snippet=snippet, avoidance_hits=avoidance_hits, verification_ok=ver_ok, verification_output=ver_out,
             )
             self._emit(
                 eff_bus,
@@ -424,7 +398,7 @@ class CelestiaReasoner:
         if cancel_event is not None and cancel_event.is_set():
             raise asyncio.CancelledError("Tree-of-Thought cancelled")
         # Prune lowest-scoring branch(es), keeping top candidate(s)
-        ranked_d1 = rank_and_prune_depth1(d1_nodes)
+        ranked_d1 = _rsyn.rank_and_prune_depth1(d1_nodes)
         nodes.extend(d1_nodes)
         for n in d1_nodes:
             edges.append({"source": "root", "target": n["id"]})
@@ -450,7 +424,7 @@ class CelestiaReasoner:
             )
             nodes.append(refined)
             edges.append({"source": best_node["id"], "target": refined["id"]})
-            best_node = select_refinement_winner(best_node, refined)
+            best_node = _rsyn.select_refinement_winner(best_node, refined)
             self._emit(
                 eff_bus,
                 "celestia.tree.update",
@@ -498,14 +472,12 @@ class CelestiaReasoner:
             },
             priority=Priority.HIGH if not claim_guard.passed else Priority.NORMAL,
         )
-        confidence, synthesis_md = build_synthesis_summary(
-            best_node=best_node,
-            final_proposal=final_proposal,
-            draft_verified=claim_ver.draft_verified,
-            claim_summary=claim_ver.claim_summary,
+        confidence, synthesis_md = _rsyn.build_synthesis_summary(
+            best_node=best_node, final_proposal=final_proposal,
+            draft_verified=claim_ver.draft_verified, claim_summary=claim_ver.claim_summary,
         )
 
-        html_report = render_reasoning_tree_html(
+        html_report = _rsyn.render_reasoning_tree_html(
             problem=clean_problem,
             winner_id=best_node["id"],
             confidence=confidence,
@@ -534,11 +506,9 @@ class CelestiaReasoner:
 
         duration_ms = int((time.monotonic() - t0) * 1000)
         baseline = d1_nodes[0]
-        voi_flipped = compute_voi_flipped(
-            best_node=best_node,
-            baseline=baseline,
-            claim_draft_mutated=claim_ver.draft_mutated,
-            claim_guard_mutated=claim_guard.mutated,
+        voi_flipped = _rsyn.compute_voi_flipped(
+            best_node=best_node, baseline=baseline,
+            claim_draft_mutated=claim_ver.draft_mutated, claim_guard_mutated=claim_guard.mutated,
         )
         if eff_escalator is not None or eff_gear in ("verify", "branch_and_critic") or route_recommendation is not None:
             compute_escalator.record_voi_outcome(
