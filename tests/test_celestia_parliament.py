@@ -9,7 +9,7 @@ from starlette.testclient import TestClient
 from core.celestia_autonomy import CelestiaAutonomyEngine
 from core.celestia_parliament import CelestiaParliamentEngine
 from core.shade_conclave import ShadeConclaveManager, register_shades_tools
-from core.shades import HeavenlyPrinciples
+from core.shades import DEFAULT_DAILY_SOFT_CAP_TOKENS, HeavenlyPrinciples
 from core.tools.registry import ToolContext, ToolRegistry
 from core.web_server import WorkbenchContext, build_workbench_app
 
@@ -141,9 +141,9 @@ async def test_parliament_below_50_percent_rejected_and_throne_veto(tmp_path: Pa
     passed_floor = await parliament.propose_bill(
         "life",
         title="Reckless Cap Expansion Bill",
-        clause="Raise daily soft cap to 1,900,000 tokens per Shade.",
+        clause="Raise daily soft cap to 150,000,000 tokens per Shade.",
         effect_kind="soft_cap_adjustment",
-        effect_params={"daily_soft_cap_tokens": 1_900_000},
+        effect_params={"daily_soft_cap_tokens": 150_000_000},
         preset_votes={
             "life": {"vote": "aye"},
             "space": {"vote": "aye"},
@@ -546,7 +546,7 @@ async def _push_over_cap_and_deny(hp: HeavenlyPrinciples, shade_id: str, count: 
     if not sc.get("over_daily_soft_cap"):
         hp.record_shade_token_usage(
             shade_id,
-            input_tokens=650_000,
+            input_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS + 50_000,
             cached_tokens=500_000,
             output_tokens=10_000,
             execution_source="private_accord",
@@ -1241,9 +1241,9 @@ async def test_enacted_effect_cooldown_repeal_constitutional_scoring_and_gremory
     first_cap = await parliament.propose_bill(
         "life",
         title="Workload Cap Expansion",
-        clause="Raise daily cap to 2,500,000 tokens.",
+        clause="Raise daily cap to 75,000,000 tokens.",
         effect_kind="soft_cap_adjustment",
-        effect_params={"per_run_soft_cap": 350_000, "daily_soft_cap": 2_500_000},
+        effect_params={"per_run_soft_cap": 350_000, "daily_soft_cap": 75_000_000},
         preset_votes={
             "life": {"vote": "aye"},
             "reason": {"vote": "aye"},
@@ -1257,8 +1257,8 @@ async def test_enacted_effect_cooldown_repeal_constitutional_scoring_and_gremory
     assert first_cap["ok"] is True
     st1 = await parliament.throne_stamp_bill(first_cap["bill"]["id"], decision="approve")
     assert st1["ok"] is True
-    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 2_500_000
-    assert st1["law"]["effect_params"]["applied_daily_cap_tokens"] == 2_500_000
+    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 75_000_000
+    assert st1["law"]["effect_params"]["applied_daily_cap_tokens"] == 75_000_000
 
     # Immediate duplicate soft_cap_adjustment by another Shade is blocked by enacted-effect cooling-off (HTTP 429)
     dup_cap = await parliament.propose_bill(
@@ -1266,7 +1266,7 @@ async def test_enacted_effect_cooldown_repeal_constitutional_scoring_and_gremory
         title="Meter Conformance Duplicate Bill",
         clause="Rename and push soft_cap_adjustment again immediately.",
         effect_kind="soft_cap_adjustment",
-        effect_params={"daily_soft_cap_tokens": 2_800_000},
+        effect_params={"daily_soft_cap_tokens": 80_000_000},
     )
     assert dup_cap["ok"] is False
     assert dup_cap["cooldown_blocked"] is True
@@ -1276,13 +1276,13 @@ async def test_enacted_effect_cooldown_repeal_constitutional_scoring_and_gremory
     throne_cap = await parliament.propose_bill(
         "heavenly_principles",
         title="Throne Baseline Restoration",
-        clause="Restore soft caps to 120K/600K.",
+        clause="Restore soft caps to 120K/50M.",
         effect_kind="soft_cap_adjustment",
-        effect_params={"per_run_soft_cap_tokens": 120_000, "daily_soft_cap_tokens": 600_000},
+        effect_params={"per_run_soft_cap_tokens": 120_000, "daily_soft_cap_tokens": 50_000_000},
         auto_throne_review=True,
     )
     assert throne_cap["ok"] is True
-    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 600_000
+    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 50_000_000
 
     # 2. Constitutional repeal_law scoring: high-resentment rebels vote NAY on repealing an overridden Charter!
     ch = await parliament.propose_crown_charter(
@@ -1335,7 +1335,7 @@ async def test_enacted_effect_cooldown_repeal_constitutional_scoring_and_gremory
     # 3. Gremory over daily cap from stewardship does NOT trigger auto-uphold on denial protest complaints
     hp.record_shade_token_usage(
         "economy",
-        input_tokens=750_000,
+        input_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS + 150_000,
         cached_tokens=500_000,
         output_tokens=10_000,
         execution_source="autonomous_pulse",

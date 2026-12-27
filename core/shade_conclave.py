@@ -5074,7 +5074,7 @@ def register_shades_tools(
     registry.register(
         ToolSpec(
             name="economy_ledger",
-            description="Inspect Celestia's Soft-Cap Token Economy overseen by Gremory (@gremory): per-Shade daily token usage, soft caps (120K/run, 600K/day), active dispensations, and thrift advisories.",
+            description="Inspect Celestia's Soft-Cap Token Economy overseen by Gremory (@gremory): per-Shade daily token usage, soft caps (120K/run, 50M/day), active dispensations, and thrift advisories.",
             parameters={"type": "object", "properties": {}},
             tier=ToolTier.READ_ONLY,
             handler=_handle_economy_ledger,

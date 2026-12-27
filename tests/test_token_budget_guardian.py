@@ -390,7 +390,7 @@ async def test_heavenly_principles_and_conclave_manager_integration(tmp_path: Pa
     # Recording usage updates token_budget and enriches soft_cap summary
     rec = hp.record_shade_token_usage(
         "logos",
-        input_tokens=480_000,
+        input_tokens=int(DEFAULT_DAILY_SOFT_CAP_TOKENS * 0.80),
         cached_tokens=200_000,
         output_tokens=20_000,
         execution_source="private_accord",
@@ -785,6 +785,7 @@ async def test_shade_budget_monitor_mixin_and_shades_integration(
 
     # 3. HeavenlyPrinciples integration: soft_cap summary, economy status, and invoke_shade pre-cap throttle
     hp = HeavenlyPrinciples(state_path=tmp_path / "hp_pred.json")
+    hp.configure_soft_caps(daily_soft_cap_tokens=600_000)
     clock[0] = t0
     hp.record_shade_token_usage("logos", input_tokens=50_000, execution_source="private_accord")
     clock[0] = t0 + 600.0

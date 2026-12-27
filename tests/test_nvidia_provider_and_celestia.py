@@ -21,7 +21,7 @@ from core.providers import (
 )
 from core.router_intel import RoutingTelemetryEngine, estimate_cost_usd
 from core.shade_conclave import ShadeConclaveManager
-from core.shades import HeavenlyPrinciples
+from core.shades import DEFAULT_DAILY_SOFT_CAP_TOKENS, HeavenlyPrinciples
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 
@@ -201,7 +201,7 @@ async def test_nvidia_thinking_guard_and_celestia_short_json_calls(
         # 3) Gremory bypass LLM judgment & soft-cap token accounting on $0 NVIDIA
         rec_usage = hp.record_shade_token_usage(
             "life",
-            input_tokens=610_000,
+            input_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS + 10_000,
             output_tokens=15_000,
             provider="nvidia",
             model="nvidia/nemotron-3.5-super-vl-120b-a12b",
@@ -211,7 +211,7 @@ async def test_nvidia_thinking_guard_and_celestia_short_json_calls(
         assert rec_usage["est_cost_usd"] == 0.0
         life_sc = hp.get_shade("life")["soft_cap"]
         assert life_sc["over_daily_soft_cap"] is True
-        assert life_sc["daily_used_tokens"] == 625_000
+        assert life_sc["daily_used_tokens"] == DEFAULT_DAILY_SOFT_CAP_TOKENS + 25_000
 
         byp = await hp.request_token_bypass(
             "life",

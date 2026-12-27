@@ -17,6 +17,7 @@ import uuid
 
 from core.bus import Event, Priority
 from core.celestia_reflexes import ReflexEngine, TokenBudgetManager
+from core.shades import DEFAULT_DAILY_SOFT_CAP_TOKENS
 from core.tools.policy import normalize_trust_mode
 from core.tools.registry import ToolContext
 
@@ -1416,7 +1417,7 @@ class CelestiaAutonomyEngine:
                     continue
                 sc = sh_info.get("soft_cap") or {}
                 used = int(sc.get("daily_used_tokens") or 0)
-                eff_cap = max(1, int(sc.get("effective_daily_cap_tokens") or 600_000))
+                eff_cap = max(1, int(sc.get("effective_daily_cap_tokens") or DEFAULT_DAILY_SOFT_CAP_TOKENS))
                 pct = float(sc.get("daily_pct") or round((used / float(eff_cap)) * 100.0, 1))
                 last_mark = int(self._last_economy_intervention_tokens.get(sid, 0) or 0)
                 if used < last_mark:
@@ -3099,10 +3100,15 @@ class CelestiaAutonomyEngine:
                             and not cap_law_in_grace
                         ):
                             base_run = int(cd.get("baseline_run_cap") or 120_000)
-                            base_daily = int(cd.get("baseline_daily_cap") or 600_000)
+                            base_daily = int(cd.get("baseline_daily_cap") or DEFAULT_DAILY_SOFT_CAP_TOKENS)
+                            base_daily_lbl = (
+                                f"{base_daily // 1_000_000}M"
+                                if base_daily >= 1_000_000 and base_daily % 1_000_000 == 0
+                                else f"{base_daily // 1000}K"
+                            )
                             cap_res = await parliament.propose_bill(
                                 "heavenly_principles",
-                                title=f"Sovereign Baseline Soft-Cap Restoration Act ({base_run // 1000}K/{base_daily // 1000}K) [{audit_id[-4:]}]",
+                                title=f"Sovereign Baseline Soft-Cap Restoration Act ({base_run // 1000}K/{base_daily_lbl}) [{audit_id[-4:]}]",
                                 clause=(
                                     f"Restore Celestia soft token ceilings to the Sovereign baseline of "
                                     f"{base_run:,} tokens/run and {base_daily:,} tokens/day while keeping essential work unblocked."

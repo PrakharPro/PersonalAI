@@ -67,7 +67,7 @@ SOVEREIGN_MODEL_TIER: Final[str] = "agent"
 MAX_PERSONA_CHARS: Final[int] = 480
 MAX_EDICTS: Final[int] = 200
 DEFAULT_PER_RUN_SOFT_CAP_TOKENS: Final[int] = 120_000
-DEFAULT_DAILY_SOFT_CAP_TOKENS: Final[int] = 600_000
+DEFAULT_DAILY_SOFT_CAP_TOKENS: Final[int] = 50_000_000
 SOFT_CAP_ADVISORY_RATIO: Final[float] = 0.75
 MAX_TOKEN_ADVISORIES: Final[int] = 50
 MAX_TOKEN_DISPENSATIONS: Final[int] = 50
@@ -1788,6 +1788,7 @@ class HeavenlyPrinciples:
             "hard_cap_enabled": False,
             "per_run_soft_cap_tokens": DEFAULT_PER_RUN_SOFT_CAP_TOKENS,
             "daily_soft_cap_tokens": DEFAULT_DAILY_SOFT_CAP_TOKENS,
+            "daily_soft_cap_migrated_50m": True,
             "by_shade": {sid: self._default_shade_token_bucket() for sid in SHADE_IDS},
             "advisories": [],
             "dispensations": [],
@@ -1942,6 +1943,13 @@ class HeavenlyPrinciples:
                     base_ec["per_run_soft_cap_tokens"] = max(5_000, int(inc_ec["per_run_soft_cap_tokens"]))
                 if "daily_soft_cap_tokens" in inc_ec:
                     base_ec["daily_soft_cap_tokens"] = max(20_000, int(inc_ec["daily_soft_cap_tokens"]))
+                base_ec["daily_soft_cap_migrated_50m"] = bool(inc_ec.get("daily_soft_cap_migrated_50m", False))
+                migrated_50m = False
+                if not base_ec["daily_soft_cap_migrated_50m"]:
+                    if int(base_ec["daily_soft_cap_tokens"]) <= 3_000_000:
+                        base_ec["daily_soft_cap_tokens"] = DEFAULT_DAILY_SOFT_CAP_TOKENS
+                    base_ec["daily_soft_cap_migrated_50m"] = True
+                    migrated_50m = True
                 inc_by = inc_ec.get("by_shade")
                 if isinstance(inc_by, dict):
                     for sid in SHADE_IDS:
@@ -1966,6 +1974,8 @@ class HeavenlyPrinciples:
                 self._token_economy = base_ec
                 self._ensure_token_economy_day_locked()
                 self._sync_token_budget_locked(reset_ewma=False)
+                if migrated_50m:
+                    self._persist_locked()
         except Exception:
             logger.warning("Failed loading HeavenlyPrinciples state from %s", self._state_path, exc_info=True)
 
@@ -3735,7 +3745,7 @@ class HeavenlyPrinciples:
         if not canon:
             return {"ok": False, "approved": False, "error": f"Unknown shade_id: {requester_shade_id!r}"}
         clean_reason = " ".join(str(reason or task or "").split()).strip()
-        req_extra = max(30_000, min(600_000, int(requested_extra_tokens or 180_000)))
+        req_extra = max(30_000, min(10_000_000, int(requested_extra_tokens or 180_000)))
         essential = self.is_essential_workload(
             f"{clean_reason} {task}",
             execution_source=execution_source,

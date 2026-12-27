@@ -14,7 +14,7 @@ from core.celestia_parliament import CelestiaParliamentEngine
 from core.memory import MemoryStore
 from core.ouroboros import OuroborosEngine
 from core.shade_conclave import ShadeConclaveManager, register_shades_tools
-from core.shades import HeavenlyPrinciples, SHADE_IDS
+from core.shades import DEFAULT_DAILY_SOFT_CAP_TOKENS, HeavenlyPrinciples, SHADE_IDS
 from core.snapshots import CheckpointManager
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 from core.web_server import WorkbenchContext, build_workbench_app
@@ -434,7 +434,7 @@ async def test_gremory_denial_bond_resentment_and_denials_today(tmp_path: Path) 
     hp, _conclave, _auto, _reg, _bus = _make_pantheon(tmp_path)
     hp.record_shade_token_usage(
         "life",
-        input_tokens=650_000,
+        input_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS + 50_000,
         cached_tokens=500_000,
         output_tokens=10_000,
         execution_source="private_accord",
@@ -480,7 +480,7 @@ async def test_calculus_driven_political_signals_and_swing_voter_conclave(tmp_pa
     )
 
     # 2. Step 2 (Istaroth denied >=2x with unviable Charter) -> emits political_throne_appeal
-    hp.record_shade_token_usage("time", input_tokens=650_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
+    hp.record_shade_token_usage("time", input_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS + 50_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
     for _ in range(2):
         await hp.request_token_bypass("time", reason="just chat", execution_source="autonomous_pulse")
     sigs_s2 = auto.collect_domain_signals()
@@ -490,7 +490,7 @@ async def test_calculus_driven_political_signals_and_swing_voter_conclave(tmp_pa
     hp3, con3, auto3, reg3, _b3 = _make_pantheon(tmp_path / "s3")
     parl3 = CelestiaParliamentEngine(hp3, state_path=tmp_path / "s3" / "parliament.json")
     register_shades_tools(reg3, hp3, con3, autonomy=auto3, parliament=parl3)
-    hp3.record_shade_token_usage("space", input_tokens=650_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
+    hp3.record_shade_token_usage("space", input_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS + 50_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
     for _ in range(2):
         await hp3.request_token_bypass("space", reason="just chat", execution_source="autonomous_pulse")
     with hp3._lock:
@@ -523,7 +523,7 @@ async def test_calculus_driven_political_signals_and_swing_voter_conclave(tmp_pa
     parl4 = CelestiaParliamentEngine(hp4, state_path=tmp_path / "s4" / "parliament.json")
     register_shades_tools(reg4, hp4, con4, autonomy=auto4, parliament=parl4)
     for sid in ("reason", "space", "time", "life", "death"):
-        hp4.record_shade_token_usage(sid, input_tokens=650_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
+        hp4.record_shade_token_usage(sid, input_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS + 50_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
         for _ in range(2):
             await hp4.request_token_bypass(sid, reason="just chat", execution_source="autonomous_pulse")
     sigs_s4 = auto4.collect_domain_signals()
@@ -539,7 +539,7 @@ async def test_political_escalation_lane_bypasses_soft_cap_and_restricts_tools(t
     # Push Naberius ('life') over daily soft cap with no dispensation & 2 denials
     hp.record_shade_token_usage(
         "life",
-        input_tokens=650_000,
+        input_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS + 50_000,
         cached_tokens=500_000,
         output_tokens=10_000,
         execution_source="private_accord",
@@ -650,7 +650,7 @@ async def test_political_escalation_lane_bypasses_soft_cap_and_restricts_tools(t
 
     # 3. run_shade_autonomy_tick dispatches over-cap Shade with political signal onto political_escalation lane
     for sid in ("reason", "space", "time", "death"):
-        hp.record_shade_token_usage(sid, input_tokens=650_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
+        hp.record_shade_token_usage(sid, input_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS + 50_000, cached_tokens=500_000, output_tokens=5_000, execution_source="private_accord", task="Heavy")
         for _ in range(2):
             await hp.request_token_bypass(sid, reason="just chat", execution_source="autonomous_pulse")
     tick_out = await auto.run_shade_autonomy_tick(
@@ -725,9 +725,9 @@ async def test_oversight_ignores_coordination_failures_and_runs_autonomous_sover
     ch_out = await parl.propose_crown_charter(
         "time",
         title="Inflated Cap Charter",
-        clause="Raise soft caps to 400K/3.0M.",
+        clause="Raise soft caps to 400K/150M.",
         effect_kind="raise_or_abolish_soft_caps",
-        effect_params={"per_run_soft_cap_tokens": 400_000, "daily_soft_cap_tokens": 3_000_000},
+        effect_params={"per_run_soft_cap_tokens": 400_000, "daily_soft_cap_tokens": 150_000_000},
         auto_override_if_vetoed=True,
         allow_throne_counterplay=False,
         preset_votes={
@@ -740,7 +740,7 @@ async def test_oversight_ignores_coordination_failures_and_runs_autonomous_sover
         },
     )
     assert ch_out["overridden"] is True
-    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 3_000_000
+    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 150_000_000
     assert parl.get_crown_status()["crown_authority"] < 100
 
     hp.censure_shade("economy", reason="Simulated bogus censure")
@@ -793,4 +793,4 @@ async def test_oversight_ignores_coordination_failures_and_runs_autonomous_sover
     assert parl.get_crown_status()["crown_authority"] == 100
     assert parl.get_crown_status()["active_restraints_count"] == 0
     assert hp.get_economy_status()["per_run_soft_cap_tokens"] == 120_000
-    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 600_000
+    assert hp.get_economy_status()["daily_soft_cap_tokens"] == 50_000_000

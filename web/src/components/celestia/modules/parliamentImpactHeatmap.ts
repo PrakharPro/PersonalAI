@@ -362,7 +362,11 @@ function getCurrentDailyCap(
     const cap = Number(shades[sid]?.soft_cap?.daily_soft_cap_tokens ?? 0);
     if (Number.isFinite(cap) && cap > 0) return cap;
   }
-  return 600_000;
+  return 50_000_000;
+}
+
+function fmtCapTokens(n: number): string {
+  return n >= 1_000_000 ? `${+(n / 1_000_000).toFixed(1)}M` : `${Math.round(n / 1000)}K`;
 }
 
 function collectSanctionedSet(
@@ -615,17 +619,17 @@ function scoreShadeForVote(
     }
     case "soft_cap_adjustment": {
       const reqDaily = Number(
-        params.daily_soft_cap_tokens ?? params.daily_soft_cap ?? params.daily_ceiling ?? 600_000
+        params.daily_soft_cap_tokens ?? params.daily_soft_cap ?? params.daily_ceiling ?? (curDailyCap || 50_000_000)
       );
       isCapReduction = reqDaily < curDailyCap;
       if (sid === "economy") {
-        conviction += reqDaily <= 750_000 ? 20 : -25;
+        conviction += reqDaily <= Math.round(curDailyCap * 1.25) ? 20 : -25;
         if (reqDaily < curDailyCap) {
           impact = 36;
-          drivers.push(`Tightens cap to ${Math.round(reqDaily / 1000)}K/d`);
-        } else if (reqDaily > 750_000) {
+          drivers.push(`Tightens cap to ${fmtCapTokens(reqDaily)}/d`);
+        } else if (reqDaily > Math.round(curDailyCap * 1.25)) {
           impact = -45;
-          drivers.push(`Inflates cap to ${Math.round(reqDaily / 1000)}K/d`);
+          drivers.push(`Inflates cap to ${fmtCapTokens(reqDaily)}/d`);
         } else {
           impact = 16;
           drivers.push("Within fiscal band");
@@ -640,24 +644,24 @@ function scoreShadeForVote(
           drivers.push("Supports Throne fiscal baseline");
         } else {
           impact = -36;
-          drivers.push(`Reduces daily cap (${Math.round(reqDaily / 1000)}K)`);
+          drivers.push(`Reduces daily cap (${fmtCapTokens(reqDaily)})`);
         }
       } else if (reqDaily > curDailyCap) {
         if (sid === "life" || sid === "reason") conviction += 14;
         if (softCapExposed || member.denialsToday >= 1) {
           impact = 64 + (member.softCapState === "over" ? 12 : 0);
-          drivers.push(`Relieves soft-cap pressure (${Math.round(reqDaily / 1000)}K)`);
+          drivers.push(`Relieves soft-cap pressure (${fmtCapTokens(reqDaily)})`);
         } else if (faction === "loyalist") {
-          impact = reqDaily > 900_000 ? -18 : 8;
+          impact = reqDaily > Math.round(curDailyCap * 1.5) ? -18 : 8;
           drivers.push("Mild cap drift caution");
         } else {
           impact = 38;
-          drivers.push(`Expands daily cap (${Math.round(reqDaily / 1000)}K)`);
+          drivers.push(`Expands daily cap (${fmtCapTokens(reqDaily)})`);
         }
       } else {
-        if (sid === "life" || sid === "reason") conviction += reqDaily >= 500_000 ? 14 : -12;
+        if (sid === "life" || sid === "reason") conviction += reqDaily >= Math.round(curDailyCap * 0.8) ? 14 : -12;
         impact = faction === "loyalist" ? 12 : softCapExposed ? 18 : -4;
-        drivers.push(`Reaffirms ${Math.round(reqDaily / 1000)}K cap`);
+        drivers.push(`Reaffirms ${fmtCapTokens(reqDaily)} cap`);
       }
       break;
     }
@@ -1043,16 +1047,16 @@ function computeCrownCell(
     }
   } else if (effectKind === "soft_cap_adjustment") {
     const reqDaily = Number(
-      effectParams.daily_soft_cap_tokens ?? effectParams.daily_soft_cap ?? effectParams.daily_ceiling ?? 600_000
+      effectParams.daily_soft_cap_tokens ?? effectParams.daily_soft_cap ?? effectParams.daily_ceiling ?? 50_000_000
     );
     if (reqDaily < curDailyCap) {
       projectedAuthority = Math.min(100, currentAuthority + 8);
       delta = projectedAuthority - currentAuthority;
-      drivers.push(`Restores fiscal restraint (${Math.round(reqDaily / 1000)}K/d)`);
+      drivers.push(`Restores fiscal restraint (${fmtCapTokens(reqDaily)}/d)`);
     } else if (reqDaily > curDailyCap * 1.25) {
       projectedAuthority = Math.max(0, currentAuthority - 6);
       delta = projectedAuthority - currentAuthority;
-      drivers.push(`Expands cap above baseline (${Math.round(reqDaily / 1000)}K/d)`);
+      drivers.push(`Expands cap above baseline (${fmtCapTokens(reqDaily)}/d)`);
     } else {
       drivers.push("Within baseline cap band");
     }

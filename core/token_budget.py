@@ -29,7 +29,7 @@ logger = logging.getLogger("desktop_friend.token_budget")
 
 PROJECT_ROOT: Final[Path] = Path(__file__).resolve().parent.parent
 DEFAULT_TOKEN_BUDGET_STATE_PATH: Final[Path] = PROJECT_ROOT / "data" / "token_budget.json"
-DEFAULT_DAILY_SOFT_CAP_TOKENS: Final[int] = 600_000
+DEFAULT_DAILY_SOFT_CAP_TOKENS: Final[int] = 50_000_000
 DEFAULT_SOFT_THRESHOLD_RATIO: Final[float] = 0.75
 DEFAULT_HARD_THRESHOLD_RATIO: Final[float] = 0.95
 DEFAULT_EWMA_ALPHA: Final[float] = 0.35

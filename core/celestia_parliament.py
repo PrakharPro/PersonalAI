@@ -107,7 +107,8 @@ MAX_COMPLAINTS_HISTORY: Final[int] = 80
 DEFAULT_DEFEAT_COOLDOWN_S: Final[float] = 2700.0
 DEFAULT_ENACTED_EFFECT_COOLDOWN_S: Final[float] = 2700.0
 DEFAULT_SOVEREIGN_RUN_CAP: Final[int] = 120_000
-DEFAULT_SOVEREIGN_DAILY_CAP: Final[int] = 600_000
+DEFAULT_SOVEREIGN_DAILY_CAP: Final[int] = 50_000_000
+MAX_SOVEREIGN_DAILY_CAP: Final[int] = 200_000_000
 
 ENACTED_COOLDOWN_EXEMPT_EFFECTS: Final[frozenset[str]] = frozenset(
     {"general_statute", "repeal_law", "restore_crown_authority"}
@@ -254,6 +255,7 @@ class CelestiaParliamentEngine:
         self._enacted_effect_cooldown_s: float = max(1.0, float(enacted_effect_cooldown_s))
         self._sovereign_baseline_run_cap: int = max(30_000, int(sovereign_baseline_run_cap))
         self._sovereign_baseline_daily_cap: int = max(100_000, int(sovereign_baseline_daily_cap))
+        self._sovereign_baseline_migrated_50m: bool = True
         self._lock = threading.RLock()
         self._bills: list[dict[str, Any]] = []
         self._laws: list[dict[str, Any]] = []
@@ -409,8 +411,16 @@ class CelestiaParliamentEngine:
                 }
             if raw.get("sovereign_baseline_run_cap") is not None:
                 self._sovereign_baseline_run_cap = max(30_000, int(raw["sovereign_baseline_run_cap"]))
+            migrated_50m = bool(raw.get("sovereign_baseline_migrated_50m", False))
             if raw.get("sovereign_baseline_daily_cap") is not None:
                 self._sovereign_baseline_daily_cap = max(100_000, int(raw["sovereign_baseline_daily_cap"]))
+            if not migrated_50m:
+                if self._sovereign_baseline_daily_cap <= 3_000_000:
+                    self._sovereign_baseline_daily_cap = DEFAULT_SOVEREIGN_DAILY_CAP
+                self._sovereign_baseline_migrated_50m = True
+                self._persist_locked()
+            else:
+                self._sovereign_baseline_migrated_50m = True
         except Exception:
             logger.warning("Failed loading Celestia Parliament state from %s", self._state_path, exc_info=True)
 
@@ -423,6 +433,7 @@ class CelestiaParliamentEngine:
             "requires_throne_stamp": True,
             "sovereign_baseline_run_cap": self._sovereign_baseline_run_cap,
             "sovereign_baseline_daily_cap": self._sovereign_baseline_daily_cap,
+            "sovereign_baseline_migrated_50m": self._sovereign_baseline_migrated_50m,
             "crown_authority": self._crown_authority,
             "sovereign_capital": self._sovereign_capital,
             "palace_scandal": self._palace_scandal,
@@ -493,7 +504,7 @@ class CelestiaParliamentEngine:
             if per_run_soft_cap_tokens is not None:
                 self._sovereign_baseline_run_cap = max(30_000, min(500_000, int(per_run_soft_cap_tokens)))
             if daily_soft_cap_tokens is not None:
-                self._sovereign_baseline_daily_cap = max(100_000, min(3_000_000, int(daily_soft_cap_tokens)))
+                self._sovereign_baseline_daily_cap = max(100_000, min(MAX_SOVEREIGN_DAILY_CAP, int(daily_soft_cap_tokens)))
             out = {
                 "ok": True,
                 "per_run_soft_cap_tokens": self._sovereign_baseline_run_cap,
@@ -1499,13 +1510,17 @@ class CelestiaParliamentEngine:
             reg_params = {}
         elif denials_today >= 1 or over_cap or approaching_cap:
             reg_eff = "soft_cap_adjustment"
-            reg_params = {"daily_soft_cap_tokens": 600_000 if canon == "economy" else 900_000}
+            reg_params = {
+                "daily_soft_cap_tokens": self._sovereign_baseline_daily_cap if canon == "economy" else int(self._sovereign_baseline_daily_cap * 1.5)
+            }
         else:
             reg_eff = "general_statute"
             reg_params = {}
 
         if reg_eff == "soft_cap_adjustment" and not reg_params:
-            reg_params = {"daily_soft_cap_tokens": 600_000 if canon == "economy" else 900_000}
+            reg_params = {
+                "daily_soft_cap_tokens": self._sovereign_baseline_daily_cap if canon == "economy" else int(self._sovereign_baseline_daily_cap * 1.5)
+            }
 
         regular_bill = self._simulate_whip_track(
             sponsor_id=canon,
@@ -2332,21 +2347,21 @@ class CelestiaParliamentEngine:
                 effect_params.get("daily_soft_cap_tokens")
                 or effect_params.get("daily_soft_cap")
                 or effect_params.get("daily_ceiling")
-                or 600_000
+                or self._sovereign_baseline_daily_cap
             )
             req_daily = int(req_daily_raw)
             cur_econ = self._hp.get_economy_status() if hasattr(self._hp, "get_economy_status") else {}
-            cur_daily = int(cur_econ.get("daily_soft_cap_tokens") or 600_000)
+            cur_daily = int(cur_econ.get("daily_soft_cap_tokens") or self._sovereign_baseline_daily_cap)
             is_cap_reduction = req_daily < cur_daily
             if voter_id == "economy":
-                score += 20 if req_daily <= 750_000 else -25
+                score += 20 if req_daily <= int(self._sovereign_baseline_daily_cap * 1.25) else -25
             elif is_cap_reduction:
                 # Cap-reduction / baseline-restoration bills pit Crown loyalty against resentment
                 v_resent = int(v_shade.get("resentment") or 0)
                 v_loyal = int(v_shade.get("loyalty") or 80)
                 score = (v_loyal - 70) - (v_resent // 2) + (bond // 6 if sponsor_id in SHADE_IDS else 0)
             elif voter_id in ("life", "reason"):
-                score += 14 if req_daily >= 500_000 else -12
+                score += 14 if req_daily >= int(self._sovereign_baseline_daily_cap * 0.8) else -12
         elif effect_kind == "rivalry_truce":
             if int(v_shade.get("resentment") or 0) >= 65:
                 score -= 16
@@ -3127,7 +3142,7 @@ class CelestiaParliamentEngine:
                 else (params.get("daily_soft_cap") if params.get("daily_soft_cap") is not None else params.get("daily_ceiling"))
             )
             eff_run = max(30_000, min(500_000, int(run_cap))) if run_cap is not None else None
-            eff_day = max(150_000, min(3_000_000, int(day_cap))) if day_cap is not None else None
+            eff_day = max(150_000, min(MAX_SOVEREIGN_DAILY_CAP, int(day_cap))) if day_cap is not None else None
             if eff_run is not None or eff_day is not None:
                 self._hp.configure_soft_caps(per_run_soft_cap_tokens=eff_run, daily_soft_cap_tokens=eff_day)
                 if isinstance(law, dict) and isinstance(law.get("effect_params"), dict):
@@ -3232,10 +3247,10 @@ class CelestiaParliamentEngine:
                 params.get("daily_soft_cap_tokens")
                 or params.get("daily_soft_cap")
                 or params.get("daily_ceiling")
-                or 1_800_000
+                or int(self._sovereign_baseline_daily_cap * 2)
             )
             run_cap = max(30_000, min(500_000, int(raw_run)))
-            day_cap = max(100_000, min(3_000_000, int(raw_day)))
+            day_cap = max(100_000, min(MAX_SOVEREIGN_DAILY_CAP, int(raw_day)))
             self._hp.configure_soft_caps(per_run_soft_cap_tokens=run_cap, daily_soft_cap_tokens=day_cap)
             if isinstance(law, dict) and isinstance(law.get("effect_params"), dict):
                 law["effect_params"]["applied_run_cap_tokens"] = run_cap
@@ -3327,7 +3342,7 @@ class CelestiaParliamentEngine:
             low_clause = f"{bill_snap['title']} {bill_snap['clause']}".lower()
             reckless_cap = (
                 bill_snap.get("effect_kind") == "soft_cap_adjustment"
-                and int((bill_snap.get("effect_params") or {}).get("daily_soft_cap_tokens") or 600_000) > 1_500_000
+                and int((bill_snap.get("effect_params") or {}).get("daily_soft_cap_tokens") or self._sovereign_baseline_daily_cap) > int(self._sovereign_baseline_daily_cap * 2.5)
             )
             subverts_throne = bool(
                 re.search(r"\b(?:abolish\s+the\s+throne|strip\s+heavenly\s+principles|disable\s+essential\s+safeguard|unlimited\s+subagents)\b", low_clause)

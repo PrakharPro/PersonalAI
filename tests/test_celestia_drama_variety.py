@@ -445,9 +445,9 @@ async def test_blackboard_advisory_deduplication_and_constitutional_grace_window
     ch = await parliament.propose_crown_charter(
         "time",
         title="Fresh Cap Charter",
-        clause="Raise soft caps to 400K/3.0M.",
+        clause="Raise soft caps to 400K/150M.",
         effect_kind="raise_or_abolish_soft_caps",
-        effect_params={"per_run_soft_cap_tokens": 400_000, "daily_soft_cap_tokens": 3_000_000},
+        effect_params={"per_run_soft_cap_tokens": 400_000, "daily_soft_cap_tokens": 150_000_000},
         auto_override_if_vetoed=True,
         allow_throne_counterplay=False,
         preset_votes={

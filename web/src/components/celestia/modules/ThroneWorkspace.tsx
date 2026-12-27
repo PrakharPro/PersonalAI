@@ -3453,7 +3453,13 @@ export function ThroneWorkspace({
                       {shade.id === "economy" ? "IRON CHANCELLOR" : "SOFT CAP"}
                     </span>
                     <span className="text-[var(--cel-text-1)] shrink-0">
-                      {Math.round((shade.soft_cap.daily_used_tokens || 0) / 1000)}K / {Math.round((shade.soft_cap.effective_daily_cap_tokens || 600000) / 1000)}K tok
+                      {(() => {
+                        const fmtTok = (n: number) =>
+                          n >= 1_000_000
+                            ? `${+(n / 1_000_000).toFixed(1)}M`
+                            : `${Math.round(n / 1000)}K`;
+                        return `${fmtTok(shade.soft_cap.daily_used_tokens || 0)} / ${fmtTok(shade.soft_cap.effective_daily_cap_tokens || 50_000_000)} tok`;
+                      })()}
                     </span>
                   </div>
                 )}

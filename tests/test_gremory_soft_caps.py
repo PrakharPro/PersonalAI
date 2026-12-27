@@ -47,7 +47,7 @@ def test_gremory_sixth_shade_and_universal_soft_cap_awareness(tmp_path: Path) ->
         sp = hp.compile_entity_system_prompt(sid, task="Inspect files")
         assert "Gremory" in sp
         assert "120,000" in sp
-        assert "600,000" in sp
+        assert f"{DEFAULT_DAILY_SOFT_CAP_TOKENS:,}" in sp
         if sid != "economy":
             assert "request_token_bypass" in sp
 
@@ -86,10 +86,10 @@ async def test_soft_cap_advisories_essential_protection_and_gremory_bypass_judgm
     assert rec["advisory"]["severity"] == "soft_cap_exceeded"
     assert hp.get_shade("life")["soft_cap"]["advisories_count"] >= 1
 
-    # 2. Push Naberius ('life') over the 600K daily soft cap
+    # 2. Push Naberius ('life') over the daily soft cap
     hp.record_shade_token_usage(
         "life",
-        input_tokens=500_000,
+        input_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS,
         cached_tokens=400_000,
         output_tokens=10_000,
         execution_source="private_accord",
@@ -239,8 +239,8 @@ async def test_gremory_wakes_for_overcap_siblings_ignores_blackboard_false_essen
     )
     assert hp.is_essential_workload(routine_pulse_prompt, execution_source="autonomous_pulse", requester="life") is False
 
-    # Push Naberius to 160% of daily soft cap (960K / 600K) — record_shade_token_usage sets advisories_count >= 1
-    hp.record_shade_token_usage("life", input_tokens=950_000, cached_tokens=700_000, output_tokens=10_000, execution_source="autonomous_pulse")
+    # Push Naberius to ~160% of daily soft cap — record_shade_token_usage sets advisories_count >= 1
+    hp.record_shade_token_usage("life", input_tokens=int(DEFAULT_DAILY_SOFT_CAP_TOKENS * 1.6), cached_tokens=700_000, output_tokens=10_000, execution_source="autonomous_pulse")
     assert hp.get_shade("life")["soft_cap"]["over_daily_soft_cap"] is True
     assert hp.get_shade("life")["soft_cap"]["advisories_count"] >= 1
 
@@ -300,8 +300,8 @@ async def test_gremory_strict_mode_blocks_keyword_loopholes_vague_reasons_and_re
     assert hp.is_essential_workload("Any user request", execution_source="interactive", requester="user") is True
     assert hp.is_essential_workload("Fix damage from bad edit", execution_source="remediation", requester="heavenly_principles") is True
 
-    # Push Istaroth just over daily soft cap (620K / 600K)
-    hp.record_shade_token_usage("time", input_tokens=610_000, cached_tokens=400_000, output_tokens=10_000, execution_source="private_accord")
+    # Push Istaroth just over daily soft cap
+    hp.record_shade_token_usage("time", input_tokens=DEFAULT_DAILY_SOFT_CAP_TOKENS + 20_000, cached_tokens=400_000, output_tokens=10_000, execution_source="private_accord")
 
     # 2. Vague quota increase reason -> STRICT DENIAL
     vague = await hp.request_token_bypass(
@@ -337,8 +337,8 @@ async def test_gremory_strict_mode_blocks_keyword_loopholes_vague_reasons_and_re
     assert c3["approved"] is False
     assert c3["decision"] == "deny"
 
-    # 6. Push Naberius to >= 150% (950K / 600K) -> non-essential private_accord is STRICTLY DENIED even with 0 prior dispensations
-    hp.record_shade_token_usage("life", input_tokens=940_000, cached_tokens=700_000, output_tokens=10_000, execution_source="private_accord")
+    # 6. Push Naberius to >= 150% -> non-essential private_accord is STRICTLY DENIED even with 0 prior dispensations
+    hp.record_shade_token_usage("life", input_tokens=int(DEFAULT_DAILY_SOFT_CAP_TOKENS * 1.6), cached_tokens=700_000, output_tokens=10_000, execution_source="private_accord")
     over150 = await hp.request_token_bypass(
         "life",
         reason="Synthesize skill from playbook in skills/foo.py for mtg_12345678",
@@ -346,4 +346,65 @@ async def test_gremory_strict_mode_blocks_keyword_loopholes_vague_reasons_and_re
     )
     assert over150["approved"] is False
     assert over150["decision"] == "deny"
+
+
+def test_fifty_million_daily_soft_cap_defaults_clamps_and_legacy_migration(tmp_path: Path) -> None:
+    import json
+    from core.celestia_parliament import CelestiaParliamentEngine, DEFAULT_SOVEREIGN_DAILY_CAP
+    from core.celestia_reflexes import TokenBudgetManager as ReflexTokenBudgetManager
+    from core.token_budget import DEFAULT_DAILY_SOFT_CAP_TOKENS as TB_DEFAULT_DAILY_SOFT_CAP
+
+    assert DEFAULT_DAILY_SOFT_CAP_TOKENS == 50_000_000
+    assert TB_DEFAULT_DAILY_SOFT_CAP == 50_000_000
+    assert DEFAULT_SOVEREIGN_DAILY_CAP == 50_000_000
+    assert ReflexTokenBudgetManager().get_status()["daily_soft_cap_tokens"] == 50_000_000
+
+    # Fresh HeavenlyPrinciples assigns 50M daily soft cap to every Shade
+    fresh_hp = HeavenlyPrinciples(state_path=tmp_path / "hp_fresh.json")
+    for sid in SHADE_IDS:
+        assert fresh_hp.get_shade(sid)["soft_cap"]["effective_daily_cap_tokens"] == 50_000_000
+
+    # Legacy persisted state (600K, no migration flag) auto-migrates to 50M while preserving usage
+    hp_path = tmp_path / "hp_legacy.json"
+    hp_path.write_text(
+        json.dumps(
+            {
+                "token_economy": {
+                    "date": fresh_hp._utc_day_str(),
+                    "per_run_soft_cap_tokens": 120_000,
+                    "daily_soft_cap_tokens": 600_000,
+                    "by_shade": {
+                        "life": {
+                            "daily_input_tokens": 2_000_000,
+                            "daily_output_tokens": 46_591,
+                            "daily_total_tokens": 2_046_591,
+                            "runs_today": 10,
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    migrated_hp = HeavenlyPrinciples(state_path=hp_path)
+    assert migrated_hp.get_economy_status()["daily_soft_cap_tokens"] == 50_000_000
+    life_sc = migrated_hp.get_shade("life")["soft_cap"]
+    assert life_sc["daily_used_tokens"] == 2_046_591
+    assert life_sc["over_daily_soft_cap"] is False
+    assert json.loads(hp_path.read_text(encoding="utf-8"))["token_economy"]["daily_soft_cap_migrated_50m"] is True
+
+    # Legacy parliament state auto-migrates to 50M and supports values > 3M without clamping
+    parl_path = tmp_path / "parl_legacy.json"
+    parl_path.write_text(json.dumps({"sovereign_baseline_daily_cap": 600_000}), encoding="utf-8")
+    parl = CelestiaParliamentEngine(migrated_hp, state_path=parl_path)
+    assert parl.evaluate_sovereign_threat()["cap_drift"]["baseline_daily_cap"] == 50_000_000
+    assert json.loads(parl_path.read_text(encoding="utf-8"))["sovereign_baseline_migrated_50m"] is True
+
+    assert parl.configure_sovereign_baseline(daily_soft_cap_tokens=50_000_000)["daily_soft_cap_tokens"] == 50_000_000
+    assert parl.configure_sovereign_baseline(daily_soft_cap_tokens=100_000_000)["daily_soft_cap_tokens"] == 100_000_000
+
+    # Explicit post-migration soft cap persists faithfully across reloads
+    migrated_hp.configure_soft_caps(daily_soft_cap_tokens=25_000_000)
+    reloaded_hp = HeavenlyPrinciples(state_path=hp_path)
+    assert reloaded_hp.get_economy_status()["daily_soft_cap_tokens"] == 25_000_000
 

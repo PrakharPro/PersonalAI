@@ -231,7 +231,7 @@ class TokenBudgetManager:
         compute_governor: Any = None,
         bus: Any = None,
         per_run_soft_cap_tokens: int = 120_000,
-        daily_soft_cap_tokens: int = 600_000,
+        daily_soft_cap_tokens: int = 50_000_000,
     ) -> None:
         self._hp = hp
         self._token_optimizer = token_optimizer

@@ -415,7 +415,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
   const [billTitle, setBillTitle] = useState("");
   const [billClause, setBillClause] = useState("");
   const [effectKind, setEffectKind] = useState<string>("mandatory_attendance");
-  const [dailyCapParam, setDailyCapParam] = useState<number>(600000);
+  const [dailyCapParam, setDailyCapParam] = useState<number>(50_000_000);
   const [autoThroneStamp, setAutoThroneStamp] = useState<boolean>(false);
 
   // New Rebellion / Crown Charter drawer
@@ -425,7 +425,7 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
   const [charterTitle, setCharterTitle] = useState("");
   const [charterClause, setCharterClause] = useState("");
   const [charterAbolishCaps, setCharterAbolishCaps] = useState<boolean>(false);
-  const [charterDailyCap, setCharterDailyCap] = useState<number>(1800000);
+  const [charterDailyCap, setCharterDailyCap] = useState<number>(100_000_000);
   const [charterAutoOverride, setCharterAutoOverride] = useState<boolean>(true);
 
   // New Throne Complaint drawer
@@ -1208,9 +1208,10 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
                   <input
                     type="number"
                     min={100000}
-                    step={100000}
+                    max={200000000}
+                    step={1000000}
                     value={charterDailyCap}
-                    onChange={(e) => setCharterDailyCap(Number(e.target.value) || 1800000)}
+                    onChange={(e) => setCharterDailyCap(Number(e.target.value) || 100_000_000)}
                     className="w-32 px-2 py-1 rounded border font-mono text-[11.5px]"
                     style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
                   />
@@ -1350,10 +1351,10 @@ export function ParliamentWorkspace({ density, isCompactStage }: CelestiaModuleS
               <input
                 type="number"
                 min={150000}
-                max={2000000}
-                step={50000}
+                max={200000000}
+                step={1000000}
                 value={dailyCapParam}
-                onChange={(e) => setDailyCapParam(Number(e.target.value) || 600000)}
+                onChange={(e) => setDailyCapParam(Number(e.target.value) || 50_000_000)}
                 className="w-full px-2.5 py-1.5 rounded-[var(--cel-r-control)] border text-[12px] font-mono"
                 style={{ backgroundColor: "var(--cel-deck)", borderColor: "var(--cel-hairline)", color: "var(--cel-text-1)" }}
               />
