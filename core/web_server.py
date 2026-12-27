@@ -35,6 +35,7 @@ from core.bus import Event, Priority
 from core.providers import list_provider_catalog
 from core.telemetry_router import build_telemetry_handlers
 from core.threads_router import build_thread_handlers
+from core.web_server_mind_routes import build_mind_routes
 from core.rsi.config import assert_git_repo_root, is_forbidden_secret_path, sanitize_rsi_text
 from core.tools.approval_cards import build_approval_card
 from core.tools.policy import normalize_trust_mode
@@ -9450,6 +9451,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         *__import__("core.rsi.athena.routes", fromlist=["build_athena_routes"]).build_athena_routes(
             wctx, to_jsonable=_to_jsonable
         ),
+        *build_mind_routes(wctx, resolve_repo_root=_get_repo_root, to_jsonable=_to_jsonable),
         Route("/api/projects/runs/{run_id}/logs", api_project_run_logs, methods=["GET"]),
         Route("/api/projects/runs/{run_id}/diff", api_project_run_diff, methods=["GET"]),
         Route("/api/rsi/runs/{run_id}/diff", api_rsi_run_diff, methods=["GET"]),
