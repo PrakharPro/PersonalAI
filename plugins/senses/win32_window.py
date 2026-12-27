@@ -114,13 +114,24 @@ def evaluate_fullscreen_state(
 
 _SNAPSHOT_HOOKS_LOCK = threading.RLock()
 _SNAPSHOT_HOOKS: list[Callable[[FullscreenSnapshot], Any]] = []
+_LAST_SNAPSHOT: FullscreenSnapshot | None = None
 
 
-def register_snapshot_hook(callback: Callable[[FullscreenSnapshot], Any]) -> Callable[[], None]:
+def register_snapshot_hook(
+    callback: Callable[[FullscreenSnapshot], Any],
+    *,
+    replay_last: bool = False,
+) -> Callable[[], None]:
     """Idempotently register an event-driven hook invoked after live snapshot capture."""
     with _SNAPSHOT_HOOKS_LOCK:
         if callback not in _SNAPSHOT_HOOKS:
             _SNAPSHOT_HOOKS.append(callback)
+        last = _LAST_SNAPSHOT if replay_last else None
+    if last is not None:
+        try:
+            callback(last)
+        except Exception:
+            logger.debug("Snapshot hook replay failed", exc_info=True)
     return lambda: unregister_snapshot_hook(callback)
 
 
@@ -134,9 +145,9 @@ def unregister_snapshot_hook(callback: Callable[[FullscreenSnapshot], Any]) -> N
 
 
 def _notify_snapshot_hooks(snapshot: FullscreenSnapshot) -> None:
-    if not _SNAPSHOT_HOOKS:
-        return
     with _SNAPSHOT_HOOKS_LOCK:
+        global _LAST_SNAPSHOT
+        _LAST_SNAPSHOT = snapshot
         hooks = tuple(_SNAPSHOT_HOOKS)
     for hook in hooks:
         try:
@@ -495,6 +506,7 @@ class Win32WindowSense:
                     priority=Priority.CRITICAL,
                 )
             )
+            _notify_snapshot_hooks(snapshot)
         elif not decision.is_fullscreen and self._fullscreen_active:
             prev_process = self._fs_active_process
             prev_title = self._fs_active_title
@@ -527,6 +539,7 @@ class Win32WindowSense:
                     priority=Priority.HIGH,
                 )
             )
+            _notify_snapshot_hooks(snapshot)
         return self._fullscreen_active
 
     def _start_watchdog(self) -> None:
