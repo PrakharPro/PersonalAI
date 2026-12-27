@@ -15,7 +15,7 @@ from typing import Any, Final
 from core.cognition import pareto_evolver
 from core.instruments import claim_verifier_instrument
 from core.synapses import venv_lab_bench_synapse
-from core.tools import lab_bench_call_graph_hook, venv_ast_signature_hook, venv_redacted_sense as redacted_sense
+from core.tools import experiment_runner, lab_bench_call_graph_hook, venv_ast_signature_hook, venv_redacted_sense as redacted_sense
 from core.tools.workspace import is_reparse_or_junction
 
 _CODE_GEN_MODES: Final[frozenset[str]] = frozenset({"code_gen", "codegen", "claim_verify"})
@@ -392,6 +392,19 @@ def run_lab_experiment(
                 min_correctness=min_correctness,
                 seed=seed,
                 evaluator=evaluator,
+                deadline=deadline,
+            )
+        elif eff_mode in ("experiment", "contained_experiment", "sandbox"):
+            res = experiment_runner.run_contained_experiment(
+                workspace_root,
+                script_path=path,
+                code=generated_code,
+                script_args=script_args,
+                stdin_text=stdin_text,
+                venv_package=venv_package,
+                venv_symbol=venv_symbol,
+                venv_path=venv_path,
+                timeout_s=eff_timeout,
                 deadline=deadline,
             )
         elif eff_mode in ("script", "execute", "live"):
