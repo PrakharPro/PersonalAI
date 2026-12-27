@@ -15,6 +15,7 @@ import tempfile
 import time
 from typing import Any
 
+from core.cognition.godel_lineage_archive import GodelLineageArchive, classify_gear, classify_loc_bin
 from core.cognition.held_out_vault import (
     VaultEvaluationReport,
     evaluate_policy_on_vault,
@@ -294,7 +295,7 @@ def evaluate_held_out_vault(
     )
 
 
-def compare_candidates(baseline_prompt: str, candidate_prompt: str, *, domain: str = "general", lessons: Sequence[str] = (), telemetry: Mapping[str, Any] | None = None, baseline_route: Mapping[str, Any] | None = None, candidate_route: Mapping[str, Any] | None = None, cases: Sequence[ReplayCase] | None = None, registry: ToolRegistry | None = None, tool_ctx: ToolContext | None = None, min_delta: float = 0.0, max_case_regression: float = 8.0, max_latency_increase_ms: float = 1500.0, held_out_vault: tuple[str | Path, str] | None = None) -> ReplayDeltaVerdict:
+def compare_candidates(baseline_prompt: str, candidate_prompt: str, *, domain: str = "general", lessons: Sequence[str] = (), telemetry: Mapping[str, Any] | None = None, baseline_route: Mapping[str, Any] | None = None, candidate_route: Mapping[str, Any] | None = None, cases: Sequence[ReplayCase] | None = None, registry: ToolRegistry | None = None, tool_ctx: ToolContext | None = None, min_delta: float = 0.0, max_case_regression: float = 8.0, max_latency_increase_ms: float = 1500.0, held_out_vault: tuple[str | Path, str] | None = None, lineage_archive: GodelLineageArchive | None = None, parent_variant_id: str | None = None) -> ReplayDeltaVerdict:
     dom = _norm_domain(domain)
     base = score_candidate(baseline_prompt, domain=dom, lessons=lessons, telemetry=telemetry, route_config=baseline_route, cases=cases, registry=registry, tool_ctx=tool_ctx)
     cand = score_candidate(candidate_prompt, domain=dom, lessons=lessons, telemetry=telemetry, route_config=candidate_route, cases=cases, registry=registry, tool_ctx=tool_ctx)
@@ -326,4 +327,15 @@ def compare_candidates(baseline_prompt: str, candidate_prompt: str, *, domain: s
             accepted, reason = False, "held_out_vault_tampered"
         elif not vault_report.passed:
             accepted, reason = False, f"held_out_vault_failed:{vault_report.passed_cases}/{vault_report.total_cases}"
+    if lineage_archive is not None:
+        lineage_archive.record_variant(
+            domain=dom,
+            gear=classify_gear(cand.route_name, has_replay=True, has_lessons=bool(lessons)),
+            loc_bin=classify_loc_bin(cand.token_count),
+            score=round(cand.score / 100.0, 4),
+            parent_id=parent_variant_id,
+            summary=f"replay_arena {reason} (delta={score_delta:+.2f})",
+            source="replay_arena",
+            metadata={"accepted": accepted, "score_delta": score_delta, "pass_rate": cand.pass_rate, "reason": reason},
+        )
     return ReplayDeltaVerdict(dom, base.score, cand.score, score_delta, latency_delta_ms, regressed, accepted, reason, base, cand)
