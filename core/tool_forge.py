@@ -15,7 +15,7 @@ from typing import Any, Mapping, Sequence
 
 from core.bus import Event, Priority
 from core.cognition import ast_synthesis_compiler
-from core.tools import forge_bench
+from core.tools import behavioral_compiler, forge_bench
 from core.tools.forge_registry_sibling import (
     ensure_forge_registered,
     get_tool_forge as _sibling_get_tool_forge,
@@ -352,6 +352,50 @@ class ToolForge:
             mod_path,
             on_invocation=self._record_invocation,
         )
+
+    def register_skill(
+        self,
+        name: str,
+        description: str,
+        code: str,
+        *,
+        parameters: Mapping[str, Any] | None = None,
+        test_cases: Sequence[Mapping[str, Any]] | None = None,
+        workspace_root: Path | None = None,
+        test_code: str = "",
+        tier: str = "SAFE_WRITE",
+        overwrite: bool = True,
+        require_non_echo: bool = True,
+    ) -> dict[str, Any]:
+        """Verify a skill with varying inputs via behavioral_compiler before finalizing registration."""
+        verification = behavioral_compiler.verify_skill_execution(
+            code,
+            parameters=parameters,
+            test_cases=test_cases,
+            workspace_root=workspace_root,
+            require_non_echo=require_non_echo,
+        )
+        if not verification.get("ok"):
+            return {
+                "ok": False,
+                "stage": str(verification.get("stage") or "behavioral_verification"),
+                "error": str(verification.get("reason") or "Behavioral skill verification failed."),
+                "behavioral_verification": verification,
+            }
+        res = self.forge_tool(
+            name,
+            description,
+            parameters,
+            code,
+            workspace_root=workspace_root,
+            test_code=test_code,
+            test_cases=test_cases,
+            verify_behavior=False,
+            tier=tier,
+            overwrite=overwrite,
+        )
+        res["behavioral_verification"] = verification
+        return res
 
     def forge_tool(
         self,

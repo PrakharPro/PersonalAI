@@ -26,6 +26,10 @@ from core.tools.workspace import (
     hidden_window_creationflags,
     resolve_console_python,
 )
+from core.tools.workspace_shell_introspection_hook import (
+    record_shell_command,
+    register_shell_introspection_tool,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -797,6 +801,7 @@ async def _handle_shell_exec(args: dict[str, Any], ctx: ToolContext) -> ToolResu
                 "stdout": stdout_s,
                 "stderr": stderr_s,
             }
+            record_shell_command(command=command, shell=payload["shell"], cwd=updated_cwd, thread_id=tid, exit_code=rc, duration_ms=elapsed_ms, timed_out=timed_out)
             return ToolResult(
                 ok=ok,
                 output=json.dumps(payload, ensure_ascii=False),
@@ -852,6 +857,7 @@ async def _handle_shell_exec(args: dict[str, Any], ctx: ToolContext) -> ToolResu
         "stdout": stdout_s,
         "stderr": stderr_s,
     }
+    record_shell_command(command=command, shell=shell, cwd=str(resolved_cwd), thread_id=str(getattr(ctx, "thread_id", "default") or "default"), exit_code=rc, duration_ms=elapsed_ms, timed_out=timed_out)
     return ToolResult(
         ok=ok,
         output=json.dumps(payload, ensure_ascii=False),
@@ -1093,6 +1099,7 @@ def _shell_bg_tier_resolver(args: dict[str, Any]) -> ToolTier:
 
 def register_shell_tools(registry: ToolRegistry) -> None:
     """Register persistent foreground shell, unified background daemon manager, and UAC shell tools."""
+    register_shell_introspection_tool(registry)
     registry.register(
         ToolSpec(
             name="shell_exec",
