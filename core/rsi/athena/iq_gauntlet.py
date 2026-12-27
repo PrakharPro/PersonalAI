@@ -289,6 +289,9 @@ def evaluate_red_queen_gauntlet(
         l3_score = float(darwin_bench.get("level3_score") or 0.0)
         l3_passed = int(darwin_bench.get("level3_passed") or 0)
         l3_total = int(darwin_bench.get("level3_total") or 0)
+        l4_score = float(darwin_bench.get("level4_score") or 0.0)
+        l4_passed = int(darwin_bench.get("level4_passed") or 0)
+        l4_total = int(darwin_bench.get("level4_total") or 0)
         darwin_failing_blueprints = list(darwin_bench.get("failing_blueprints") or ())
         p7_tier = 1 if d_score < 70.0 else (2 if d_score < 85.0 else 3)
         probes.append(
@@ -326,12 +329,27 @@ def evaluate_red_queen_gauntlet(
                 "challenge_arch": "Implement the highest-priority failing Level-3 challenge reported by run_darwin_crucible().",
             }
         )
+        probes.append(
+            {
+                "id": "darwin_singularity_l4_apex",
+                "tier": 4,
+                "passed": l4_score >= 80.0,
+                "detail": f"darwin_l4={l4_passed}/{l4_total} ({l4_score:.1f}%, T4>=80%)",
+                "files_in_scope": ["core/rsi/athena/darwin_singularity.py", "tests/test_darwin_singularity_l4.py"],
+                "challenge_title": "Darwin-Bench L4: Conquer Singularity Apex Crucible",
+                "challenge_arch": "Implement the highest-priority failing Level-4 challenge reported by run_darwin_singularity().",
+            }
+        )
 
     passed_count = sum(1 for p in probes if p["passed"])
+    non_l4_probes = [p for p in probes if p["id"] != "darwin_singularity_l4_apex"]
+    l4_probe = next((p for p in probes if p["id"] == "darwin_singularity_l4_apex"), None)
     if passed_count < 3:
         unlocked_tier = 1
-    elif passed_count < len(probes):
+    elif not all(p["passed"] for p in non_l4_probes):
         unlocked_tier = 2
+    elif l4_probe is not None and l4_probe["passed"]:
+        unlocked_tier = 4
     else:
         unlocked_tier = 3
 
@@ -361,7 +379,12 @@ def evaluate_red_queen_gauntlet(
             continue
         frontier_challenges.append(bp)
     for p in probes:
-        if p["id"] in ("darwin_bench_live_fire", "darwin_ladder_l2_capabilities", "darwin_crucible_l3_adversarial"):
+        if p["id"] in (
+            "darwin_bench_live_fire",
+            "darwin_ladder_l2_capabilities",
+            "darwin_crucible_l3_adversarial",
+            "darwin_singularity_l4_apex",
+        ):
             continue
         if p["passed"] and not (p["id"] == "cross_lobe_connectivity" and not p1_tier3):
             continue
@@ -405,6 +428,9 @@ def evaluate_red_queen_gauntlet(
         "darwin_l3_score": float(darwin_bench.get("level3_score") or 0.0) if darwin_bench is not None else None,
         "darwin_l3_passed": int(darwin_bench.get("level3_passed") or 0) if darwin_bench is not None else 0,
         "darwin_l3_total": int(darwin_bench.get("level3_total") or 0) if darwin_bench is not None else 0,
+        "darwin_l4_score": float(darwin_bench.get("level4_score") or 0.0) if darwin_bench is not None else None,
+        "darwin_l4_passed": int(darwin_bench.get("level4_passed") or 0) if darwin_bench is not None else 0,
+        "darwin_l4_total": int(darwin_bench.get("level4_total") or 0) if darwin_bench is not None else 0,
         "darwin_failing_blueprints": darwin_failing_blueprints,
         "darwin_bench": darwin_bench,
         "probe_results": [
@@ -433,6 +459,9 @@ def append_fitness_snapshot(history_path: Path, snapshot: Mapping[str, Any]) -> 
         "darwin_l3_score": snapshot.get("darwin_l3_score"),
         "darwin_l3_passed": int(snapshot.get("darwin_l3_passed") or 0),
         "darwin_l3_total": int(snapshot.get("darwin_l3_total") or 0),
+        "darwin_l4_score": snapshot.get("darwin_l4_score"),
+        "darwin_l4_passed": int(snapshot.get("darwin_l4_passed") or 0),
+        "darwin_l4_total": int(snapshot.get("darwin_l4_total") or 0),
         "unlocked_tier": int(snapshot.get("unlocked_tier") or 1),
         "passed_count": int(snapshot.get("passed_count") or 0),
         "total_probes": int(snapshot.get("total_probes") or 0),

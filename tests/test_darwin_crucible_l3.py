@@ -35,7 +35,7 @@ def test_darwin_crucible_l3_live_gradient() -> None:
     by_id = {c["id"]: c for c in res["challenges"]}
     assert by_id["l3_adversarial_50_memory_contradiction"]["passed"] is True
     assert by_id["l3_closed_loop_autopsy_mdl_survival"]["passed"] is True
-    assert len(res["failing_blueprints"]) >= 1
+    assert len(res["failing_blueprints"]) == 5 - res["passed_count"]
 
     g = evaluate_red_queen_gauntlet(PROJECT_ROOT)
     by_probe = {p["id"]: p for p in g["probe_results"]}

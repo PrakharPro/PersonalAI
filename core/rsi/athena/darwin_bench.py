@@ -11,6 +11,7 @@ from typing import Any
 from core.belief_graph import BeliefGraph
 from core.rsi.athena.darwin_crucible import run_darwin_crucible
 from core.rsi.athena.darwin_ladder import run_darwin_ladder
+from core.rsi.athena.darwin_singularity import run_darwin_singularity
 from core.cognition.claim_verifier import verify_draft_claims
 from core.cognition.compute_escalator import (
     ComputeEscalator,
@@ -288,6 +289,9 @@ def run_darwin_bench(repo_root: Path | None = None) -> dict[str, Any]:
     crucible = run_darwin_crucible(eff_root)
     l3_score = float(crucible.get("level3_score") or 0.0)
     failing_blueprints.extend(list(crucible.get("failing_blueprints") or ()))
+    singularity = run_darwin_singularity(eff_root)
+    l4_score = float(singularity.get("level4_score") or 0.0)
+    failing_blueprints.extend(list(singularity.get("failing_blueprints") or ()))
     return {
         "darwin_bench_score": l1_score, "passed_count": passed_count, "total_challenges": total,
         "level1_score": l1_score, "level1_passed": passed_count, "level1_total": total,
@@ -297,7 +301,10 @@ def run_darwin_bench(repo_root: Path | None = None) -> dict[str, Any]:
         "level3_score": l3_score, "level3_passed": int(crucible.get("passed_count") or 0),
         "level3_total": int(crucible.get("total_challenges") or 0),
         "level3_challenges": list(crucible.get("challenges") or ()),
-        "combined_score": round(0.4 * l1_score + 0.3 * l2_score + 0.3 * l3_score, 1),
+        "level4_score": l4_score, "level4_passed": int(singularity.get("passed_count") or 0),
+        "level4_total": int(singularity.get("total_challenges") or 0),
+        "level4_challenges": list(singularity.get("challenges") or ()),
+        "combined_score": round(0.25 * l1_score + 0.25 * l2_score + 0.25 * l3_score + 0.25 * l4_score, 1),
         "challenges": results, "failing_blueprints": failing_blueprints,
         "elapsed_ms": round((time.perf_counter() - t0) * 1000.0, 2),
     }

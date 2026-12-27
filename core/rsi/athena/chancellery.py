@@ -208,6 +208,7 @@ class AthenaChancelleryDaemon:
         self._synaptogenesis_genome_migrated: bool = False
         self._noosphere_genome_migrated: bool = False
         self._balanced_express_bundling_migrated: bool = False
+        self._balanced_express_3slot_v2_migrated: bool = False
         self.horizon_theme_cursor: int = 0
         self.consecutive_empty_summits: int = 0
         self._summit_lock = asyncio.Lock()
@@ -342,6 +343,15 @@ class AthenaChancelleryDaemon:
         else:
             self._balanced_express_bundling_migrated = True
 
+        if not bool(raw.get("balanced_express_3slot_v2_migrated", False)):
+            if self.config.max_parallel_per_wave in (2, 4):
+                self.config.max_parallel_per_wave = 3
+            self.config.enable_bundling = True
+            self.config.max_items_per_bundle = 3
+            self._balanced_express_3slot_v2_migrated = True
+        else:
+            self._balanced_express_3slot_v2_migrated = True
+
         stats = raw.get("stats") if isinstance(raw.get("stats"), Mapping) else {}
         self.horizon_theme_cursor = int(stats.get("horizon_theme_cursor") or 0)
         self.consecutive_empty_summits = int(stats.get("consecutive_empty_summits") or 0)
@@ -380,6 +390,7 @@ class AthenaChancelleryDaemon:
             "synaptogenesis_genome_migrated": True,
             "noosphere_genome_migrated": True,
             "balanced_express_bundling_migrated": True,
+            "balanced_express_3slot_v2_migrated": True,
             "config": self.config.to_dict(),
             "stats": {
                 "horizon_theme_cursor": self.horizon_theme_cursor,
@@ -510,6 +521,9 @@ class AthenaChancelleryDaemon:
             "darwin_l3_score": fit.get("darwin_l3_score"),
             "darwin_l3_passed": fit.get("darwin_l3_passed", 0),
             "darwin_l3_total": fit.get("darwin_l3_total", 0),
+            "darwin_l4_score": fit.get("darwin_l4_score"),
+            "darwin_l4_passed": fit.get("darwin_l4_passed", 0),
+            "darwin_l4_total": fit.get("darwin_l4_total", 0),
             "unlocked_tier": fit["unlocked_tier"],
             "passed_count": fit.get("passed_count", 0),
             "total_probes": fit.get("total_probes", 0),
@@ -1529,6 +1543,9 @@ class AthenaChancelleryDaemon:
                         "darwin_l3_score": fit.get("darwin_l3_score"),
                         "darwin_l3_passed": fit.get("darwin_l3_passed", 0),
                         "darwin_l3_total": fit.get("darwin_l3_total", 0),
+                        "darwin_l4_score": fit.get("darwin_l4_score"),
+                        "darwin_l4_passed": fit.get("darwin_l4_passed", 0),
+                        "darwin_l4_total": fit.get("darwin_l4_total", 0),
                         "unlocked_tier": fit["unlocked_tier"],
                         "passed_count": fit.get("passed_count", 0),
                         "total_probes": fit.get("total_probes", 0),

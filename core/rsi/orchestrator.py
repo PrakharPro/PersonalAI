@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections import deque
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import inspect
 import json
@@ -272,8 +272,9 @@ def _build_unified_agy_prompt(
         "PySide6.{QtCore,QtGui,QtWidgets}, and ui.{protocol,ws_lite,quick_reply} imports are permitted.\n"
         "- Preserve byte-identical STATIC_SYSTEM_PROMPT prefix caching.\n"
         "- NEVER edit immutable Root-of-Trust files (`launcher.py`, `core/tools/catastrophic_fuse.py`), NEVER delete existing "
-        "`tests/test_*.py` or `evals/cases/*.json`, and NEVER touch `.env*`/secrets or `.git` internals.\n"
-        "- Do NOT run `git merge` onto `main` yourself — Python's LocalMergeQueue commits and merges verified worktrees.\n"
+        "`tests/test_*.py` or `evals/cases/*.json`, and NEVER touch `.env*`/secrets or directly edit files inside `.git/`.\n"
+        "- Running `git status`, `git diff`, and `git add -A && git commit -m \"rsi-ratchet(...)\"` inside this worktree IS allowed "
+        "and REQUIRED for bundled ratchet checkpoints; do NOT run `git merge` onto `main` yourself (Python's LocalMergeQueue lands verified worktrees).\n"
         f"- Trigger source: {trigger_source}.\n\n"
         "Respond at the end with ONLY the JSON object matching: "
         '{"no_upgrade_needed": false, "refused_safety": false, "reason": "", "slug": "short-slug", '

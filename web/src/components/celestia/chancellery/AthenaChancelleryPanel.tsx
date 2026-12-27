@@ -222,13 +222,21 @@ export function AthenaChancelleryPanel({
           {athena?.evolution_fitness && (athena.evolution_fitness.darwin_total ?? 0) > 0 && (
             <StatusChip
               label={
-                (athena.evolution_fitness.darwin_l3_total ?? 0) > 0
-                  ? `DARWIN L1:${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} · L2:${athena.evolution_fitness.darwin_l2_passed ?? 0}/${athena.evolution_fitness.darwin_l2_total ?? 0} · L3:${athena.evolution_fitness.darwin_l3_passed ?? 0}/${athena.evolution_fitness.darwin_l3_total ?? 0} · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`
-                  : (athena.evolution_fitness.darwin_l2_total ?? 0) > 0
-                    ? `DARWIN L1:${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} · L2:${athena.evolution_fitness.darwin_l2_passed ?? 0}/${athena.evolution_fitness.darwin_l2_total ?? 0} · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`
-                    : `DARWIN ${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} (${Math.round(athena.evolution_fitness.darwin_bench_score ?? 0)}%) · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`
+                (athena.evolution_fitness.darwin_l4_total ?? 0) > 0
+                  ? `DARWIN L1:${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} · L2:${athena.evolution_fitness.darwin_l2_passed ?? 0}/${athena.evolution_fitness.darwin_l2_total ?? 0} · L3:${athena.evolution_fitness.darwin_l3_passed ?? 0}/${athena.evolution_fitness.darwin_l3_total ?? 0} · L4:${athena.evolution_fitness.darwin_l4_passed ?? 0}/${athena.evolution_fitness.darwin_l4_total ?? 0} · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`
+                  : (athena.evolution_fitness.darwin_l3_total ?? 0) > 0
+                    ? `DARWIN L1:${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} · L2:${athena.evolution_fitness.darwin_l2_passed ?? 0}/${athena.evolution_fitness.darwin_l2_total ?? 0} · L3:${athena.evolution_fitness.darwin_l3_passed ?? 0}/${athena.evolution_fitness.darwin_l3_total ?? 0} · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`
+                    : (athena.evolution_fitness.darwin_l2_total ?? 0) > 0
+                      ? `DARWIN L1:${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} · L2:${athena.evolution_fitness.darwin_l2_passed ?? 0}/${athena.evolution_fitness.darwin_l2_total ?? 0} · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`
+                      : `DARWIN ${athena.evolution_fitness.darwin_passed ?? 0}/${athena.evolution_fitness.darwin_total ?? 0} (${Math.round(athena.evolution_fitness.darwin_bench_score ?? 0)}%) · DEG ${(athena.evolution_fitness.avg_organ_degree ?? 0).toFixed(2)}`
               }
-              tone={(athena.evolution_fitness.darwin_l3_score ?? athena.evolution_fitness.darwin_l2_score ?? athena.evolution_fitness.darwin_bench_score ?? 0) >= 80 ? "cyan" : "warn"}
+              tone={
+                (athena.evolution_fitness.darwin_l4_score ?? 0) >= 80
+                  ? "gold"
+                  : (athena.evolution_fitness.darwin_l3_score ?? athena.evolution_fitness.darwin_l2_score ?? athena.evolution_fitness.darwin_bench_score ?? 0) >= 80
+                    ? "cyan"
+                    : "warn"
+              }
               size="sm"
             />
           )}

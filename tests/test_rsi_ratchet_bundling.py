@@ -477,6 +477,148 @@ def test_chancellery_balanced_express_hotswap_credit_and_failed_bundle_auto_unbu
     asyncio.run(_run_flow())
 
 
+def test_orchestrator_end_to_end_bundle_run_merges_without_post_approval_crash(tmp_path: Path) -> None:
+    """Regression test for P0 NameError('replace' is not defined) on passing bundled runs."""
+    from core.rsi.agy_session import AgyTurnResult
+    from core.rsi.config import RSIConfig
+    from core.rsi.orchestrator import RSIOrchestrator
+    from core.rsi.verifier import VerificationReport
+
+    repo = tmp_path / "repo_e2e_bundle"
+    _init_repo(repo)
+    mem = _make_memory(tmp_path)
+    bus = EventBus()
+
+    b1 = _seed_bp_item(mem, slug="e2e-step-one", title="E2E Bundle Step One", files=["core/cognition/e2e_one.py"], prio=10)
+    b2 = _seed_bp_item(mem, slug="e2e-step-two", title="E2E Bundle Step Two", files=["core/cognition/e2e_two.py"], prio=9)
+    p1 = RSIProposal("e2e-step-one", "E2E Bundle Step One", "P1", "V1", "A1", ("core/cognition/e2e_one.py",), ("AC1",), backlog_id=b1["id"])
+    p2 = RSIProposal("e2e-step-two", "E2E Bundle Step Two", "P2", "V2", "A2", ("core/cognition/e2e_two.py",), ("AC2",), backlog_id=b2["id"])
+    bundled = build_bundled_proposal([(b1, p1), (b2, p2)], bundle_kind="sweep_pack")
+
+    class _FakeBundleSession:
+        def __init__(self, cwd: Path, conversation_id: str | None = None, **_kw: Any) -> None:
+            self.cwd = Path(cwd)
+            self.conversation_id = conversation_id or "conv-e2e-bundle"
+            self.is_running = True
+            self.last_exit_code = 0
+
+        async def start(self) -> None:
+            return None
+
+        async def close(self, force: bool = False) -> None:
+            self.is_running = False
+
+        async def send_turn(self, prompt: str, on_step: Any = None) -> AgyTurnResult:
+            (self.cwd / "core" / "cognition").mkdir(parents=True, exist_ok=True)
+            (self.cwd / "core" / "cognition" / "e2e_one.py").write_text(
+                "def calc_alpha(items: list[int]) -> int:\n"
+                "    total = 0\n"
+                "    for x in items:\n"
+                "        if x > 0:\n"
+                "            total += x * 2\n"
+                "        elif x == 0:\n"
+                "            continue\n"
+                "        else:\n"
+                "            total -= x\n"
+                "    return total\n",
+                encoding="utf-8",
+            )
+            (self.cwd / "core" / "app.py").write_text(
+                "from core.cognition.e2e_one import calc_alpha\n\ndef run_app() -> int:\n    return calc_alpha([1, 2])\n",
+                encoding="utf-8",
+            )
+            _git(self.cwd, "add", "-A")
+            _git(self.cwd, "commit", "-m", f"rsi-ratchet(1/2) [backlog:#{b1['id']}]: e2e-step-one")
+
+            (self.cwd / "core" / "cognition" / "e2e_two.py").write_text(
+                "def calc_beta(items: list[int]) -> int:\n"
+                "    acc = 1\n"
+                "    for x in items:\n"
+                "        if x >= 2:\n"
+                "            acc += x + 3\n"
+                "        elif x < 0:\n"
+                "            acc -= 1\n"
+                "        else:\n"
+                "            acc += 1\n"
+                "    return acc\n",
+                encoding="utf-8",
+            )
+            (self.cwd / "core" / "app.py").write_text(
+                "from core.cognition.e2e_one import calc_alpha\n"
+                "from core.cognition.e2e_two import calc_beta\n\n"
+                "def run_app() -> int:\n"
+                "    return calc_alpha([1, 2]) + calc_beta([2, 3])\n",
+                encoding="utf-8",
+            )
+            _git(self.cwd, "add", "-A")
+            _git(self.cwd, "commit", "-m", f"rsi-ratchet(2/2) [backlog:#{b2['id']}]: e2e-step-two")
+            return AgyTurnResult(
+                status="success",
+                conversation_id=self.conversation_id,
+                response='{"no_upgrade_needed": false, "refused_safety": false, "slug": "e2e-bundle", "title": "E2E Bundle", "summary": "Both ratchet steps committed", "changed_files": ["core/app.py", "core/cognition/e2e_one.py", "core/cognition/e2e_two.py"], "tests_ran": ["pytest"]}',
+                error=None,
+            )
+
+    class _StubVerifier:
+        async def verify_fast(self, wt: Path, base_ref: str = "HEAD") -> VerificationReport:
+            return VerificationReport(
+                safety_diff_ok=True,
+                pytest_ok=True,
+                evals_ok=True,
+                resources_ok=True,
+                touches_overlay=False,
+                changed_files=("core/app.py", "core/cognition/e2e_one.py", "core/cognition/e2e_two.py"),
+                diff_stat="3 files changed",
+                safety_violations=(),
+                summary="PASS (stage1_fast)",
+            )
+
+    captured_mq: dict[str, Any] = {}
+
+    class _StubMergeQueue:
+        async def enqueue(self, **kwargs: Any) -> dict[str, Any]:
+            captured_mq.update(kwargs)
+            return {"ok": True, "merged": True, "status": "merged", "merge_result": {"ok": True}}
+
+        async def maybe_trigger_batched_restart(self) -> bool:
+            return False
+
+    orch = RSIOrchestrator(
+        repo_root=repo,
+        memory=mem,
+        brain=None,
+        bus=bus,
+        config=RSIConfig(
+            enabled=True,
+            target_branch="main",
+            land_autonomous_runs_on_target_branch=True,
+            worktrees_parent_dir=str(tmp_path / "wts"),
+            enable_native_fallback=False,
+        ),
+        verifier=_StubVerifier(),
+        merge_queue=_StubMergeQueue(),
+        pr_reviewer=AthenaPRReviewer(config=PRReviewConfig(enable_llm_review=False)),
+        session_factory=_FakeBundleSession,
+    )
+
+    res = asyncio.run(
+        orch.run_upgrade(
+            trigger_source="self_diagnosis",
+            precomputed_proposal=bundled,
+            backlog_id=b1["id"],
+            backlog_ids=[b1["id"], b2["id"]],
+        )
+    )
+    assert res["ok"] is True, res
+    assert res["status"] == "merged", res
+    assert captured_mq["merge_credit"] == 2
+    assert list(captured_mq["backlog_ids"]) == [b1["id"], b2["id"]]
+    saved_run = mem.get_rsi_run(res["run_id"])
+    assert saved_run is not None
+    steps = saved_run["proposal"]["bundle"]["steps"]
+    assert [s["status"] for s in steps] == ["done", "done"]
+
+
 def test_self_dogfood_new_bundling_modules_pass_athena_limits() -> None:
     root = Path(__file__).resolve().parent.parent
     for rel in (

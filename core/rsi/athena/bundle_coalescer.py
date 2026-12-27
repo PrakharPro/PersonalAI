@@ -9,7 +9,7 @@ from typing import Any
 from core.rsi.analyzer import RSIProposal, normalize_slug
 from core.rsi.athena.codebase_map import classify_engineering_track
 from core.rsi.athena.saturation_and_epics import (
-    GEN2_SUPERPOWER_EPICS,
+    ALL_SUPERPOWER_EPICS,
     _stage_done,
     infer_epic_metadata_for_blueprint,
 )
@@ -79,7 +79,7 @@ def _expand_epic_capsule(
 ) -> list[tuple[dict[str, Any], RSIProposal]]:
     eid = str(epic_meta.get("epic_id") or "").strip()
     start_idx = max(1, int(epic_meta.get("stage_index") or 1))
-    epic_def = next((ep for ep in GEN2_SUPERPOWER_EPICS if str(ep["epic_id"]) == eid), None)
+    epic_def = next((ep for ep in ALL_SUPERPOWER_EPICS if str(ep["epic_id"]) == eid), None)
     chain: list[tuple[dict[str, Any], RSIProposal]] = [(lead_item, lead_prop)]
     planned_files = set(_normalize_scope_set(lead_prop.files_in_scope))
     if epic_def is None:
@@ -258,7 +258,7 @@ def coalesce_wave_bundles(
             )
             if len(chain) >= 2:
                 pairs, bundle_kind = chain, "feature_capsule"
-                ep_def = next((ep for ep in GEN2_SUPERPOWER_EPICS if str(ep["epic_id"]) == eid), None)
+                ep_def = next((ep for ep in ALL_SUPERPOWER_EPICS if str(ep["epic_id"]) == eid), None)
                 epic_title = str(ep_def["title"]) if ep_def else ""
                 for _, cp in pairs:
                     union_scope.update(_normalize_scope_set(cp.files_in_scope))

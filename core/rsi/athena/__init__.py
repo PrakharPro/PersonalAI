@@ -22,7 +22,9 @@ from core.rsi.athena.codebase_map import (
     detect_hollow_stub_module,
     scan_codebase_health,
 )
+from core.rsi.athena.darwin_singularity import run_darwin_singularity
 from core.rsi.athena.failure_diagnosis import diagnose_rsi_failure
+from core.rsi.athena.gen4_epics import GEN4_SINGULARITY_EPICS
 from core.rsi.athena.frontier_scanner import (
     PRODUCT_HORIZON_THEMES,
     build_summit_frontier_packet,
@@ -72,6 +74,7 @@ __all__ = [
     "AthenaPRReviewer",
     "CABINET_ATTENDEES",
     "COGNITIVE_INTELLIGENCE_CATALYSTS",
+    "GEN4_SINGULARITY_EPICS",
     "KIRI_ORGAN_CATALOG",
     "NEW_INSTRUMENT_AND_SENSE_CATALOG",
     "PRReviewConfig",
@@ -102,6 +105,7 @@ __all__ = [
     "handle_athena_chamber_invoke",
     "inspect_diff_engineering_gates",
     "is_athena_entity_id",
+    "run_darwin_singularity",
     "scan_codebase_health",
     "scan_noosphere_frontiers",
     "scan_organ_synaptogenesis",

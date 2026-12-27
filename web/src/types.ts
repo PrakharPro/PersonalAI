@@ -1199,6 +1199,9 @@ export interface AthenaStatusSnapshot extends Partial<ArchitectConveyorStatus> {
     darwin_l3_score?: number | null;
     darwin_l3_passed?: number;
     darwin_l3_total?: number;
+    darwin_l4_score?: number | null;
+    darwin_l4_passed?: number;
+    darwin_l4_total?: number;
     unlocked_tier: number;
     passed_count?: number;
     total_probes?: number;

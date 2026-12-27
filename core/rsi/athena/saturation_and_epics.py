@@ -10,6 +10,7 @@ import sqlite3
 import subprocess
 from typing import Any
 
+from core.rsi.athena.gen4_epics import GEN4_SINGULARITY_EPICS
 from core.rsi.config import run_git_sync
 
 CANONICAL_CORE_SUBPACKAGES: frozenset[str] = frozenset({"cognition", "tools", "synapses", "security", "rag", "rsi"})
@@ -310,10 +311,9 @@ def _stage_done(root: Path, stage: Mapping[str, Any]) -> bool:
 
 
 def scan_next_epic_stages(repo_root: Path, *, claimed_text: str = "", cursor: int = 0) -> list[dict[str, Any]]:
-    """Emit ONLY the next unlocked stage of each Gen-2 Superpower Epic whose parent files exist."""
-    root = Path(repo_root).resolve()
-    claimed_low = str(claimed_text or "").lower()
-    epics = list(GEN2_SUPERPOWER_EPICS)
+    """Emit ONLY the next unlocked stage of each Superpower Epic (Gen-2 & Gen-4) whose parent files exist."""
+    root, claimed_low = Path(repo_root).resolve(), str(claimed_text or "").lower()
+    epics = list(ALL_SUPERPOWER_EPICS)
     if epics:
         shift = max(0, int(cursor)) % len(epics)
         epics = epics[shift:] + epics[:shift]
@@ -324,16 +324,14 @@ def scan_next_epic_stages(repo_root: Path, *, claimed_text: str = "", cursor: in
             if _stage_done(root, st):
                 continue
             parents = tuple(st.get("parent_files") or ())
-            if parents and not all((root / p).is_file() for p in parents):
+            if (parents and not all((root / p).is_file() for p in parents)) or str(st["slug"]).lower() in claimed_low or str(st["title"]).lower() in claimed_low:
                 break
-            if str(st["slug"]).lower() in claimed_low or str(st["title"]).lower() in claimed_low:
-                break
-            out.append({
-                **{k: v for k, v in st.items() if k not in ("done_marker_file", "done_marker_token", "parent_files")},
-                "epic_id": str(epic["epic_id"]), "stage_index": idx, "stage_total": len(stages), "touches_overlay": False,
-            })
+            out.append({**{k: v for k, v in st.items() if k not in ("done_marker_file", "done_marker_token", "parent_files")}, "epic_id": str(epic["epic_id"]), "stage_index": idx, "stage_total": len(stages), "touches_overlay": False})
             break
     return out
+
+
+ALL_SUPERPOWER_EPICS: tuple[dict[str, Any], ...] = (*GEN2_SUPERPOWER_EPICS, *GEN4_SINGULARITY_EPICS)
 
 
 def infer_epic_metadata_for_blueprint(*, files_in_scope: Sequence[str] = (), slug: str = "", title: str = "") -> dict[str, Any] | None:
@@ -341,7 +339,7 @@ def infer_epic_metadata_for_blueprint(*, files_in_scope: Sequence[str] = (), slu
     files_set = {str(f).replace("\\", "/").strip().lower() for f in (files_in_scope or ()) if str(f).strip()}
     stems = {Path(f).stem.lower() for f in files_set}
     slug_low, title_low = str(slug or "").strip().lower(), str(title or "").strip().lower()
-    for ep in GEN2_SUPERPOWER_EPICS:
+    for ep in ALL_SUPERPOWER_EPICS:
         stages = list(ep["stages"])
         for idx, st in enumerate(stages, 1):
             mf = str(st.get("done_marker_file") or "").replace("\\", "/").strip().lower()
