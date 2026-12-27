@@ -3,18 +3,25 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 import hashlib
-import math
 import re
 import threading
 import time
 from typing import Any
 
-from core.cognition import mdl_metabolic_judge, replay_arena_evaluator
+from core.cognition import (
+    failure_replay_verification_sibling,
+    mdl_metabolic_judge,
+    replay_arena_evaluator,
+)
+from core.cognition.failure_replay_verification_sibling import (
+    AvoidanceRule,
+    OVERBROAD_PATTERNS as _OVERBROAD_PATTERNS,
+    ReplayVerificationResult,
+    build_avoidance_directive as _build_directive,
+)
 from core.cognition.godel_lineage_archive import GodelLineageArchive, classify_loc_bin
 from core.memory_eviction_hook import MemoryEvictionHook
 from core.synapses import failure_autopsy_ledger_synapse, recall_autopsy_hook
-
-_OVERBROAD_PATTERNS = frozenset({"", ".", ".*", ".+", "^.*$", r"\s*", r"\w+"})
 
 _ERROR_TYPE_RE = re.compile(
     r"\b(ModuleNotFoundError|FileNotFoundError|PermissionError|TimeoutError|"
@@ -86,28 +93,6 @@ def _extract_trigger_pattern(raw_text: str, normalized: str, error_type: str) ->
     return re.escape(tokens[0]) if tokens else re.escape(error_type.lower())
 
 
-def _build_directive(tool_name: str, error_type: str, trigger_pattern: str, normalized: str) -> str:
-    trig = trigger_pattern.replace("\\", "")
-    hints = {
-        "KeyError": f"Verify key '{trig}' exists (or use .get()) before invoking {tool_name}.",
-        "FileNotFoundError": f"Confirm path '{trig}' exists on disk before calling {tool_name}.",
-        "ModuleNotFoundError": f"Check that module '{trig}' is installed/importable before running {tool_name}.",
-        "ImportError": f"Verify symbol/module '{trig}' is exported before running {tool_name}.",
-        "TimeoutError": f"Bound input size or add early termination before retrying {tool_name}.",
-        "PermissionError": f"Avoid restricted paths matching '{trig}' when calling {tool_name}.",
-        "TypeError": f"Validate argument types around '{trig}' before invoking {tool_name}.",
-        "ValueError": f"Validate value range/format for '{trig}' before invoking {tool_name}.",
-        "SyntaxError": f"Check syntax around '{trig}' before submitting to {tool_name}.",
-        "JSONDecodeError": f"Validate JSON structure before parsing output from {tool_name}.",
-        "AttributeError": f"Guard attribute '{trig}' with hasattr/type check in {tool_name}.",
-        "AssertionError": f"Resolve failed invariant '{trig}' before retrying {tool_name}.",
-    }
-    return hints.get(
-        error_type,
-        f"Avoid repeating {error_type} in {tool_name} triggered by '{trig}' ({normalized[:96]}).",
-    )
-
-
 @dataclass(frozen=True)
 class FailureSignature:
     signature_id: str
@@ -117,110 +102,6 @@ class FailureSignature:
     trigger_pattern: str
     raw_sample: str
     recall_trace: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass(frozen=True)
-class ReplayVerificationResult:
-    rule_id: str
-    signature_id: str
-    passed: bool
-    positive_hits: int
-    positive_total: int
-    false_positives: int
-    reason: str
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "rule_id": self.rule_id,
-            "signature_id": self.signature_id,
-            "passed": self.passed,
-            "positive_hits": self.positive_hits,
-            "positive_total": self.positive_total,
-            "false_positives": self.false_positives,
-            "reason": self.reason,
-        }
-
-
-@dataclass
-class AvoidanceRule:
-    rule_id: str
-    signature_id: str
-    tool_name: str
-    error_type: str
-    trigger_pattern: str
-    avoidance_directive: str
-    check_assertion: str
-    occurrences: int = 1
-    times_injected: int = 0
-    prevented_errors: int = 0
-    token_cost: int = 0
-    status: str = "active"
-    created_at: float = field(default_factory=time.time)
-    last_seen_at: float = field(default_factory=time.time)
-    recall_trace: dict[str, Any] = field(default_factory=dict)
-    verified: bool = False
-    verification_runs: int = 0
-    verification_passed: int = 0
-    source_kind: str = "tool_error"
-    raw_samples: list[str] = field(default_factory=list)
-    overbroad: bool = False
-
-    def __post_init__(self) -> None:
-        if self.token_cost <= 0:
-            self.token_cost = max(1, len(self.avoidance_directive.split()))
-
-    def matches_candidate(self, text: str) -> bool:
-        candidate = str(text or "")
-        if not candidate:
-            return False
-        try:
-            if re.search(self.trigger_pattern, candidate, re.I):
-                return True
-        except re.error:
-            if self.trigger_pattern.lower() in candidate.lower():
-                return True
-        return self.error_type != "ToolError" and self.error_type.lower() in candidate.lower()
-
-    def mdl_roi_score(self) -> float:
-        if self.times_injected <= 0:
-            return 1.0
-        return round((self.prevented_errors / self.times_injected) / (1.0 + 0.02 * self.token_cost), 4)
-
-    def mdl_description_cost(self) -> float:
-        return round(self.token_cost * math.log2(max(2, len(self.trigger_pattern) + 2)), 4)
-
-    def mdl_net_gain(self) -> float:
-        confidence = 1.0 if self.verified else 0.5
-        benefit = (self.prevented_errors * 12.0 + max(0, self.occurrences - 1) * 2.5) * confidence
-        rent = self.times_injected * (1.0 + 0.15 * self.token_cost)
-        return round(benefit - rent - 0.1 * self.mdl_description_cost(), 4)
-
-    def to_dict(self) -> dict[str, Any]:
-        return {
-            "rule_id": self.rule_id,
-            "signature_id": self.signature_id,
-            "tool_name": self.tool_name,
-            "error_type": self.error_type,
-            "trigger_pattern": self.trigger_pattern,
-            "avoidance_directive": self.avoidance_directive,
-            "check_assertion": self.check_assertion,
-            "occurrences": self.occurrences,
-            "times_injected": self.times_injected,
-            "prevented_errors": self.prevented_errors,
-            "token_cost": self.token_cost,
-            "mdl_roi_score": self.mdl_roi_score(),
-            "mdl_description_cost": self.mdl_description_cost(),
-            "mdl_net_gain": self.mdl_net_gain(),
-            "verified": self.verified,
-            "verification_runs": self.verification_runs,
-            "verification_passed": self.verification_passed,
-            "source_kind": self.source_kind,
-            "overbroad": self.overbroad,
-            "status": self.status,
-            "created_at": self.created_at,
-            "last_seen_at": self.last_seen_at,
-            "recall_trace": self.recall_trace,
-        }
 
 
 def format_avoidance_rules_block(rules: Sequence[AvoidanceRule | Mapping[str, Any]]) -> str:
@@ -316,40 +197,71 @@ class FailureAutopsyEngine:
     def record_failure(self, error: Mapping[str, Any] | str) -> AvoidanceRule:
         sig = self.extract_failure_signature(error)
         rule_id = f"avoid_{sig.signature_id}"
-        sample = sig.raw_sample or sig.normalized_message
-        now = time.time()
         with self._lock:
-            existing = self._rules.get(rule_id)
-            if existing is not None:
-                existing.occurrences += 1
-                existing.last_seen_at = now
-                if sample and sample not in existing.raw_samples and len(existing.raw_samples) < 4:
-                    existing.raw_samples.append(sample)
-                if sig.recall_trace.get("matched_count", 0) > 0:
-                    existing.recall_trace = sig.recall_trace
-                if existing.status == "pruned":
-                    existing.status = "active"
-                    existing.times_injected = 0
-                    existing.prevented_errors = 0
-                    existing.overbroad = False
-                    existing.verified = False
-                return existing
-            rule = AvoidanceRule(
-                rule_id=rule_id,
-                signature_id=sig.signature_id,
-                tool_name=sig.tool_name,
-                error_type=sig.error_type,
-                trigger_pattern=sig.trigger_pattern,
-                avoidance_directive=_build_directive(sig.tool_name, sig.error_type, sig.trigger_pattern, sig.normalized_message),
-                check_assertion=f"not match({sig.trigger_pattern!r}) before invoking {sig.tool_name}",
-                occurrences=1,
-                created_at=now,
-                last_seen_at=now,
-                recall_trace=sig.recall_trace,
-                raw_samples=[sample] if sample else [],
+            rule = failure_replay_verification_sibling.synthesize_avoidance_rule(
+                sig,
+                existing_rule=self._rules.get(rule_id),
             )
-            self._rules[rule_id] = rule
+            self._rules[rule.rule_id] = rule
             return rule
+
+    def run_autopsy(
+        self,
+        error: Mapping[str, Any] | str,
+        *,
+        recall_engine: Any = None,
+        verify: bool = True,
+        replay_samples: Sequence[str] | None = None,
+        clean_controls: Sequence[str] | None = None,
+        source_kind: str | None = None,
+        prune: bool = True,
+        max_prompt_tokens: int | None = None,
+    ) -> dict[str, Any]:
+        """Match failure signature, synthesize an avoidance rule, verify replay, and prune zero-ROI rules."""
+        sig = self.extract_failure_signature(error, recall_engine=recall_engine)
+        rule_id = f"avoid_{sig.signature_id}"
+        with self._lock:
+            rule = failure_replay_verification_sibling.synthesize_avoidance_rule(
+                sig,
+                existing_rule=self._rules.get(rule_id),
+            )
+            if source_kind:
+                rule.source_kind = str(source_kind)
+            self._rules[rule.rule_id] = rule
+            verification = (
+                failure_replay_verification_sibling.verify_rule_replay(
+                    rule,
+                    replay_samples=replay_samples,
+                    clean_controls=clean_controls,
+                )
+                if verify
+                else None
+            )
+            pruned = (
+                failure_replay_verification_sibling.prune_zero_roi_rules(
+                    self._rules.values(),
+                    rent_grace_period=self.rent_grace_period,
+                    min_roi=self.min_roi,
+                    max_prompt_tokens=max_prompt_tokens,
+                )
+                if prune
+                else []
+            )
+            rule_dict = rule.to_dict()
+        return {
+            "signature": {
+                "signature_id": sig.signature_id,
+                "tool_name": sig.tool_name,
+                "error_type": sig.error_type,
+                "normalized_message": sig.normalized_message,
+                "trigger_pattern": sig.trigger_pattern,
+                "raw_sample": sig.raw_sample,
+                "recall_trace": sig.recall_trace,
+            },
+            "rule": rule_dict,
+            "verification": verification.to_dict() if verification is not None else None,
+            "pruned_rules": pruned,
+        }
 
     def record_avoidance_rule(
         self,
@@ -384,12 +296,15 @@ class FailureAutopsyEngine:
             elif isinstance(payload, str):
                 payload = redact_text(payload)
 
-        rule = self.record_failure(payload)
+        autopsy_out = self.run_autopsy(
+            payload,
+            verify=verify,
+            clean_controls=clean_controls,
+            source_kind=source_kind,
+            prune=False,
+        )
         with self._lock:
-            if source_kind:
-                rule.source_kind = str(source_kind)
-        if verify:
-            self.verify_rule_replay(rule, clean_controls=clean_controls)
+            rule = self._rules[autopsy_out["rule"]["rule_id"]]
 
         outcome_norm = str(replay_outcome or "").strip().lower() if not isinstance(replay_outcome, bool) else ""
         is_negative_replay = (
@@ -439,55 +354,12 @@ class FailureAutopsyEngine:
         replay_samples: Sequence[str] | None = None,
         clean_controls: Sequence[str] | None = None,
     ) -> ReplayVerificationResult:
-        pattern = str(rule.trigger_pattern or "").strip()
-        positives = [
-            str(s)
-            for s in (replay_samples if replay_samples is not None else rule.raw_samples)
-            if str(s or "").strip()
-        ]
-        if not positives:
-            fallback = pattern.replace("\\", "").strip()
-            positives = [fallback] if fallback else []
-
-        controls = [
-            f"{rule.tool_name}({{'status': 'ok', 'safe_check': True}})",
-            "Operation completed successfully with valid parameters.",
-        ]
-        if clean_controls:
-            controls.extend(str(c) for c in clean_controls if str(c or "").strip())
-
-        positive_hits, false_positives, reason, overbroad_flag = 0, 0, "", False
-        if pattern in _OVERBROAD_PATTERNS:
-            false_positives, reason, overbroad_flag = len(controls), "overbroad_pattern", True
-        else:
-            try:
-                re.compile(pattern, re.I)
-            except re.error:
-                reason, overbroad_flag = "invalid_regex", True
-        if not reason:
-            positive_hits = sum(1 for s in positives if rule.matches_candidate(s))
-            false_positives = sum(1 for c in controls if rule.matches_candidate(c))
-            concise = rule.token_cost <= 45
-            if bool(positives) and positive_hits == len(positives) and false_positives == 0 and concise:
-                reason = "verified"
-            elif false_positives > 0:
-                reason, overbroad_flag = "false_positive_on_clean_control", True
-            else:
-                reason = "directive_too_verbose" if not concise else "missed_replay_sample"
-        passed = reason == "verified"
         with self._lock:
-            rule.verification_runs += 1
-            rule.verified = passed
-            if passed:
-                rule.verification_passed += 1
-                rule.overbroad = False
-            elif overbroad_flag:
-                rule.overbroad = True
-        return ReplayVerificationResult(
-            rule_id=rule.rule_id, signature_id=rule.signature_id, passed=passed,
-            positive_hits=positive_hits, positive_total=len(positives),
-            false_positives=false_positives, reason=reason,
-        )
+            return failure_replay_verification_sibling.verify_rule_replay(
+                rule,
+                replay_samples=replay_samples,
+                clean_controls=clean_controls,
+            )
 
     def record_outcome(self, rule_ids: Sequence[str], *, prevented_error: bool) -> int:
         if not prevented_error or not rule_ids:
@@ -534,32 +406,13 @@ class FailureAutopsyEngine:
             ]
 
     def prune_zero_roi_rules(self, *, max_prompt_tokens: int | None = None) -> list[dict[str, Any]]:
-        pruned: list[dict[str, Any]] = []
         with self._lock:
-            for rule in self._rules.values():
-                if rule.status != "active":
-                    continue
-                if rule.overbroad or (
-                    rule.times_injected >= self.rent_grace_period
-                    and (rule.prevented_errors == 0 or rule.mdl_roi_score() < self.min_roi)
-                ):
-                    rule.status = "pruned"
-                    pruned.append(rule.to_dict())
-            if max_prompt_tokens is not None and int(max_prompt_tokens) > 0:
-                budget = int(max_prompt_tokens)
-                ranked = sorted(
-                    (r for r in self._rules.values() if r.status == "active"),
-                    key=lambda r: (r.verified, r.mdl_roi_score(), r.occurrences, -r.token_cost, r.last_seen_at),
-                    reverse=True,
-                )
-                used = 0
-                for rule in ranked:
-                    if used + rule.token_cost <= budget:
-                        used += rule.token_cost
-                    elif rule.times_injected >= 1 and rule.prevented_errors == 0:
-                        rule.status = "pruned"
-                        pruned.append(rule.to_dict())
-        return pruned
+            return failure_replay_verification_sibling.prune_zero_roi_rules(
+                self._rules.values(),
+                rent_grace_period=self.rent_grace_period,
+                min_roi=self.min_roi,
+                max_prompt_tokens=max_prompt_tokens,
+            )
 
     def _select_active_rules(
         self,
