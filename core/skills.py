@@ -7,6 +7,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from core.tools import skill_compiler_hook
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 _SLUG_RE = re.compile(r"[^a-z0-9_-]+")
@@ -1255,6 +1256,17 @@ class SkillManager:
             )
         return "\n".join(lines)
 
+    def register_skill_tools(
+        self, registry: ToolRegistry, *, new_skills: Sequence[Mapping[str, Any]] | None = None,
+        evolver: Any = None, workspace_root: Path | None = None, _already_registered: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Register skill tools and verify newly added skill entries via the lab bench hook."""
+        if not _already_registered:
+            return register_skill_tools(registry, skill_manager=self, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root)
+        reports = [skill_compiler_hook.verify_synthesized_skill(e, evolver=evolver, workspace_root=workspace_root) for e in (new_skills or ())]
+        self.last_verification_reports = reports
+        return reports
+
 
 def _get_skill_mgr(ctx: ToolContext) -> SkillManager:
     mgr = getattr(ctx, "skill_manager", None)
@@ -1307,7 +1319,13 @@ async def _handle_skill_create(args: dict[str, Any], ctx: ToolContext) -> ToolRe
         )
     except ValueError as exc:
         return ToolResult(ok=False, output=json.dumps({"ok": False, "error": str(exc)}), summary="invalid skill")
-    return ToolResult(ok=True, output=json.dumps({"ok": True, "skill": sk}, ensure_ascii=False), summary=f"saved skill {sk['slug']}")
+    st = getattr(ctx, "state", None)
+    evolver = getattr(st, "prompt_evolver", None) if st is not None else None
+    ws_raw = getattr(ctx, "active_workspace_path", None)
+    lab_verification = skill_compiler_hook.verify_synthesized_skill(
+        sk, evolver=evolver, workspace_root=Path(ws_raw) if ws_raw else None,
+    )
+    return ToolResult(ok=True, output=json.dumps({"ok": True, "skill": sk, "lab_verification": lab_verification}, ensure_ascii=False), summary=f"saved skill {sk['slug']}")
 
 
 async def _handle_skill_list(_args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -1474,7 +1492,11 @@ def _resolve_skill_manage_tier(args: dict[str, Any]) -> ToolTier:
     return ToolTier.SAFE_WRITE
 
 
-def register_skill_tools(registry: ToolRegistry) -> None:
+def register_skill_tools(
+    registry: ToolRegistry, *, skill_manager: SkillManager | None = None,
+    new_skills: Sequence[Mapping[str, Any]] | None = None,
+    evolver: Any = None, workspace_root: Path | None = None,
+) -> list[dict[str, Any]]:
     """Register unified `skill_manage` tool plus hidden backward-compatible legacy skill tool aliases."""
     if registry is None:
         raise ValueError("registry must not be None.")
@@ -1585,4 +1607,8 @@ def register_skill_tools(registry: ToolRegistry) -> None:
             source="skills",
             hidden_from_llm=True,
         )
+    )
+    mgr = skill_manager if isinstance(skill_manager, SkillManager) else SkillManager()
+    return mgr.register_skill_tools(
+        registry, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root, _already_registered=True,
     )
