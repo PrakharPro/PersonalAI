@@ -277,8 +277,12 @@ def test_hybrid_brain_respond_wires_temporal_recall_and_caches() -> None:
     async def _run() -> None:
         with patch.object(brain, "_call_cloud_full", new=AsyncMock(side_effect=_fake_call_cloud_full)):
             with patch.object(brain, "_ordered_cloud_providers", return_value=["nvidia"]):
-                await brain.respond("remind me about DEPLOY_TOKEN_ROTATION_SCHEDULE", context=ctx)
-                await brain.respond("remind me about DEPLOY_TOKEN_ROTATION_SCHEDULE", context=ctx)
+                with patch(
+                    "core.brain.token_cache_hook.get_cached_context",
+                    return_value={"hit": False, "skipped": True, "lines": ()},
+                ):
+                    await brain.respond("remind me about DEPLOY_TOKEN_ROTATION_SCHEDULE", context=ctx)
+                    await brain.respond("remind me about DEPLOY_TOKEN_ROTATION_SCHEDULE", context=ctx)
 
     asyncio.run(_run())
 

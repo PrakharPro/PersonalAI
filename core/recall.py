@@ -14,7 +14,11 @@ import sqlite3
 import threading
 from typing import Any, Iterator
 
-from core.cognition import rem_consolidation_recall_hook, rem_failure_consolidation_synapse
+from core.cognition import (
+    claim_falsification_recall_hook,
+    rem_consolidation_recall_hook,
+    rem_failure_consolidation_synapse,
+)
 from core.synapses import memory_store_sibling
 from core.synapses.dev_log_tailer_recall_synapse import register_dev_log_tailer_recall_hook
 from core.synapses.temporal_recall_sibling import (
@@ -188,6 +192,7 @@ class TemporalRecallEngine:
         self._last_avoidance_report: dict[str, Any] = {}
         self._memory_sibling = memory_store_sibling.MemoryStoreSibling(memory_store=memory_store)
         self._last_invalidation_report: dict[str, Any] = {}
+        self._last_claim_falsification_report: dict[str, Any] = {}
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._bus: Any = None
@@ -619,8 +624,18 @@ class TemporalRecallEngine:
         )
         sup_ids = inv_report.get("superseded_ids") or ()
         if results and sup_ids and not include_superseded:
-            return self._memory_sibling.filter_invalidated_results(results, superseded_ids=sup_ids)
-        return results
+            results = self._memory_sibling.filter_invalidated_results(results, superseded_ids=sup_ids)
+        falsification_report: dict[str, Any] = {}
+        verified = claim_falsification_recall_hook.verify_memory_claim_before_recall(
+            results,
+            query=query,
+            workspace_root=eff_root,
+            include_falsified=include_superseded,
+            now=now,
+            report_out=falsification_report,
+        )
+        self._last_claim_falsification_report = falsification_report
+        return verified
 
     def search(
         self,
