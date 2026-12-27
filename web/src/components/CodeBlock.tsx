@@ -71,7 +71,24 @@ function normalizeLang(raw: string): string {
   return l;
 }
 
-// Lazy singleton Shiki highlighter using bundled grammars/themes
+// Lazy singleton Shiki highlighter using only bundled themes & supported grammars (avoids 280+ unused chunks & WASM)
+const SHIKI_LANG_LOADERS: Record<string, () => Promise<unknown>> = {
+  typescript: () => import("shiki/langs/typescript.mjs"), tsx: () => import("shiki/langs/tsx.mjs"),
+  javascript: () => import("shiki/langs/javascript.mjs"), jsx: () => import("shiki/langs/jsx.mjs"),
+  python: () => import("shiki/langs/python.mjs"), json: () => import("shiki/langs/json.mjs"),
+  jsonc: () => import("shiki/langs/jsonc.mjs"), bash: () => import("shiki/langs/bash.mjs"),
+  html: () => import("shiki/langs/html.mjs"), css: () => import("shiki/langs/css.mjs"),
+  scss: () => import("shiki/langs/scss.mjs"), diff: () => import("shiki/langs/diff.mjs"),
+  markdown: () => import("shiki/langs/markdown.mjs"), sql: () => import("shiki/langs/sql.mjs"),
+  yaml: () => import("shiki/langs/yaml.mjs"), toml: () => import("shiki/langs/toml.mjs"),
+  powershell: () => import("shiki/langs/powershell.mjs"), rust: () => import("shiki/langs/rust.mjs"),
+  go: () => import("shiki/langs/go.mjs"), xml: () => import("shiki/langs/xml.mjs"),
+  c: () => import("shiki/langs/c.mjs"), cpp: () => import("shiki/langs/cpp.mjs"),
+  csharp: () => import("shiki/langs/csharp.mjs"), java: () => import("shiki/langs/java.mjs"),
+  graphql: () => import("shiki/langs/graphql.mjs"),
+};
+const BASE_SHIKI_LANGS = ["typescript", "tsx", "javascript", "jsx", "python", "json", "bash", "html", "css", "diff", "markdown", "sql", "yaml", "toml", "powershell"] as const;
+
 let highlighterPromise: Promise<{
   codeToHtml: (code: string, opts: { lang: string; theme: string }) => string;
   getLoadedLanguages: () => string[];
@@ -80,15 +97,25 @@ let highlighterPromise: Promise<{
 
 async function getHighlighter() {
   if (!highlighterPromise) {
-    highlighterPromise = import("shiki").then(async (shiki) => {
-      const hl = await shiki.createHighlighter({
-        themes: ["github-dark-default", "github-light-default"],
-        langs: ["typescript", "tsx", "javascript", "jsx", "python", "json", "bash", "html", "css", "diff", "markdown", "sql", "yaml", "toml", "powershell"],
+    highlighterPromise = Promise.all([
+      import("shiki/core"), import("shiki/engine/javascript"),
+      import("shiki/themes/github-dark-default.mjs"), import("shiki/themes/github-light-default.mjs"),
+      ...BASE_SHIKI_LANGS.map((l) => SHIKI_LANG_LOADERS[l]()),
+    ]).then(async ([{ createHighlighterCore }, { createJavaScriptRegexEngine }, darkTheme, lightTheme, ...baseLangs]) => {
+      const hl = await createHighlighterCore({
+        themes: [darkTheme.default, lightTheme.default],
+        langs: baseLangs.map((m) => (m as { default: unknown }).default as never),
+        engine: createJavaScriptRegexEngine(),
       });
-      return hl as unknown as {
-        codeToHtml: (code: string, opts: { lang: string; theme: string }) => string;
-        getLoadedLanguages: () => string[];
-        loadLanguage: (lang: string) => Promise<void>;
+      return {
+        codeToHtml: (code: string, opts: { lang: string; theme: string }) => hl.codeToHtml(code, opts),
+        getLoadedLanguages: () => hl.getLoadedLanguages(),
+        loadLanguage: async (lang: string) => {
+          const loader = SHIKI_LANG_LOADERS[lang];
+          if (!loader) throw new Error(`Unsupported language: ${lang}`);
+          const mod = (await loader()) as { default: unknown };
+          await hl.loadLanguage(mod.default as never);
+        },
       };
     });
   }
