@@ -7469,8 +7469,6 @@ class HybridBrain:
         ):
             from core.cognition.zero_stall_guard import FULL_AUTO_EXECUTION_DIRECTIVE
 
-            if eff_effort == "none" and effort_override is None and not ctx_effort:
-                eff_effort = "medium"
             if len(messages) >= 2 and messages[-1].get("role") == "user":
                 messages.insert(len(messages) - 1, {"role": "system", "content": FULL_AUTO_EXECUTION_DIRECTIVE})
         raw_steps = int(max_steps if max_steps is not None else self.config.max_tool_steps)
