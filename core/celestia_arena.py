@@ -21,6 +21,7 @@ from core.cognition import (
     nemesis_arena,
 )
 from core.security import (
+    arena_admission_redact_hook,
     arena_claim_bridge,
     arena_failure_isolation_hook,
     arena_local_redact_sense,
@@ -260,10 +261,12 @@ class SimulationArena:
         bus: Any = None,
     ) -> dict[str, Any]:
         """Consult FailureAutopsy avoidance rules before Nemesis dual-oracle admission."""
-        exam_map = exam if isinstance(exam, Mapping) else {}
+        exam_map = arena_admission_redact_hook.redact_arena_admission(dict(exam), stage="arena_exam_admission") if isinstance(exam, Mapping) else {}
         eff_exam_id = str(exam_id or exam_map.get("exam_id") or "").strip()
-        eff_title = str(title or exam_map.get("title") or eff_exam_id or "Nemesis Exam").strip()
-        eff_code = str(code_snippet or exam_map.get("code_snippet") or exam_map.get("probe_template") or "")
+        eff_title = str(arena_admission_redact_hook.redact_arena_admission(title or exam_map.get("title") or eff_exam_id or "Nemesis Exam", stage="arena_exam_admission")).strip()
+        eff_code = str(arena_admission_redact_hook.redact_arena_admission(code_snippet or exam_map.get("code_snippet") or exam_map.get("probe_template") or "", stage="arena_exam_admission"))
+        tool_errors = arena_admission_redact_hook.redact_arena_admission(list(tool_errors), stage="arena_exam_admission") if tool_errors is not None else None
+        user_corrections = arena_admission_redact_hook.redact_arena_admission(list(user_corrections), stage="arena_exam_admission") if user_corrections is not None else None
         eff_bus = bus if bus is not None else self._bus
 
         admission = arena_autopsy_admission_sibling.apply_autopsy_admission_rules(
@@ -458,6 +461,7 @@ class SimulationArena:
         clean_target = str(target or "").strip()
         if not clean_target:
             raise ValueError("Arena stress_test target must not be empty.")
+        clean_target = str(arena_admission_redact_hook.redact_arena_admission(clean_target, stage="arena_stress_admission"))
         target_stats: dict[str, int] = {}
         safe_target = arena_local_redact_sense.strip_secrets(clean_target, stats=target_stats)
         brief = self.build_diagnostic_brief(
@@ -1065,7 +1069,8 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
             raw_rec = args.get("failure_record")
             if raw_rec is None:
                 return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "failure_record is required"}), summary="missing failure_record")
-            exam = nemesis_arena.mine_failure_into_exam(raw_rec, default_source=str(args.get("source") or "runtime_failure"))
+            safe_rec = arena_admission_redact_hook.redact_arena_admission(raw_rec, stage="vault_admit")
+            exam = nemesis_arena.mine_failure_into_exam(safe_rec, default_source=str(args.get("source") or "runtime_failure"))
             if args.get("admit"):
                 exam = vault.admit_exam(exam)
             return ToolResult(ok=True, output=json.dumps({"ok": True, "exam": exam}, ensure_ascii=False), summary=f"mined {exam['exam_id']}")
@@ -1073,7 +1078,8 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
             raw_exam = args.get("exam")
             if not isinstance(raw_exam, Mapping):
                 return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "exam dict is required"}), summary="missing exam")
-            rec = vault.admit_exam(raw_exam)
+            safe_exam = arena_admission_redact_hook.redact_arena_admission(dict(raw_exam), stage="vault_admit")
+            rec = vault.admit_exam(safe_exam)
             return ToolResult(ok=True, output=json.dumps({"ok": True, "exam": rec}, ensure_ascii=False), summary=f"admitted {rec['exam_id']}")
         if action == "ratchet":
             eid = str(args.get("exam_id") or "").strip()
