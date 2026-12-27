@@ -7,6 +7,8 @@ from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+from core.synapses import skill_evolution_sibling
+from core.synapses.skills_user_twin_synapse import promote_skill_to_shortcut
 from core.tools import skill_compiler_hook
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -1258,13 +1260,21 @@ class SkillManager:
 
     def register_skill_tools(
         self, registry: ToolRegistry, *, new_skills: Sequence[Mapping[str, Any]] | None = None,
-        evolver: Any = None, workspace_root: Path | None = None, _already_registered: bool = False,
+        evolver: Any = None, workspace_root: Path | None = None, twin: Any = None,
+        _already_registered: bool = False,
     ) -> list[dict[str, Any]]:
-        """Register skill tools and verify newly added skill entries via the lab bench hook."""
+        """Register skill tools, verify entries, and return shortcut promotions with reports."""
         if not _already_registered:
-            return register_skill_tools(registry, skill_manager=self, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root)
-        reports = [skill_compiler_hook.verify_synthesized_skill(e, evolver=evolver, workspace_root=workspace_root) for e in (new_skills or ())]
+            return register_skill_tools(registry, skill_manager=self, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root, twin=twin)
+        reports: list[dict[str, Any]] = []
+        for e in new_skills or ():
+            ver = dict(skill_compiler_hook.verify_synthesized_skill(e, evolver=evolver, workspace_root=workspace_root))
+            promo = promote_skill_to_shortcut(e, twin=twin, skill_manager=self, tool_registry=registry)
+            ver["shortcut_promotion"] = promo
+            ver["shortcut"] = promo.get("shortcut")
+            reports.append(ver)
         self.last_verification_reports = reports
+        self.last_promoted_shortcuts = [r["shortcut_promotion"] for r in reports]
         return reports
 
 
@@ -1325,7 +1335,17 @@ async def _handle_skill_create(args: dict[str, Any], ctx: ToolContext) -> ToolRe
     lab_verification = skill_compiler_hook.verify_synthesized_skill(
         sk, evolver=evolver, workspace_root=Path(ws_raw) if ws_raw else None,
     )
-    return ToolResult(ok=True, output=json.dumps({"ok": True, "skill": sk, "lab_verification": lab_verification}, ensure_ascii=False), summary=f"saved skill {sk['slug']}")
+    promoted_auto: dict[str, Any] | None = None
+    mem = getattr(ctx, "memory", None)
+    if sk.get("verified") and sk.get("shortcut") and mem is not None and hasattr(mem, "create_automation"):
+        try:
+            promoted_auto, _ = skill_evolution_sibling.promote_workflow_to_automation(mem, sk, skill_manager=mgr)
+        except Exception:
+            promoted_auto = None
+    payload: dict[str, Any] = {"ok": True, "skill": sk, "lab_verification": lab_verification}
+    if promoted_auto is not None:
+        payload["automation_id"] = promoted_auto.get("id")
+    return ToolResult(ok=True, output=json.dumps(payload, ensure_ascii=False), summary=f"saved skill {sk['slug']}")
 
 
 async def _handle_skill_list(_args: dict[str, Any], ctx: ToolContext) -> ToolResult:
@@ -1495,7 +1515,7 @@ def _resolve_skill_manage_tier(args: dict[str, Any]) -> ToolTier:
 def register_skill_tools(
     registry: ToolRegistry, *, skill_manager: SkillManager | None = None,
     new_skills: Sequence[Mapping[str, Any]] | None = None,
-    evolver: Any = None, workspace_root: Path | None = None,
+    evolver: Any = None, workspace_root: Path | None = None, twin: Any = None,
 ) -> list[dict[str, Any]]:
     """Register unified `skill_manage` tool plus hidden backward-compatible legacy skill tool aliases."""
     if registry is None:
@@ -1610,5 +1630,5 @@ def register_skill_tools(
     )
     mgr = skill_manager if isinstance(skill_manager, SkillManager) else SkillManager()
     return mgr.register_skill_tools(
-        registry, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root, _already_registered=True,
+        registry, new_skills=new_skills, evolver=evolver, workspace_root=workspace_root, twin=twin, _already_registered=True,
     )
