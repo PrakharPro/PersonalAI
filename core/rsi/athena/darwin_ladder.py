@@ -169,6 +169,30 @@ def _l2_dev_wingman_end_to_end(root: Path) -> tuple[bool, str]:
     return ok, f"redacted={secret not in rendered}, has_brief={bool(brief)}"
 
 
+def _l2_belief_graph_live_chat_rows(root: Path) -> tuple[bool, str]:
+    guard_path = root / "core" / "cognition" / "brain_claim_guard.py"
+    if not guard_path.is_file():
+        return False, "missing core/cognition/brain_claim_guard.py (Epic 1.2 prerequisite)"
+    src = guard_path.read_text(encoding="utf-8", errors="replace")
+    if "record_evidence" not in src or "BeliefGraph" not in src:
+        return False, "brain_claim_guard.py does not yet record evidence into BeliefGraph (Epic 1.2)"
+    return True, "brain_claim_guard.py wires BeliefGraph.record_evidence()"
+
+
+def _l2_mind_explorer_api_routes(root: Path) -> tuple[bool, str]:
+    routes_path = root / "core" / "web_server_mind_routes.py"
+    ws_path = root / "core" / "web_server.py"
+    if not routes_path.is_file():
+        return False, "missing core/web_server_mind_routes.py (Epic 4.1 not built)"
+    r_txt = routes_path.read_text(encoding="utf-8", errors="replace")
+    ws_txt = ws_path.read_text(encoding="utf-8", errors="replace") if ws_path.is_file() else ""
+    wired = "web_server_mind_routes" in ws_txt
+    has_bg = "/api/mind/belief-graph" in r_txt
+    has_cg = "/api/mind/code-graph/blast-radius" in r_txt
+    ok = wired and has_bg and has_cg
+    return ok, f"wired={wired}, belief_route={has_bg}, code_graph_route={has_cg}"
+
+
 _LADDER_SPECS: tuple[dict[str, Any], ...] = (
     {
         "id": "l2_brain_tool_pack_exposure",
@@ -220,13 +244,27 @@ _LADDER_SPECS: tuple[dict[str, Any], ...] = (
         "epic_id": "epic_live_dev_wingman",
         "slug": "epic3-dev-wingman-detector",
         "title": "Epic 3.1: Unified Secret-Redacted DevWingmanDetector",
-        "files_in_scope": [
-            "core/steward.py",
-            "core/cognition/dev_wingman.py",
-            "tests/test_epic3_dev_wingman.py",
-        ],
+        "files_in_scope": ["core/steward.py", "core/cognition/dev_wingman.py", "tests/test_epic3_dev_wingman.py"],
         "arch": "Create core/cognition/dev_wingman.py (<=300 LOC) implementing redacted build_diagnostic_brief(...) fusing tracebacks, git churn, and clipboard clues, wired into core/steward.py.",
         "fn": _l2_dev_wingman_end_to_end,
+    },
+    {
+        "id": "l2_belief_graph_live_chat_rows",
+        "epic_id": "epic_live_verify_before_speak",
+        "slug": "epic1-belief-graph-chat-telemetry",
+        "title": "Epic 1.2: Persist Live Chat Verifications to BeliefGraph",
+        "files_in_scope": ["core/cognition/brain_claim_guard.py", "core/belief_graph.py", "tests/test_epic1_belief_telemetry.py"],
+        "arch": "Extend core/cognition/brain_claim_guard.py to persist support/refute evidence via BeliefGraph.record_evidence(...).",
+        "fn": _l2_belief_graph_live_chat_rows,
+    },
+    {
+        "id": "l2_mind_explorer_api_routes",
+        "epic_id": "epic_mind_explorer_ui",
+        "slug": "epic4-mind-explorer-api",
+        "title": "Epic 4.1: Read-Only Mind & Blast-Radius API Routes",
+        "files_in_scope": ["core/web_server.py", "core/web_server_mind_routes.py", "tests/test_epic4_mind_routes.py"],
+        "arch": "Create core/web_server_mind_routes.py exposing GET /api/mind/belief-graph and /api/mind/code-graph/blast-radius, wired into core/web_server.py.",
+        "fn": _l2_mind_explorer_api_routes,
     },
 )
 

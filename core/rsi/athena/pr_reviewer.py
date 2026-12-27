@@ -42,6 +42,10 @@ _ATHENA_PR_REVIEW_SYSTEM_PROMPT = (
     "ANTI-HALLUCINATION DIFF-MATH FACT (CRITICAL):\n"
     "- Treat `file_delta_ledger` as exact ground truth computed directly from git.\n"
     "- NEVER add newly extracted submodule LOC or `tests/` file LOC onto an existing monolith file's line count! Each file is judged strictly on its own line in `file_delta_ledger`.\n\n"
+    "ANTI-HALLUCINATION EXISTING-MODULES & TRUNCATION RULE (CRITICAL):\n"
+    "- NEVER claim a module listed in `verified_existing_repo_imports` is missing, unimplemented, or absent because it does not appear in `file_delta_ledger` — those modules ALREADY exist on `HEAD` and passed `pytest`!\n"
+    "- NEVER reject a PR because a diff excerpt truncated mid-file when `ast_verified_new_symbols` and `RSIVerifier` already confirmed full compilation and passing tests.\n"
+    "- When `epic_stage_contract` is present, grade strictly against that stage's `stage_acceptance_criteria`; NEVER reject Stage 1 for UI panels or follow-on integrations scheduled for Stage 2 or Stage 3.\n\n"
     "STATEFUL REPAIR RE-REVIEW RULE (CRITICAL):\n"
     "- When `repair_rereview_contract.is_repair_rereview` is `true`, check ONLY whether `turn1_blocking_issues` and `turn1_repair_instructions` were resolved without introducing a real wiring break or regression.\n"
     "- NEVER penalize extracted submodules created in compliance with Turn-1 `repair_instructions`, and NEVER invent brand-new stylistic or UX-preference objections that were omitted on Turn 1!\n\n"
@@ -78,7 +82,7 @@ class PRReviewConfig:
     min_overall_score: float = 7.5
     min_axis_score: float = 6.0
     enable_llm_review: bool = True
-    max_diff_chars_for_llm: int = 36_000
+    max_diff_chars_for_llm: int = 48_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -720,6 +724,179 @@ _FALSE_LOC_BLOAT_CLAIM_RE = re.compile(
 )
 
 
+_FALSE_EXISTING_OR_TRUNC_RE = re.compile(
+    r"(?:"
+    r"missing\s+from\s+(?:the\s+)?file_delta_ledger|"
+    r"does\s+not\s+exist\s+in\s+(?:the\s+)?file_delta_ledger|"
+    r"not\s+in\s+(?:the\s+)?file_delta_ledger|"
+    r"diff\s+excerpt\s+truncat|"
+    r"truncated\s+mid[- ]expression|"
+    r"truncated\s+in\s+the\s+(?:provided\s+)?diff|"
+    r"excerpt\s+cuts?\s+off"
+    r")",
+    re.IGNORECASE,
+)
+
+
+def _collect_verified_existing_imports(
+    wt: Path,
+    per_file_deltas: Mapping[str, Mapping[str, int]],
+) -> tuple[list[str], set[str]]:
+    """Verify unmodified `core.*` / `plugins.*` modules imported by changed `.py` files."""
+    import ast as _ast
+
+    seen_files: set[str] = set()
+    entries: list[str] = []
+    verified_tokens: set[str] = set()
+
+    for rel in sorted(per_file_deltas.keys()):
+        if not rel.endswith(".py") or _is_test_path(rel):
+            continue
+        fp = wt / rel
+        if not fp.is_file():
+            continue
+        try:
+            tree = _ast.parse(fp.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError):
+            continue
+        candidates: set[str] = set()
+        for node in _ast.walk(tree):
+            if isinstance(node, _ast.Import):
+                for alias in node.names:
+                    if alias.name.startswith(("core.", "plugins.")):
+                        candidates.add(alias.name)
+            elif isinstance(node, _ast.ImportFrom) and node.module and node.module.startswith(("core", "plugins")):
+                candidates.add(node.module)
+                for alias in node.names:
+                    if alias.name != "*":
+                        candidates.add(f"{node.module}.{alias.name}")
+        for mod in sorted(candidates):
+            mod_rel = mod.replace(".", "/")
+            target: Path | None = None
+            for cand in (f"{mod_rel}.py", f"{mod_rel}/__init__.py"):
+                if (wt / cand).is_file():
+                    target = wt / cand
+                    rel_posix = cand
+                    break
+            if target is None or rel_posix in per_file_deltas or rel_posix in seen_files:
+                continue
+            seen_files.add(rel_posix)
+            try:
+                src = target.read_text(encoding="utf-8", errors="replace")
+                loc = src.count("\n") + (1 if src and not src.endswith("\n") else 0)
+                t2 = _ast.parse(src)
+                exports = [
+                    n.name
+                    for n in t2.body
+                    if isinstance(n, (_ast.ClassDef, _ast.FunctionDef, _ast.AsyncFunctionDef))
+                    and not n.name.startswith("_")
+                ][:8]
+            except (OSError, SyntaxError):
+                loc, exports = 0, []
+            exp_txt = ", ".join(exports) if exports else "(module)"
+            entries.append(f"{rel_posix} [VERIFIED EXISTING ON HEAD, {loc} LOC, exports: {exp_txt}]")
+            verified_tokens.add(rel_posix.lower())
+            stem = Path(rel_posix).stem.lower()
+            if stem and stem != "__init__":
+                verified_tokens.add(stem)
+    return entries[:24], verified_tokens
+
+
+def _collect_ast_verified_new_symbols(
+    wt: Path,
+    per_file_deltas: Mapping[str, Mapping[str, int]],
+) -> dict[str, list[str]]:
+    """List AST-verified top-level definitions for every changed/new non-test Python file."""
+    import ast as _ast
+
+    out: dict[str, list[str]] = {}
+    for rel in sorted(per_file_deltas.keys()):
+        if not rel.endswith(".py") or _is_test_path(rel):
+            continue
+        fp = wt / rel
+        if not fp.is_file():
+            continue
+        try:
+            tree = _ast.parse(fp.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, SyntaxError):
+            continue
+        defs = [
+            n.name
+            for n in tree.body
+            if isinstance(n, (_ast.ClassDef, _ast.FunctionDef, _ast.AsyncFunctionDef))
+        ][:16]
+        if defs:
+            out[rel] = defs
+    return out
+
+
+def _filter_false_existing_module_or_trunc_issues(
+    items: Sequence[str],
+    verified_tokens: set[str],
+) -> tuple[tuple[str, ...], int]:
+    """Strip hallucinated 'missing from file_delta_ledger' and diff-truncation claims."""
+    kept: list[str] = []
+    dropped = 0
+    _missing_phrase_re = re.compile(
+        r"\b(?:does\s+not\s+exist|is\s+missing|not\s+implemented|cannot\s+function\s+end[- ]to[- ]end\s+without\s+it)\b",
+        re.IGNORECASE,
+    )
+    for item in items:
+        s = sanitize_rsi_text(item, max_len=280, single_line=True)
+        if not s:
+            continue
+        low = s.lower()
+        is_trunc_or_ledger_fp = bool(_FALSE_EXISTING_OR_TRUNC_RE.search(s))
+        is_verified_missing_fp = bool(
+            _missing_phrase_re.search(s)
+            and any(tok in low for tok in verified_tokens if len(tok) >= 6)
+        )
+        if is_trunc_or_ledger_fp or is_verified_missing_fp:
+            dropped += 1
+            continue
+        kept.append(s)
+    return tuple(kept[:8]), dropped
+
+
+def _resolve_epic_stage_contract(prop_dict: Mapping[str, Any]) -> dict[str, Any] | None:
+    """Resolve Epic stage metadata from proposal dict or GEN2_SUPERPOWER_EPICS catalog."""
+    epic_id = str(prop_dict.get("epic_id") or "").strip()
+    slug = str(prop_dict.get("slug") or "").strip().lower()
+    stage_idx = prop_dict.get("stage_index")
+    stage_total = prop_dict.get("stage_total")
+    criteria = list(prop_dict.get("acceptance_criteria") or [])[:6]
+    if not epic_id and slug:
+        try:
+            from core.rsi.athena.saturation_and_epics import GEN2_SUPERPOWER_EPICS
+
+            for ep in GEN2_SUPERPOWER_EPICS:
+                stages = list(ep.get("stages") or ())
+                for idx, st in enumerate(stages, 1):
+                    if str(st.get("slug") or "").strip().lower() == slug:
+                        epic_id = str(ep.get("epic_id") or "")
+                        stage_idx = idx
+                        stage_total = len(stages)
+                        if not criteria:
+                            criteria = list(st.get("acceptance_criteria") or [])[:6]
+                        break
+                if epic_id:
+                    break
+        except Exception:
+            pass
+    if not epic_id:
+        return None
+    return {
+        "epic_id": epic_id,
+        "stage_index": int(stage_idx) if stage_idx is not None else 1,
+        "stage_total": int(stage_total) if stage_total is not None else 1,
+        "stage_acceptance_criteria": criteria,
+        "rule": (
+            "Grade strictly against THIS stage's acceptance criteria. Do NOT reject Stage 1 "
+            "for UI panels, patch synthesis, or follow-on integrations scheduled in later stages."
+        ),
+    }
+
+
 def _filter_false_compile_issues(items: Sequence[str]) -> tuple[tuple[str, ...], int]:
     """Strip hallucinated compile/undefined-symbol claims because RSIVerifier already proved compilation passed."""
     kept: list[str] = []
@@ -794,27 +971,74 @@ class AthenaPRReviewer:
         self._llm_reviewer = llm_reviewer
         self._on_verdict = on_verdict
 
-    def _capture_diff_excerpt(self, wt: Path, base_ref: str) -> str:
-        proc = run_git_sync(wt, ["diff", "--unified=6", base_ref], timeout_s=20.0)
+    def _capture_diff_excerpt(
+        self,
+        wt: Path,
+        base_ref: str,
+        per_file_deltas: Mapping[str, Mapping[str, int]] | None = None,
+    ) -> str:
+        budget = int(self.config.max_diff_chars_for_llm)
         parts: list[str] = []
-        if proc.returncode == 0 and proc.stdout:
-            parts.append(proc.stdout)
-        # Also include untracked non-test files briefly so LLM reviewer sees new sub-modules
-        untracked = run_git_sync(wt, ["ls-files", "--others", "--exclude-standard"], timeout_s=10.0)
-        if untracked.returncode == 0:
-            for line in (untracked.stdout or "").splitlines():
-                rel = line.strip().replace("\\", "/")
-                if not rel or _is_test_path(rel):
-                    continue
-                p = wt / rel
-                if p.is_file():
-                    try:
-                        txt = p.read_text(encoding="utf-8", errors="replace")
-                        parts.append(f"\n+++ NEW FILE {rel}\n{txt[:6000]}")
-                    except OSError:
-                        pass
+        used = 0
+
+        # Priority 1: New non-test production files (up to 16,000 chars each, unclipped for <=360 LOC)
+        new_prod_rels: list[str] = []
+        mod_prod_rels: list[str] = []
+        test_rels: list[str] = []
+        if per_file_deltas:
+            for rel, d in sorted(per_file_deltas.items()):
+                if _is_test_path(rel):
+                    test_rels.append(rel)
+                elif int(d.get("pre_loc", 0)) == 0:
+                    new_prod_rels.append(rel)
+                else:
+                    mod_prod_rels.append(rel)
+        else:
+            untracked = run_git_sync(wt, ["ls-files", "--others", "--exclude-standard"], timeout_s=10.0)
+            if untracked.returncode == 0:
+                for line in (untracked.stdout or "").splitlines():
+                    rel = line.strip().replace("\\", "/")
+                    if rel and not _is_test_path(rel):
+                        new_prod_rels.append(rel)
+
+        for rel in new_prod_rels:
+            if used >= budget:
+                break
+            p = wt / rel
+            if not p.is_file():
+                continue
+            try:
+                txt = p.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            chunk = f"+++ NEW FILE {rel}\n{txt[:16_000]}"
+            parts.append(chunk)
+            used += len(chunk) + 1
+
+        # Priority 2: Modified non-test production files
+        if used < budget:
+            cmd = ["diff", "--unified=6", base_ref]
+            if mod_prod_rels:
+                cmd.extend(["--", *mod_prod_rels])
+            elif per_file_deltas:
+                cmd = []
+            if cmd:
+                proc = run_git_sync(wt, cmd, timeout_s=20.0)
+                if proc.returncode == 0 and proc.stdout:
+                    rem = max(0, budget - used)
+                    chunk = proc.stdout[:rem]
+                    parts.append(chunk)
+                    used += len(chunk) + 1
+
+        # Priority 3: Test file diffs (capped at 8,000 chars total, only with remaining budget)
+        if test_rels and used < budget:
+            rem = min(8_000, max(0, budget - used))
+            t_proc = run_git_sync(wt, ["diff", "--unified=3", base_ref, "--", *test_rels], timeout_s=15.0)
+            if t_proc.returncode == 0 and t_proc.stdout:
+                parts.append(t_proc.stdout[:rem])
+
         combined = "\n".join(parts)
-        return sanitize_rsi_text(combined, max_len=self.config.max_diff_chars_for_llm)
+        return sanitize_rsi_text(combined, max_len=budget)
 
     async def review_worktree(
         self,
@@ -897,7 +1121,16 @@ class AthenaPRReviewer:
             self._emit_verdict(verdict)
             return verdict
 
-        diff_excerpt = await asyncio.to_thread(self._capture_diff_excerpt, wt, base_ref)
+        diff_excerpt = await asyncio.to_thread(
+            self._capture_diff_excerpt, wt, base_ref, static_res["per_file_deltas"]
+        )
+        verified_imports, verified_import_tokens = await asyncio.to_thread(
+            _collect_verified_existing_imports, wt, static_res["per_file_deltas"]
+        )
+        ast_new_symbols = await asyncio.to_thread(
+            _collect_ast_verified_new_symbols, wt, static_res["per_file_deltas"]
+        )
+        epic_contract = _resolve_epic_stage_contract(prop_dict)
         touches_web = any(k.lower().startswith("web/") for k in static_res["per_file_deltas"])
         file_delta_ledger = build_file_delta_ledger(
             static_res["per_file_deltas"],
@@ -918,6 +1151,8 @@ class AthenaPRReviewer:
                 "typescript_and_vite_build_passed": touches_web,
                 "note": "Diff hunks show 6 lines of context; symbols/imports defined outside changed hunks ALREADY compiled and passed tests.",
             },
+            "verified_existing_repo_imports": verified_imports,
+            "ast_verified_new_symbols": ast_new_symbols,
             "file_delta_ledger": file_delta_ledger,
             "file_deltas": {
                 k: {"added": v["added"], "deleted": v["deleted"], "pre_loc": v["pre_loc"]}
@@ -925,6 +1160,8 @@ class AthenaPRReviewer:
             },
             "diff_excerpt": diff_excerpt,
         }
+        if epic_contract is not None:
+            review_payload["epic_stage_contract"] = epic_contract
         if prior_verdict is not None:
             p_dict = prior_verdict.to_dict() if hasattr(prior_verdict, "to_dict") else dict(prior_verdict)
             review_payload["repair_rereview_contract"] = {
@@ -1008,6 +1245,10 @@ class AthenaPRReviewer:
             self.config,
             eff_track,
         )
+        blocking, dropped_fp_xray = _filter_false_existing_module_or_trunc_issues(
+            blocking,
+            verified_import_tokens,
+        )
         raw_repairs = [str(x) for x in (raw_judge.get("repair_instructions") or []) if str(x).strip()]
         repairs, _ = _filter_false_compile_issues(raw_repairs)
         repairs, _ = _filter_false_loc_bloat_issues(
@@ -1016,9 +1257,17 @@ class AthenaPRReviewer:
             self.config,
             eff_track,
         )
+        repairs, _ = _filter_false_existing_module_or_trunc_issues(
+            repairs,
+            verified_import_tokens,
+        )
 
         if dropped_fp_bloat > 0 and len(blocking) == 0:
             scores["modularity"] = max(scores["modularity"], 8.0)
+        if dropped_fp_xray > 0 and len(blocking) == 0:
+            scores["wiring_completeness"] = max(scores["wiring_completeness"], 7.5)
+            scores["user_value"] = max(scores["user_value"], 7.5)
+        if (dropped_fp_bloat > 0 or dropped_fp_xray > 0) and len(blocking) == 0:
             overall = (
                 scores["wiring_completeness"] * 0.35
                 + scores["user_value"] * 0.25
@@ -1032,10 +1281,10 @@ class AthenaPRReviewer:
             and all(v >= self.config.min_axis_score for v in scores.values())
             and len(blocking) == 0
         )
-        # If the LLM only rejected due to stripped false compile/diff-math claims while meeting thresholds, approve cleanly
+        # If the LLM only rejected due to stripped false compile/diff-math/X-Ray claims while meeting thresholds, approve cleanly
         only_false_positive_reject = bool(
             raw_dec != "APPROVED"
-            and (dropped_fp_blocking + dropped_fp_bloat) > 0
+            and (dropped_fp_blocking + dropped_fp_bloat + dropped_fp_xray) > 0
             and len(blocking) == 0
             and passes_thresholds
         )

@@ -166,7 +166,11 @@ def _pair_key(a: str, b: str) -> tuple[str, str]:
 
 def _recent_git_merge_files(repo_root: Path, limit: int = 15) -> list[list[str]]:
     try:
-        proc = run_git_sync(repo_root, ["log", "--merges", "-n", str(limit), "--name-only", "--pretty=format:---"], timeout_s=10.0)
+        proc = run_git_sync(
+            repo_root,
+            ["log", "--merges", "-m", "--first-parent", "-n", str(limit), "--name-only", "--pretty=format:---"],
+            timeout_s=10.0,
+        )
         if proc.returncode != 0:
             return []
     except (subprocess.SubprocessError, OSError):

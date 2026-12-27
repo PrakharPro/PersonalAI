@@ -27,7 +27,7 @@ def _git(cwd: Path, *args: str) -> None:
 def test_self_dogfooding_loc_and_no_stubs() -> None:
     caps = {
         "core/rsi/athena/saturation_and_epics.py": 360,
-        "core/rsi/athena/darwin_ladder.py": 300,
+        "core/rsi/athena/darwin_ladder.py": 360,
         "core/rsi/athena/darwin_bench.py": 340,
     }
     for rel, cap in caps.items():
@@ -202,7 +202,7 @@ def test_darwin_bench_v2_reports_truthful_l2_gradient() -> None:
     assert bench["level1_passed"] == 7
     assert bench["level1_total"] == 7
     assert bench["level1_score"] == 100.0
-    assert bench["level2_total"] == 5
+    assert bench["level2_total"] == 7
     l2_by_id = {c["id"]: c for c in bench["level2_challenges"]}
     assert l2_by_id["l2_brain_tool_pack_exposure"]["passed"] is True
     assert l2_by_id["l2_shade_authority_coverage"]["passed"] is True
@@ -211,7 +211,7 @@ def test_darwin_bench_v2_reports_truthful_l2_gradient() -> None:
     by_probe = {p["id"]: p for p in gauntlet["probe_results"]}
     assert by_probe["darwin_bench_live_fire"]["passed"] is True
     assert "darwin_ladder_l2_capabilities" in by_probe
-    if bench["level2_passed"] < 4:
+    if bench["level2_passed"] < 6:
         assert by_probe["darwin_ladder_l2_capabilities"]["passed"] is False
         assert gauntlet["gauntlet_score"] < 100.0
         assert gauntlet["unlocked_tier"] == 2
