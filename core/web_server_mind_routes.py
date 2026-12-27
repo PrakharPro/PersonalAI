@@ -7,9 +7,11 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 import contextlib
 from dataclasses import dataclass
+import json
 import math
 from pathlib import Path
 import re
+import sqlite3
 import threading
 import time
 from typing import Any
@@ -22,6 +24,13 @@ from core.belief_graph import BeliefGraph
 from core.cognition.counterfactual_simulator import simulate_edit_impact
 from core.cognition.epistemic_calibrator import EpistemicCalibrator
 from core.cognition.mcts_search import get_mcts_telemetry_snapshot, run_adaptive_mcts
+from core.cognition.pareto_evolver import (
+    DEFAULT_MINIMIZE_OBJECTIVES,
+    compute_crowding_distances,
+    compute_hypervolume_proxy,
+    evaluate_quadratic_membership_pareto,
+    run_pareto_evolution,
+)
 from core.rsi.config import is_forbidden_secret_path, sanitize_rsi_text
 from core.tools.code_graph import CodeGraphIndex
 
@@ -286,6 +295,122 @@ def _query_mcts_search(
         payload["scoring_source"] = scoring_source
         payload["probe_result"] = probe_result
     return payload
+
+
+def _resolve_pareto_db_path(wctx: Any, repo_root: Path) -> Path:
+    cfg = getattr(wctx, "config", None)
+    raw_db = cfg.get("pareto_db_path") if isinstance(cfg, Mapping) else None
+    return Path(str(raw_db)) if raw_db else (repo_root / "data" / "pareto_history.sqlite3")
+
+
+def _load_pareto_runs(db_path: Path, limit: int) -> list[dict[str, Any]]:
+    if not db_path.is_file():
+        return []
+    try:
+        with contextlib.closing(sqlite3.connect(str(db_path), timeout=3.0)) as conn:
+            rows = conn.execute(
+                "SELECT run_id, created_at, generations, frontier_size, hypervolume_proxy, frontier_json "
+                "FROM pareto_runs ORDER BY created_at DESC LIMIT ?",
+                (max(1, int(limit)),),
+            ).fetchall()
+    except sqlite3.Error:
+        return []
+    runs: list[dict[str, Any]] = []
+    for run_id, created_at, generations, frontier_size, hv, frontier_json in rows:
+        try:
+            raw_frontier = json.loads(frontier_json) if frontier_json else []
+        except (TypeError, ValueError):
+            raw_frontier = []
+        clean_frontier = _redact_mcts_value(raw_frontier) if isinstance(raw_frontier, list) else []
+        runs.append({
+            "run_id": sanitize_rsi_text(str(run_id or ""), max_len=64, single_line=True),
+            "created_at": float(created_at or 0.0),
+            "generations": int(generations or 0),
+            "frontier_size": int(frontier_size or len(clean_frontier)),
+            "hypervolume_proxy": float(hv or 0.0),
+            "frontier": clean_frontier,
+        })
+    return runs
+
+
+def _summarize_best_by_objective(frontier: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    best: dict[str, dict[str, Any]] = {}
+    for key in DEFAULT_MINIMIZE_OBJECTIVES:
+        scored: list[tuple[float, str, Any]] = []
+        for cand in frontier:
+            raw = cand.get(key)
+            if isinstance(raw, (int, float)) and not isinstance(raw, bool) and math.isfinite(float(raw)):
+                scored.append((float(raw), str(cand.get("id") or ""), float(raw)))
+        if scored:
+            _, cid, val = min(scored, key=lambda item: (item[0], item[1]))
+            best[key] = {"id": cid, "value": val}
+    return best
+
+
+def _query_pareto_frontier(
+    wctx: Any,
+    repo_root: Path,
+    *,
+    limit: int,
+    probe: bool,
+    generations: int,
+    seed: int,
+    min_correctness: float,
+) -> dict[str, Any]:
+    recent_runs = _load_pareto_runs(_resolve_pareto_db_path(wctx, repo_root), limit)
+    base: dict[str, Any] = {
+        "ok": True,
+        "objectives": list(DEFAULT_MINIMIZE_OBJECTIVES),
+        "min_correctness": min_correctness,
+        "total_runs": len(recent_runs),
+        "recent_runs": recent_runs,
+    }
+    if probe:
+        algo = evaluate_quadratic_membership_pareto(list(range(0, 600)), list(range(300, 900)))
+        seed_candidates = list(algo.get("candidates") or []) + [
+            {"id": "balanced_cache", "correctness": 1.0, "latency_ms": 2.4, "memory_kb": 18.0, "token_cost": 14.0},
+            {"id": "lean_stream", "correctness": 1.0, "latency_ms": 6.5, "memory_kb": 6.0, "token_cost": 8.0},
+        ]
+        evo = _redact_mcts_value(
+            run_pareto_evolution(
+                seed_candidates, generations=generations, population_size=12,
+                min_correctness=min_correctness, seed=seed,
+            )
+        )
+        frontier = list(evo.get("frontier") or [])
+        return {
+            **base,
+            "source": "pareto_probe",
+            "frontier_size": len(frontier),
+            "hypervolume_proxy": float(evo.get("hypervolume_proxy") or 0.0),
+            "best_by_objective": dict(evo.get("best_by_objective") or {}),
+            "crowding_distances": list(evo.get("crowding_distances") or []),
+            "frontier": frontier,
+            "algorithmic_speedup": float(algo.get("speedup") or 0.0),
+            "probe_result": evo,
+        }
+    if recent_runs:
+        latest_frontier = list(recent_runs[0].get("frontier") or [])
+        dists = compute_crowding_distances(latest_frontier, objectives=DEFAULT_MINIMIZE_OBJECTIVES)
+        hv = float(recent_runs[0].get("hypervolume_proxy") or compute_hypervolume_proxy(latest_frontier))
+        return {
+            **base,
+            "source": "sqlite_history",
+            "frontier_size": len(latest_frontier),
+            "hypervolume_proxy": hv,
+            "best_by_objective": _summarize_best_by_objective(latest_frontier),
+            "crowding_distances": [None if math.isinf(d) else round(d, 6) for d in dists],
+            "frontier": latest_frontier,
+        }
+    return {
+        **base,
+        "source": "empty",
+        "frontier_size": 0,
+        "hypervolume_proxy": 0.0,
+        "best_by_objective": {},
+        "crowding_distances": [],
+        "frontier": [],
+    }
 
 
 def _query_belief_graph(
@@ -569,10 +694,38 @@ def build_mind_routes(
         )
         return JSONResponse(to_jsonable(payload))
 
+    async def api_mind_pareto_frontier(request: Request) -> JSONResponse:
+        qp = request.query_params
+        limit, l_err = _parse_int(qp.get("limit"), default=10, low=1, high=30, name="limit")
+        if l_err or limit is None:
+            return JSONResponse({"ok": False, "error": l_err or "Invalid limit parameter"}, status_code=400)
+        generations, g_err = _parse_int(qp.get("generations"), default=3, low=0, high=10, name="generations")
+        if g_err or generations is None:
+            return JSONResponse({"ok": False, "error": g_err or "Invalid generations parameter"}, status_code=400)
+        seed, s_err = _parse_int(qp.get("seed"), default=42, low=0, high=100000, name="seed")
+        if s_err or seed is None:
+            return JSONResponse({"ok": False, "error": s_err or "Invalid seed parameter"}, status_code=400)
+        raw_corr, c_err = _parse_float(qp.get("min_correctness"), low=0.0, high=1.0, name="min_correctness")
+        if c_err:
+            return JSONResponse({"ok": False, "error": c_err}, status_code=400)
+        min_corr = raw_corr if raw_corr is not None else 1.0
+        payload = await asyncio.to_thread(
+            _query_pareto_frontier,
+            wctx,
+            repo_resolver(wctx),
+            limit=limit,
+            probe=_parse_bool(qp.get("probe"), default=False),
+            generations=generations,
+            seed=seed,
+            min_correctness=min_corr,
+        )
+        return JSONResponse(to_jsonable(payload))
+
     return [
         Route("/api/mind/belief-graph", api_mind_belief_graph, methods=["GET"]),
         Route("/api/mind/code-graph/blast-radius", api_mind_code_graph_blast_radius, methods=["GET"]),
         Route("/api/mind/epistemic-calibration", api_mind_epistemic_calibration, methods=["GET"]),
         Route("/api/mind/counterfactual-impact", api_mind_counterfactual_impact, methods=["POST"]),
         Route("/api/mind/mcts-search", api_mind_mcts_search, methods=["GET"]),
+        Route("/api/mind/pareto-frontier", api_mind_pareto_frontier, methods=["GET"]),
     ]
