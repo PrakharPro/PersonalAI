@@ -29,7 +29,7 @@ from core import rem_recall_surface
 from core.memory_eviction_hook import invalidate_on_recall
 from core.cognition import brain_claim_guard, failure_autopsy, rem_claim_guard_synapse, replay_arena
 from core.rag import live_cache_hook, live_recall_hook
-from core.synapses import brain_cognition_recall_synapse
+from core.synapses import brain_cognition_recall_synapse, brain_island_synapse
 from core.personalities import (
     PersonaSettings,
     compose_dynamic_system_prompt,
@@ -1563,7 +1563,7 @@ class StreamTextFilter:
 
     @property
     def raw_buffer(self) -> str:
-        return self._buf
+        return brain_island_synapse.get_raw_buffer(self)
 
     @property
     def emitted_text(self) -> str:
@@ -3502,20 +3502,7 @@ class HybridBrain:
 
     def schedule_warmup(self, *args: Any, **kwargs: Any) -> asyncio.Task[dict[str, Any]] | None:
         """Schedule a single one-shot background warmup task on the active event loop."""
-        if self._warmup_task is not None and not self._warmup_task.done() and not kwargs.get("force"):
-            return self._warmup_task
-        task = asyncio.create_task(
-            self.prefetch_warmup(*args, **kwargs),
-            name="kiri_brain_semantic_cache_warmup",
-        )
-        self._warmup_task = task
-
-        def _clear_task(t: asyncio.Task[Any]) -> None:
-            if self._warmup_task is t:
-                self._warmup_task = None
-
-        task.add_done_callback(_clear_task)
-        return task
+        return brain_island_synapse.schedule_warmup(self, *args, **kwargs)
 
     def _ensure_thread_history(
         self, thread_id: str = "default"
@@ -4346,17 +4333,9 @@ class HybridBrain:
         self, *, hp: Any = None, conclave: Any = None, parliament: Any = None, autonomy: Any = None
     ) -> None:
         """Attach optional HeavenlyPrinciples/conclave/parliament/autonomy engines for cross-conclave Shade memory."""
-        if hp is not None:
-            self._pantheon_hp = hp
-            conclave = conclave if conclave is not None else getattr(hp, "_conclave", None)
-            parliament = parliament if parliament is not None else getattr(hp, "_parliament", None)
-            autonomy = autonomy if autonomy is not None else getattr(hp, "_autonomy_engine", None)
-        if conclave is not None:
-            self._pantheon_conclave = conclave
-        if parliament is not None:
-            self._pantheon_parliament = parliament
-        if autonomy is not None:
-            self._pantheon_autonomy = autonomy
+        brain_island_synapse.attach_pantheon_sources(
+            self, hp=hp, conclave=conclave, parliament=parliament, autonomy=autonomy
+        )
 
     def record_conclave_memory(self, meeting: Mapping[str, Any]) -> None:
         """Cache a conclave meeting snapshot for cross-conclave Shade & Throne prompt recall."""
