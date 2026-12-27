@@ -3,12 +3,14 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 import re
 import threading
 import time
 from typing import Any
 
 from core.cognition.epistemic_calibrator import EpistemicCalibrator
+from core.cognition.escalator_claim_guard_sibling import guard_escalation_with_verification
 from core.cognition.mcts_search import (
     get_mcts_telemetry_snapshot,
     run_adaptive_mcts,
@@ -240,6 +242,11 @@ class ComputeEscalator:
         autofix_repo_root: str | None = None,
         traceback_text: str = "",
         test_cmd: Sequence[str] | str | None = None,
+        claim_text: str | None = None,
+        claim_repo_root: str | Path | None = None,
+        claim_report: Any | None = None,
+        verify_claims: bool | None = None,
+        require_verified_evidence: bool = False,
     ) -> dict[str, Any]:
         entropy, components = self.score_entropy(
             user_text,
@@ -279,6 +286,24 @@ class ComputeEscalator:
             gear = "reflex"
             reason = f"Low entropy ({entropy:.2f} < {verify_th:.2f}); keeping single-pass reflex gear."
 
+        claim_guard = None
+        if gear in ESCALATED_GEARS:
+            claim_guard = guard_escalation_with_verification(
+                proposed_gear=gear,
+                user_text=user_text,
+                claim_text=claim_text,
+                repo_root=claim_repo_root if claim_repo_root is not None else autofix_repo_root,
+                claim_report=claim_report,
+                verify_claims=verify_claims,
+                require_verified_evidence=require_verified_evidence,
+                entropy=entropy,
+            )
+            if claim_guard.blocked:
+                gear = claim_guard.guarded_gear
+                reason = f"{reason} {claim_guard.reason}"
+            elif claim_guard.checked and claim_guard.verified_count > 0:
+                reason = f"{reason} {claim_guard.reason}"
+
         decision = ComputeDecision(
             gear=gear,
             entropy=entropy,
@@ -289,6 +314,9 @@ class ComputeEscalator:
             celestia_params=self._celestia_params_for_gear(gear),
             reason=reason,
         ).to_dict()
+        if claim_guard is not None and claim_guard.checked:
+            decision["claim_guard"] = claim_guard.to_dict()
+            decision["verified_evidence"] = list(claim_guard.evidence)
         if candidates is not None:
             cal_conf = components.get("calibrated_confidence", max(0.0, min(1.0, 1.0 - entropy)))
             decision["mcts_result"] = run_adaptive_mcts(
@@ -379,6 +407,11 @@ def select_compute_gear(
     score_fn: Callable[[Any], float] | None = None,
     mode: str = "live",
     max_nodes: int | None = None,
+    claim_text: str | None = None,
+    claim_repo_root: str | Path | None = None,
+    claim_report: Any | None = None,
+    verify_claims: bool | None = None,
+    require_verified_evidence: bool = False,
 ) -> dict[str, Any]:
     target = escalator if escalator is not None else _DEFAULT_ESCALATOR
     return target.select_compute_gear(
@@ -396,6 +429,11 @@ def select_compute_gear(
         score_fn=score_fn,
         mode=mode,
         max_nodes=max_nodes,
+        claim_text=claim_text,
+        claim_repo_root=claim_repo_root,
+        claim_report=claim_report,
+        verify_claims=verify_claims,
+        require_verified_evidence=require_verified_evidence,
     )
 
 
