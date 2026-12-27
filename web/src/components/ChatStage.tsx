@@ -32,6 +32,7 @@ import {
 import type { ApprovalRequestPayload, AttachmentMeta, ChatMessage, ShadeMessageMeta } from "../types";
 import { ApprovalCard } from "./ApprovalCard";
 import { ClaimAuditBanner, extractClaimAudit } from "./chat/ClaimAuditBanner";
+import { TurnChangesCard } from "./chat/TurnChangesCard";
 import { EntityMedallion } from "./EntityVisuals";
 import { ExecutionTimeline, TodoProgressCard } from "./ExecutionTimeline";
 
@@ -217,7 +218,28 @@ function StreamingTurnView() {
   const activeTodos = useWorkbenchStore((s) => s.activeTodos);
 
   const isActive = Boolean(streamingId || streamingText || streamingThinking || statusText || liveTraces.length > 0);
+  const [elapsedMs, setElapsedMs] = useState(0);
+  const startedAtRef = useRef<number>(0);
+
+  useEffect(() => {
+    if (!isActive) {
+      startedAtRef.current = 0;
+      setElapsedMs(0);
+      return;
+    }
+    if (startedAtRef.current === 0) {
+      startedAtRef.current = Date.now();
+    }
+    const id = window.setInterval(() => {
+      setElapsedMs(Math.max(0, Date.now() - startedAtRef.current));
+    }, 200);
+    return () => window.clearInterval(id);
+  }, [isActive]);
+
   if (!isActive && activeTodos.length === 0) return null;
+
+  const isAgyLive = /^AGY\b/i.test(statusText || "") || liveTraces.some((tr) => String(tr.trace_id || "").startsWith("agy_"));
+  const elapsedLabel = `${(elapsedMs / 1000).toFixed(1)}s`;
 
   return (
     <div className="space-y-2.5 pt-1" aria-live="polite">
@@ -225,7 +247,19 @@ function StreamingTurnView() {
 
       {isActive && (
         <div className="py-1 select-text">
-          <SpeakerHeader shadeMeta={streamingShadeMeta} />
+          <div className="flex flex-wrap items-center gap-2 mb-1">
+            <SpeakerHeader shadeMeta={streamingShadeMeta} />
+            <span
+              className={`px-1.5 py-0.5 rounded-md border text-[10px] font-mono font-semibold inline-flex items-center gap-1 ${
+                isAgyLive
+                  ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-300"
+                  : "bg-sky-500/15 border-sky-400/30 text-sky-300"
+              }`}
+            >
+              {isAgyLive ? "AGY Agent" : "Kiri Native"}
+              <span className="opacity-80">· {elapsedLabel}</span>
+            </span>
+          </div>
           <ExecutionTimeline
             traces={liveTraces}
             thinking={streamingThinking}
@@ -734,12 +768,24 @@ export function ChatStage() {
 
                       <MarkdownRenderer content={body} />
 
+                      <TurnChangesCard traces={m.tool_traces} />
+
                       {claimAudit && <ClaimAuditBanner audit={claimAudit} />}
 
                       {(m.model || m.cancelled || tsLabel) && (
                         <div className="pt-1.5 flex flex-wrap items-center gap-2 text-[10.5px] text-[var(--text-muted)]">
                           {tsLabel && <span>{tsLabel}</span>}
-                          {m.provider && <span>• {m.provider}</span>}
+                          {m.provider && (
+                            <span
+                              className={`px-1.5 py-0 rounded border font-mono text-[9.5px] font-semibold ${
+                                m.provider === "agy"
+                                  ? "bg-emerald-500/15 border-emerald-400/35 text-emerald-300"
+                                  : "border-transparent"
+                              }`}
+                            >
+                              {m.provider === "agy" ? "AGY Agent" : `• ${m.provider}`}
+                            </span>
+                          )}
                           {m.model && <span className="font-mono">{m.model}</span>}
                           {m.cancelled && (
                             <span className="px-1.5 py-0.5 rounded bg-[var(--warn)]/15 text-[var(--warn)] font-medium">

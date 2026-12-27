@@ -4153,6 +4153,10 @@ class HybridBrain:
                 rows = list(memory.get_recent_chat_turns(limit=limit))
             except Exception:
                 rows = []
+        if rows:
+            from core.cognition.zero_stall_guard import filter_background_chat_noise
+
+            rows = filter_background_chat_noise(rows, thread_id=tid)
         return self.rehydrate_history(rows, thread_id=tid) if rows else 0
 
     @staticmethod
@@ -6059,6 +6063,7 @@ class HybridBrain:
         unlimited_calls = max_calls < 0
         step_limit = max(start_step + 250, 250) if unlimited_steps else max_steps
         last_step_failures: list[str] = []
+        stall_recoveries = 0
 
         async def _execute_one(tc_id: str, tool_name: str, parsed_args: dict[str, Any], args_prev: str) -> tuple[ToolResult, dict[str, Any]]:
             t0 = time.monotonic()
@@ -6824,6 +6829,30 @@ class HybridBrain:
                     )
 
             if not tool_calls or not allow_tools or registry is None or tool_ctx is None or step >= step_limit or budget_exhausted:
+                if (
+                    not tool_calls
+                    and allow_tools
+                    and step_tools
+                    and registry is not None
+                    and tool_ctx is not None
+                    and step < step_limit
+                    and not budget_exhausted
+                    and stall_recoveries < 1
+                ):
+                    from core.cognition.zero_stall_guard import detect_fake_action_stall
+
+                    stall_nudge = detect_fake_action_stall(
+                        content,
+                        tool_calls_count=0,
+                        allow_tools=True,
+                        trust_mode=eff_trust_mode,
+                        user_text=user_text,
+                    )
+                    if stall_nudge:
+                        stall_recoveries += 1
+                        messages.append({"role": "assistant", "content": content or ""})
+                        messages.append({"role": "user", "content": stall_nudge})
+                        continue
                 eff_content = _strip_leaked_tool_markup(content)
                 if not eff_content:
                     if self._last_finish_reason == "degenerate_loop":
@@ -7424,11 +7453,26 @@ class HybridBrain:
                 source_code=synth_source,
                 entry_func=synth_entry,
                 test_cases=synth_cases,
+                recent_messages=messages[:-1],
             )
             eff_model_tier = _plan["eff_model_tier"]
             openai_tools = _plan["openai_tools"]
             opt_tools_sent = _plan["opt_tools_sent"]
             opt_routing_meta = _plan["opt_routing_meta"]
+        if (
+            allow_tools
+            and not is_worker
+            and not isolated_turn
+            and openai_tools
+            and str(getattr(ctx, "surface", "")).strip().lower() == "chat_window"
+            and str(getattr(ctx, "trust_mode", "full_auto") or "full_auto").strip().lower() == "full_auto"
+        ):
+            from core.cognition.zero_stall_guard import FULL_AUTO_EXECUTION_DIRECTIVE
+
+            if eff_effort == "none" and effort_override is None and not ctx_effort:
+                eff_effort = "medium"
+            if len(messages) >= 2 and messages[-1].get("role") == "user":
+                messages.insert(len(messages) - 1, {"role": "system", "content": FULL_AUTO_EXECUTION_DIRECTIVE})
         raw_steps = int(max_steps if max_steps is not None else self.config.max_tool_steps)
         raw_calls = int(max_calls if max_calls is not None else self.config.max_tool_calls_per_turn)
         eff_max_steps = -1 if raw_steps < 0 else max(1, raw_steps)

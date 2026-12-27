@@ -360,8 +360,16 @@ def resolve_turn_token_plan(
     source_code: str | None = None,
     entry_func: str | None = None,
     test_cases: Sequence[dict[str, Any]] | None = None,
+    recent_messages: Sequence[Mapping[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Resolve effective model tier, scoped tool list, and optimization metadata for a turn."""
+    from core.cognition.zero_stall_guard import (
+        extract_recent_context_for_routing,
+        is_conversational_continuation,
+        is_standalone_greeting,
+        is_workspace_inspection_or_action,
+    )
+
     eff_model_tier = str(model_tier or "agent").strip().lower() if model_tier else "agent"
     openai_tools = default_tools
     opt_tools_sent = len(default_tools) if isinstance(default_tools, list) else 0
@@ -394,11 +402,31 @@ def resolve_turn_token_plan(
                 entry_func=synth_entry,
                 test_cases=synth_cases,
             )
+            last_asst, had_prior_tools, recent_pack_text = extract_recent_context_for_routing(recent_messages or ())
+            ws_path = str(getattr(ctx, "workspace_path", "") or "").strip()
+            surface = str(getattr(ctx, "surface", "") or "").strip().lower()
+            is_cont = is_conversational_continuation(user_text, last_asst, had_prior_tools)
+            is_ws_act = is_workspace_inspection_or_action(user_text, ws_path)
+            ws_chat_needs_tools = (
+                surface == "chat_window"
+                and bool(ws_path)
+                and not (is_standalone_greeting(user_text) and "?" not in last_asst)
+            )
+            force_tools = bool(allow_tools and (is_cont or is_ws_act or ws_chat_needs_tools))
+            if force_tools:
+                opt_routing_meta = {**opt_routing_meta, "needs_tools": True}
+                if str(opt_routing_meta.get("effective_tier") or "nano") in ("nano", "fast"):
+                    opt_routing_meta["effective_tier"] = "agent"
             if not model_tier:
                 eff_model_tier = str(opt_routing_meta.get("effective_tier") or "agent")
             if allow_tools and registry is not None and not is_shade_scoped:
+                pack_query = (
+                    f"{user_text}\n{recent_pack_text}"
+                    if (recent_pack_text and len(str(user_text or "").split()) <= 10)
+                    else user_text
+                )
                 scoped_tools, _scope_meta = tok_opt.select_scoped_tools(
-                    user_text,
+                    pack_query,
                     registry,
                     scope=scope,
                     needs_tools=bool(opt_routing_meta.get("needs_tools", True)),

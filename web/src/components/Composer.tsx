@@ -1027,8 +1027,13 @@ export function Composer() {
                         if (opts.length === 0) return null;
                         return (
                           <div key={p.id} className="pt-1">
-                            <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)]">
-                              {p.label}
+                            <div className="px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--text-muted)] flex items-center justify-between gap-2">
+                              <span>{p.label}</span>
+                              {p.id === "agy" && (
+                                <span className="px-1 py-0 rounded bg-emerald-500/15 border border-emerald-400/30 text-[9px] text-emerald-300 normal-case">
+                                  Coding Agent
+                                </span>
+                              )}
                             </div>
                             {opts.map((m) => {
                               const active = selectedProvider === p.id && selectedModel === m.id;

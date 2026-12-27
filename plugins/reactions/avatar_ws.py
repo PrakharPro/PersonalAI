@@ -1779,6 +1779,19 @@ class AvatarWsReaction:
         if not clean and not attachments:
             return
         eff_tid = str(thread_id or "").strip() or "default"
+        from core.cognition.zero_stall_guard import BACKGROUND_CHAT_NOISE_SOURCES
+
+        if eff_tid == "default" and str(source or "").strip().lower() in BACKGROUND_CHAT_NOISE_SOURCES:
+            await self._broadcast(
+                {
+                    "type": "notification",
+                    "level": "info",
+                    "source": str(source),
+                    "text": clean[:240],
+                    "ts": float(ts_val) if ts_val is not None else time.time(),
+                }
+            )
+            return
         if self._chat_order_lock is None:
             self._chat_order_lock = asyncio.Lock()
         async with self._chat_order_lock:
