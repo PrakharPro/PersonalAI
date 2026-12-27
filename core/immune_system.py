@@ -14,6 +14,7 @@ import time
 from typing import Any
 import uuid
 
+from core.security.arena_admission_redact_hook import redact_arena_admission
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("kiri.immune")
@@ -185,7 +186,8 @@ class ImmuneSystem:
                 self._quarantine_listeners.append(listener)
 
     def _dispatch_quarantine_verdict(self, verdict: dict[str, Any]) -> list[dict[str, Any]]:
-        """Dispatch a quarantine verdict to registered listeners or the default autopsy engine."""
+        """Dispatch a secret-redacted quarantine verdict to listeners or the default autopsy engine."""
+        safe_verdict = redact_arena_admission(dict(verdict), stage="immune_autopsy")
         with self._lock:
             listeners = list(self._quarantine_listeners)
             autopsy_engine = self._autopsy_engine
@@ -193,7 +195,7 @@ class ImmuneSystem:
         if listeners:
             for listener in listeners:
                 try:
-                    res = listener(verdict)
+                    res = listener(safe_verdict)
                     if isinstance(res, dict):
                         results.append(res)
                 except Exception as exc:
@@ -204,7 +206,7 @@ class ImmuneSystem:
                 from core.synapses import immune_autopsy_synapse
 
                 res = immune_autopsy_synapse.on_quarantine_verdict(
-                    verdict, autopsy_engine=autopsy_engine
+                    safe_verdict, autopsy_engine=autopsy_engine
                 )
                 if isinstance(res, dict):
                     results.append(res)
@@ -213,12 +215,14 @@ class ImmuneSystem:
         return results
 
     def _append_incident(self, kind: str, summary: str, *, details: dict[str, Any] | None = None, healed: bool = True) -> dict[str, Any]:
+        safe_summary = str(redact_arena_admission(summary, stage="immune_incident"))
+        safe_details = redact_arena_admission(dict(details or {}), stage="immune_incident")
         inc = {
             "id": f"inc_{uuid.uuid4().hex[:10]}",
             "kind": kind,
-            "summary": summary,
+            "summary": safe_summary,
             "healed": bool(healed),
-            "details": dict(details or {}),
+            "details": safe_details if isinstance(safe_details, dict) else {},
             "timestamp": _utc_now_iso(),
         }
         with self._lock:
@@ -356,12 +360,12 @@ class ImmuneSystem:
         sig_id = str(signature_id or "").strip()
         if not sig_id:
             raise ValueError("signature_id must not be empty")
-        norm_path = str(code_path or "").strip().replace("\\", "/")
+        norm_path = str(redact_arena_admission(code_path or "", stage="immune_arena_failure")).strip().replace("\\", "/")
         eff_kind = str(kind or "code").strip().lower() or "code"
         eff_severity = str(severity or "high").strip().lower() or "high"
         eff_source = str(breach_source or "verdict_vulnerable").strip().lower() or "verdict_vulnerable"
         eff_threshold = max(1, int(threshold))
-        eff_summary = _normalize_error_signature(summary) or f"arena_{eff_source}"
+        eff_summary = _normalize_error_signature(str(redact_arena_admission(summary, stage="immune_arena_failure"))) or f"arena_{eff_source}"
         isolation_key = norm_path or f"sig:{sig_id}"
         now, newly_isolated = _utc_now_iso(), False
 

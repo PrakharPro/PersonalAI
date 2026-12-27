@@ -21,6 +21,7 @@ from core.cognition import (
     nemesis_arena,
 )
 from core.security import (
+    arena_admission_redact_hook,
     arena_claim_bridge,
     arena_failure_isolation_hook,
     arena_local_redact_sense,
@@ -36,6 +37,7 @@ DEFAULT_ARENA_PATH = PROJECT_ROOT / "data" / "celestia_arena.json"
 
 VALID_ARENA_KINDS: tuple[str, ...] = ("code", "architecture", "claim")
 VALID_VERDICTS: tuple[str, ...] = ("HARDENED", "CONDITIONAL", "VULNERABLE")
+ARENA_VULNERABILITY_REPORT_PATH = "/api/arena/vulnerability-report"
 
 ArenaAgentRunnerFn = Callable[[str, str], Awaitable[str]]
 
@@ -260,10 +262,12 @@ class SimulationArena:
         bus: Any = None,
     ) -> dict[str, Any]:
         """Consult FailureAutopsy avoidance rules before Nemesis dual-oracle admission."""
-        exam_map = exam if isinstance(exam, Mapping) else {}
+        exam_map = arena_admission_redact_hook.redact_arena_admission(dict(exam), stage="arena_exam_admission") if isinstance(exam, Mapping) else {}
         eff_exam_id = str(exam_id or exam_map.get("exam_id") or "").strip()
-        eff_title = str(title or exam_map.get("title") or eff_exam_id or "Nemesis Exam").strip()
-        eff_code = str(code_snippet or exam_map.get("code_snippet") or exam_map.get("probe_template") or "")
+        eff_title = str(arena_admission_redact_hook.redact_arena_admission(title or exam_map.get("title") or eff_exam_id or "Nemesis Exam", stage="arena_exam_admission")).strip()
+        eff_code = str(arena_admission_redact_hook.redact_arena_admission(code_snippet or exam_map.get("code_snippet") or exam_map.get("probe_template") or "", stage="arena_exam_admission"))
+        tool_errors = arena_admission_redact_hook.redact_arena_admission(list(tool_errors), stage="arena_exam_admission") if tool_errors is not None else None
+        user_corrections = arena_admission_redact_hook.redact_arena_admission(list(user_corrections), stage="arena_exam_admission") if user_corrections is not None else None
         eff_bus = bus if bus is not None else self._bus
 
         admission = arena_autopsy_admission_sibling.apply_autopsy_admission_rules(
@@ -380,6 +384,67 @@ class SimulationArena:
                 return dict(r)
         return None
 
+    def build_vulnerability_report(
+        self,
+        *,
+        limit: int = 20,
+        target_filter: str = "",
+        verdict_filter: str = "",
+    ) -> dict[str, Any]:
+        """Build a secret-redacted vulnerability report from persisted arena runs."""
+        eff_limit = max(1, min(100, int(limit)))
+        needle = str(target_filter or "").strip().lower()
+        want_verdict = str(verdict_filter or "").strip().upper()
+        runs = self.list_runs(limit=eff_limit)
+        findings: list[dict[str, Any]] = []
+        verdict_counts: dict[str, int] = {v: 0 for v in VALID_VERDICTS}
+        total_vulnerabilities = 0
+        for run in runs:
+            target = str(run.get("target") or "")
+            verdict = str(run.get("verdict") or "CONDITIONAL").strip().upper()
+            if needle and needle not in target.lower():
+                continue
+            if want_verdict and verdict != want_verdict:
+                continue
+            vulns = [str(v) for v in (run.get("vulnerabilities") or []) if str(v).strip()]
+            patches = [str(p) for p in (run.get("hardening_patches") or []) if str(p).strip()]
+            verdict_counts[verdict] = verdict_counts.get(verdict, 0) + 1
+            total_vulnerabilities += len(vulns)
+            findings.append({
+                "run_id": str(run.get("run_id") or ""),
+                "target": target,
+                "kind": str(run.get("kind") or "code"),
+                "verdict": verdict,
+                "confidence": int(run.get("confidence", 0) or 0),
+                "vulnerabilities": vulns,
+                "hardening_patches": patches,
+                "summary_md": str(run.get("summary_md") or ""),
+                "probe_passed": run.get("probe_passed"),
+                "created_at": run.get("created_at"),
+            })
+        isolated_paths: list[dict[str, Any]] = []
+        if self._immune_system is not None and hasattr(self._immune_system, "list_isolated_paths"):
+            try:
+                isolated_paths = list(self._immune_system.list_isolated_paths(active_only=True))
+            except Exception:
+                isolated_paths = []
+        report = {
+            "ok": True,
+            "route": ARENA_VULNERABILITY_REPORT_PATH,
+            "total_runs": len(findings),
+            "total_vulnerabilities": total_vulnerabilities,
+            "verdict_counts": verdict_counts,
+            "avoidance_rules_count": len(self.list_avoidance_rules()),
+            "claim_avoidance_rules_count": len(self.list_claim_avoidance_rules()),
+            "isolated_paths": isolated_paths,
+            "findings": findings,
+        }
+        redacted = arena_admission_redact_hook.redact_arena_admission(report, stage="vulnerability_report")
+        if isinstance(redacted, dict):
+            redacted["redaction_applied"] = True
+            return redacted
+        return {"ok": True, "route": ARENA_VULNERABILITY_REPORT_PATH, "redaction_applied": True, "findings": []}
+
     async def _invoke_role(
         self,
         role: str,
@@ -458,7 +523,9 @@ class SimulationArena:
         clean_target = str(target or "").strip()
         if not clean_target:
             raise ValueError("Arena stress_test target must not be empty.")
-        target_stats: dict[str, int] = {}
+        clean_target, adm_report = arena_admission_redact_hook.redact_arena_admission_with_report(clean_target, stage="arena_stress_admission")
+        clean_target = str(clean_target)
+        target_stats: dict[str, int] = dict(adm_report.categories)
         safe_target = arena_local_redact_sense.strip_secrets(clean_target, stats=target_stats)
         brief = self.build_diagnostic_brief(
             target=safe_target,
@@ -1065,7 +1132,8 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
             raw_rec = args.get("failure_record")
             if raw_rec is None:
                 return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "failure_record is required"}), summary="missing failure_record")
-            exam = nemesis_arena.mine_failure_into_exam(raw_rec, default_source=str(args.get("source") or "runtime_failure"))
+            safe_rec = arena_admission_redact_hook.redact_arena_admission(raw_rec, stage="vault_admit")
+            exam = nemesis_arena.mine_failure_into_exam(safe_rec, default_source=str(args.get("source") or "runtime_failure"))
             if args.get("admit"):
                 exam = vault.admit_exam(exam)
             return ToolResult(ok=True, output=json.dumps({"ok": True, "exam": exam}, ensure_ascii=False), summary=f"mined {exam['exam_id']}")
@@ -1073,7 +1141,8 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
             raw_exam = args.get("exam")
             if not isinstance(raw_exam, Mapping):
                 return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "exam dict is required"}), summary="missing exam")
-            rec = vault.admit_exam(raw_exam)
+            safe_exam = arena_admission_redact_hook.redact_arena_admission(dict(raw_exam), stage="vault_admit")
+            rec = vault.admit_exam(safe_exam)
             return ToolResult(ok=True, output=json.dumps({"ok": True, "exam": rec}, ensure_ascii=False), summary=f"admitted {rec['exam_id']}")
         if action == "ratchet":
             eid = str(args.get("exam_id") or "").strip()
@@ -1147,3 +1216,79 @@ def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None =
             worker_allowed=True,
         )
     )
+
+    async def _handle_vulnerability_report(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
+        raw_limit = args.get("limit", 20)
+        try:
+            limit = int(raw_limit)
+        except (TypeError, ValueError):
+            limit = 20
+        report = _resolve(ctx).build_vulnerability_report(
+            limit=limit,
+            target_filter=str(args.get("target") or ""),
+            verdict_filter=str(args.get("verdict") or ""),
+        )
+        return ToolResult(
+            ok=True,
+            output=json.dumps(report, ensure_ascii=False),
+            summary=f"vulnerability report: {report.get('total_runs', 0)} run(s), {report.get('total_vulnerabilities', 0)} vuln(s)",
+        )
+
+    registry.register(
+        ToolSpec(
+            name="arena_vulnerability_report",
+            description="Return a secret-redacted vulnerability report summarizing recent Simulation Arena runs and findings.",
+            parameters={
+                "type": "object",
+                "properties": {
+                    "limit": {"type": "integer", "description": "Maximum number of recent arena runs to inspect (1-100)."},
+                    "target": {"type": "string", "description": "Optional case-insensitive substring filter on run target."},
+                    "verdict": {"type": "string", "enum": list(VALID_VERDICTS), "description": "Optional verdict filter."},
+                },
+            },
+            tier=ToolTier.READ_ONLY,
+            handler=_handle_vulnerability_report,
+            source="builtin",
+            worker_allowed=True,
+        )
+    )
+
+
+def get_arena_routes(
+    arena: SimulationArena | None = None,
+    *,
+    resolve_arena: Callable[[], SimulationArena | None] | None = None,
+) -> list[Any]:
+    """Return Starlette routes exposing Simulation Arena reporting endpoints."""
+    from starlette.requests import Request
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    def _get_arena() -> SimulationArena:
+        if arena is not None:
+            return arena
+        if resolve_arena is not None:
+            cand = resolve_arena()
+            if isinstance(cand, SimulationArena):
+                return cand
+        return SimulationArena()
+
+    async def api_arena_vulnerability_report(request: Request) -> JSONResponse:
+        qp = request.query_params
+        try:
+            limit = int(qp.get("limit", "20"))
+        except (TypeError, ValueError):
+            limit = 20
+        report = _get_arena().build_vulnerability_report(
+            limit=limit,
+            target_filter=str(qp.get("target") or ""),
+            verdict_filter=str(qp.get("verdict") or ""),
+        )
+        safe = arena_admission_redact_hook.redact_arena_admission(
+            report, stage="vulnerability_report_http"
+        )
+        if isinstance(safe, dict):
+            safe["redaction_applied"] = True
+        return JSONResponse(safe, status_code=200)
+
+    return [Route(ARENA_VULNERABILITY_REPORT_PATH, api_arena_vulnerability_report, methods=["GET"])]

@@ -9265,6 +9265,8 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         normalize_trust_mode=normalize_trust_mode,
     )
 
+    from core.celestia_arena import get_arena_routes
+
     routes: list[Any] = [
         Route("/api/health", api_health, methods=["GET"]),
         Route("/api/bootstrap", api_bootstrap, methods=["GET"]),
@@ -9351,6 +9353,7 @@ def build_workbench_app(wctx: WorkbenchContext) -> Starlette:
         Route("/api/celestia/history", api_celestia_history, methods=["GET"]),
         Route("/api/celestia/arena/run", api_celestia_arena_run, methods=["POST"]),
         Route("/api/celestia/arena/history", api_celestia_arena_history, methods=["GET"]),
+        *get_arena_routes(resolve_arena=lambda: _resolve_simulation_arena(wctx)),
         Route("/api/celestia/foresight", api_celestia_foresight, methods=["GET"]),
         Route("/api/celestia/foresight/feedback", api_celestia_foresight_feedback, methods=["POST"]),
         Route("/api/celestia/evolver/status", api_celestia_evolver_status, methods=["GET"]),
