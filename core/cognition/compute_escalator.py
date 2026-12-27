@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections import deque
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 import re
 import threading
@@ -8,6 +9,11 @@ import time
 from typing import Any
 
 from core.cognition.epistemic_calibrator import EpistemicCalibrator
+from core.cognition.mcts_search import (
+    get_mcts_telemetry_snapshot,
+    run_adaptive_mcts,
+    run_compound_autofix_search,
+)
 
 GEARS: tuple[str, ...] = ("reflex", "verify", "branch_and_critic")
 ESCALATED_GEARS: tuple[str, ...] = ("verify", "branch_and_critic")
@@ -227,6 +233,13 @@ class ComputeEscalator:
         uncertainty: float | None = None,
         domain: str | None = None,
         calibrator: EpistemicCalibrator | None = None,
+        candidates: Sequence[Any] | None = None,
+        score_fn: Callable[[Any], float] | None = None,
+        mode: str = "live",
+        max_nodes: int | None = None,
+        autofix_repo_root: str | None = None,
+        traceback_text: str = "",
+        test_cmd: Sequence[str] | str | None = None,
     ) -> dict[str, Any]:
         entropy, components = self.score_entropy(
             user_text,
@@ -266,7 +279,7 @@ class ComputeEscalator:
             gear = "reflex"
             reason = f"Low entropy ({entropy:.2f} < {verify_th:.2f}); keeping single-pass reflex gear."
 
-        return ComputeDecision(
+        decision = ComputeDecision(
             gear=gear,
             entropy=entropy,
             components=components,
@@ -276,6 +289,24 @@ class ComputeEscalator:
             celestia_params=self._celestia_params_for_gear(gear),
             reason=reason,
         ).to_dict()
+        if candidates is not None:
+            cal_conf = components.get("calibrated_confidence", max(0.0, min(1.0, 1.0 - entropy)))
+            decision["mcts_result"] = run_adaptive_mcts(
+                candidates,
+                score_fn=score_fn,
+                calibrated_confidence=cal_conf,
+                mode=mode,
+                max_nodes=max_nodes,
+                gear=gear,
+            )
+        if autofix_repo_root and traceback_text and gear == "branch_and_critic":
+            decision["autofix_result"] = run_compound_autofix_search(
+                autofix_repo_root,
+                traceback_text,
+                test_cmd=test_cmd,
+                max_nodes=max(8, int(max_nodes)) if max_nodes is not None else 12,
+            )
+        return decision
 
     def record_outcome(
         self,
@@ -324,6 +355,7 @@ class ComputeEscalator:
             "gears": gears_summary,
             "total_escalations": total_escalations,
             "total_flips": total_flips,
+            "mcts": get_mcts_telemetry_snapshot(),
         }
 
 
@@ -343,6 +375,10 @@ def select_compute_gear(
     domain: str | None = None,
     calibrator: EpistemicCalibrator | None = None,
     escalator: ComputeEscalator | None = None,
+    candidates: Sequence[Any] | None = None,
+    score_fn: Callable[[Any], float] | None = None,
+    mode: str = "live",
+    max_nodes: int | None = None,
 ) -> dict[str, Any]:
     target = escalator if escalator is not None else _DEFAULT_ESCALATOR
     return target.select_compute_gear(
@@ -356,6 +392,10 @@ def select_compute_gear(
         uncertainty=uncertainty,
         domain=domain,
         calibrator=calibrator,
+        candidates=candidates,
+        score_fn=score_fn,
+        mode=mode,
+        max_nodes=max_nodes,
     )
 
 
