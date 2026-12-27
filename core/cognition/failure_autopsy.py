@@ -11,7 +11,7 @@ from typing import Any
 
 from core.cognition import replay_arena_evaluator
 from core.memory_eviction_hook import MemoryEvictionHook
-from core.synapses import recall_autopsy_hook
+from core.synapses import failure_autopsy_ledger_synapse, recall_autopsy_hook
 
 _OVERBROAD_PATTERNS = frozenset({"", ".", ".*", ".+", "^.*$", r"\s*", r"\w+"})
 
@@ -250,6 +250,9 @@ class FailureAutopsyEngine:
         recall_engine: Any = None,
         memory_eviction_hook: MemoryEvictionHook | None = None,
         memory_store: Any = None,
+        belief_graph: Any = None,
+        belief_db_path: Any = None,
+        workspace_root: Any = None,
     ) -> None:
         self.rent_grace_period = max(1, int(rent_grace_period))
         self.min_roi = max(0.0, float(min_roi))
@@ -257,6 +260,9 @@ class FailureAutopsyEngine:
         self.max_prompt_tokens = max(16, int(max_prompt_tokens))
         self.verify_min_occurrences = max(1, int(verify_min_occurrences))
         self._recall_engine = recall_engine
+        self._belief_graph = belief_graph
+        self._belief_db_path = belief_db_path
+        self._workspace_root = workspace_root
         self._memory_eviction_hook = (
             memory_eviction_hook
             if memory_eviction_hook is not None
@@ -755,6 +761,8 @@ class FailureAutopsyEngine:
         case_scores: Sequence[Any] | None = None, clean_controls: Sequence[str] | None = None,
         prompt_text: str = "", mark_injected: bool = False, verify_min_occurrences: int | None = None,
         max_rules: int | None = None, max_prompt_tokens: int | None = None,
+        belief_graph: Any = None, belief_db_path: Any = None,
+        workspace_root: Any = None, ledger_topic: str = "",
     ) -> dict[str, Any]:
         """Synthesize rules from autopsy inputs, then run replay-arena MDL evaluation and pruning."""
         errors_in: list[Mapping[str, Any] | str] = list(tool_errors or ())
@@ -795,13 +803,27 @@ class FailureAutopsyEngine:
             active_dicts = [self._rules[ev.rule_id].to_dict() for ev in report.kept_rules if ev.rule_id in self._rules]
             verified_dicts = [d for d in active_dicts if d.get("verified")]
             pruned_count = sum(1 for r in self._rules.values() if r.status == "pruned")
+        pruned_dicts = [ev.to_dict() for ev in report.pruned_rules]
+        ledger_evidence = failure_autopsy_ledger_synapse.record_autopsy_evidence(
+            active_rules=active_dicts,
+            pruned_rules=pruned_dicts,
+            tool_errors=errors_in,
+            tool_traces=tool_traces or (),
+            prompt_text=prompt_text,
+            topic=ledger_topic,
+            belief_graph=belief_graph if belief_graph is not None else self._belief_graph,
+            db_path=belief_db_path if belief_db_path is not None else self._belief_db_path,
+            workspace_root=workspace_root if workspace_root is not None else self._workspace_root,
+        )
         return {
             "active_rules": active_dicts, "verified_rules": verified_dicts,
-            "pruned_rules": [ev.to_dict() for ev in report.pruned_rules], "evaluation": report.to_dict(),
+            "pruned_rules": pruned_dicts, "evaluation": report.to_dict(),
             "active_count": len(active_dicts), "verified_count": len(verified_dicts),
             "pruned_count": pruned_count, "prevented_credited": credited_count,
             "prompt_tokens_used": report.prompt_tokens_used, "tokens_pruned": report.tokens_pruned,
             "prompt_block": format_avoidance_rules_block(active_dicts),
+            "ledger_evidence": ledger_evidence,
+            "ast_call_edges": list(ledger_evidence.get("ast_edges") or ()),
         }
 
 
