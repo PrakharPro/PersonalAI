@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import ast
 from collections import Counter, deque
+from collections.abc import Sequence
 import contextlib
 import hashlib
 from itertools import combinations
@@ -330,6 +331,46 @@ class CodeGraphIndex:
         ]
         items.sort(key=lambda x: (-x["score"], -x["commits"], x["rel_path"]))
         return {"hotspots": items[:limit]}
+
+    def find_callable_symbols(self, keywords: Sequence[str] = (), *, limit: int = 20) -> list[dict[str, Any]]:
+        """Return ranked callable/class symbols enriched with fan_in/fan_out and keyword match score."""
+        norm_kws = [str(k).strip().lower() for k in keywords if str(k).strip()]
+        with contextlib.closing(self._connect()) as conn:
+            fan_in: Counter[str] = Counter(
+                dict(conn.execute("SELECT callee_qual, COUNT(*) FROM calls WHERE callee_qual IS NOT NULL GROUP BY callee_qual").fetchall())
+            )
+            fan_out: Counter[str] = Counter(
+                dict(conn.execute("SELECT caller_qual, COUNT(*) FROM calls WHERE callee_qual IS NOT NULL GROUP BY caller_qual").fetchall())
+            )
+            rows = conn.execute(
+                "SELECT rel_path, module, name, qualname, kind, line, end_line FROM defs WHERE kind IN ('function', 'method', 'class')"
+            ).fetchall()
+        results: list[dict[str, Any]] = []
+        for r in rows:
+            rel_path, mod, name, qualname, kind, line, end_line = r
+            hay = f"{name} {qualname} {mod} {rel_path}".lower()
+            score = sum(
+                (3 if kw == str(name).lower() else (2 if kw in str(name).lower() else 1))
+                for kw in norm_kws
+                if kw in hay
+            )
+            if norm_kws and score == 0:
+                continue
+            fi, fo = int(fan_in.get(qualname, 0)), int(fan_out.get(qualname, 0))
+            results.append({
+                "rel_path": rel_path,
+                "module": mod,
+                "name": name,
+                "qualname": qualname,
+                "kind": kind,
+                "line": int(line),
+                "end_line": int(end_line),
+                "fan_in": fi,
+                "fan_out": fo,
+                "score": score,
+            })
+        results.sort(key=lambda x: (-x["score"], -(x["fan_in"] + x["fan_out"]), x["qualname"]))
+        return results[: max(1, int(limit))]
 
     def stats(self) -> dict[str, Any]:
         with contextlib.closing(self._connect()) as conn:

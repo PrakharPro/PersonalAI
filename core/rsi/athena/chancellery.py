@@ -1122,14 +1122,17 @@ class AthenaChancelleryDaemon:
                 blocked_titles: set[str] = set()
                 blocked_rids: set[int] = set()
                 if hasattr(self.memory, "list_rsi_runs"):
-                    for st_name in ("ready_to_merge", "merged"):
-                        for rr in (await asyncio.to_thread(self.memory.list_rsi_runs, status=st_name, limit=25) or ()):
-                            if rr.get("id") is not None:
-                                blocked_rids.add(int(rr["id"]))
-                            if st_name == "ready_to_merge" and rr.get("title"):
-                                blocked_titles.add(str(rr["title"]).strip().lower())
-                            elif st_name == "merged" and rr.get("title"):
-                                blocked_titles.add(str(rr["title"]).strip().lower())
+                    def _load_blocked_runs() -> tuple[set[str], set[int]]:
+                        bt: set[str] = set()
+                        br: set[int] = set()
+                        for st_name in ("ready_to_merge", "merged"):
+                            for rr in (self.memory.list_rsi_runs(status=st_name, limit=25) or ()):
+                                if rr.get("id") is not None:
+                                    br.add(int(rr["id"]))
+                                if rr.get("title"):
+                                    bt.add(str(rr["title"]).strip().lower())
+                        return bt, br
+                    blocked_titles, blocked_rids = await asyncio.to_thread(_load_blocked_runs)
 
                 wave_items, wave_props = self.select_next_2wide_wave(
                     open_items,
@@ -1286,14 +1289,45 @@ class AthenaChancelleryDaemon:
         if item is None:
             return None
         ev = dict(item.get("evidence") or {}) if isinstance(item.get("evidence"), Mapping) else {}
+        err_low = str(error_msg or "").lower()
+        if "cancellederror" in err_low or "cancelled during" in err_low or "cancelled by user" in err_low:
+            ev["last_cancelled_at"] = _now_iso(self._now_utc())
+            return await asyncio.to_thread(
+                self.memory.update_rsi_backlog_item,
+                backlog_id,
+                status="open",
+                linked_run_id=None,
+                evidence=ev,
+                now=self._now_utc(),
+            )
+
         strikes = int(ev.get("strikes") or 0) + 1
         ev["strikes"] = strikes
         ev["last_error"] = sanitize_rsi_text(error_msg or "RSI build/review failed", max_len=400, single_line=True)
         ev["last_failed_at"] = _now_iso(self._now_utc())
+        try:
+            if (self.repo_root / ".git").exists():
+                head_sha = await asyncio.to_thread(self.summit_runner._current_head_sha)
+                if head_sha:
+                    ev["last_failed_head_sha"] = head_sha
+        except Exception:
+            pass
 
-        quarantined = strikes >= self.config.max_item_strikes
+        bp = ev.get("blueprint") if isinstance(ev.get("blueprint"), Mapping) else {}
+        is_epic_or_darwin = bool(
+            ev.get("epic_id")
+            or bp.get("epic_id")
+            or str(bp.get("slug") or "").startswith("darwin-")
+        )
+        eff_max_strikes = int(self.config.max_item_strikes) + (1 if is_epic_or_darwin else 0)
+        quarantined = strikes >= eff_max_strikes
         new_status = "blocked" if quarantined else "open"
-        new_prio = int(item.get("priority") or 7) if quarantined else max(1, int(item.get("priority") or 7) - 1)
+        if quarantined:
+            new_prio = int(item.get("priority") or 7)
+        elif is_epic_or_darwin:
+            new_prio = max(9, int(item.get("priority") or 10) - 1)
+        else:
+            new_prio = max(1, int(item.get("priority") or 7) - 1)
         upd = await asyncio.to_thread(
             self.memory.update_rsi_backlog_item,
             backlog_id,
