@@ -19,12 +19,14 @@ from core.belief_graph import BeliefGraph
 from core.bus import Event, Priority
 from core.cognition import bughunt_investigator, compute_escalator, failure_autopsy, reasoner_claim_guard
 from core.cognition.belief_ledger_synapse import BeliefLedgerSynapse
-from core.reasoner import failure_aware_reasoner
+from core.cognition.celestia_compute_sibling import (
+    register_celestia_reasoner_tools as _register_celestia_reasoner_tools,
+    resolve_compute_plan,
+    resolve_reasoner_compute_plan,
+)
 from core.recall import DEFAULT_RECALL_DB_PATH, TemporalRecallEngine
-from core.synapses import claim_verifier_celestia_reasoner_synapse
 from core.synapses.celestia_reasoner_cognition_synapse import CelestiaReasonerCognitionSynapse
-from core.synapses.claim_verifier_reasoner_synapse import verify_reasoner_claims
-from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
+from core.tools.registry import ToolRegistry
 
 logger = logging.getLogger("desktop_friend.celestia_reasoner")
 
@@ -216,61 +218,6 @@ def _render_reasoning_tree_html(
 </html>"""
 
 
-def resolve_compute_plan(
-    *,
-    compute_gear: str | None = None,
-    route_recommendation: Mapping[str, Any] | None = None,
-    branches: int | None = None,
-    depth: int | None = None,
-    verify_code: bool | None = None,
-    avoidance_rules: Sequence[failure_autopsy.AvoidanceRule | Mapping[str, Any]] | None = None,
-    tool_errors: Sequence[Mapping[str, Any] | str] | None = None,
-    autopsy_engine: failure_autopsy.FailureAutopsyEngine | None = None,
-    mark_rules_injected: bool = False,
-    problem: str = "",
-) -> dict[str, Any]:
-    """Resolve effective branch/depth/verify plan from explicit args or RoutingTelemetryEngine recommendation."""
-    rec = route_recommendation if isinstance(route_recommendation, Mapping) else {}
-    esc_block = rec.get("compute_escalation") if isinstance(rec.get("compute_escalation"), Mapping) else {}
-    rec_gear = str(rec.get("compute_gear") or esc_block.get("gear") or "").strip().lower()
-    raw_gear = str(compute_gear or "").strip().lower()
-    if raw_gear:
-        eff_gear = raw_gear
-    elif rec_gear:
-        eff_gear = rec_gear
-    else:
-        eff_gear = "branch_and_critic" if (depth is None or int(depth) >= 2) else "verify"
-
-    defaults_by_gear: dict[str, tuple[int, int, bool]] = {
-        "reflex": (2, 1, False),
-        "verify": (2, 1, True),
-        "branch_and_critic": (3, 2, True),
-    }
-    def_b, def_d, def_v = defaults_by_gear.get(eff_gear, (3, 2, True))
-    params = esc_block.get("celestia_params") if isinstance(esc_block.get("celestia_params"), Mapping) else {}
-    raw_b = params.get("branches", def_b) if branches is None else branches
-    raw_d = params.get("depth", def_d) if depth is None else depth
-    raw_v = params.get("verify_code", def_v) if verify_code is None else verify_code
-    plan = {
-        "gear": eff_gear,
-        "branches": max(2, min(4, int(raw_b))),
-        "depth": max(1, min(3, int(raw_d))),
-        "verify_code": bool(raw_v),
-    }
-    return failure_aware_reasoner.apply_avoidance_rules_to_compute_plan(
-        plan,
-        avoidance_rules=avoidance_rules,
-        tool_errors=tool_errors,
-        autopsy_engine=autopsy_engine,
-        mark_rules_injected=mark_rules_injected,
-        problem=problem,
-        explicit_gear=compute_gear,
-        explicit_branches=branches,
-        explicit_depth=depth,
-        explicit_verify_code=verify_code,
-    )
-
-
 class CelestiaReasoner:
     """Tree-of-Thought Best-of-N parallel reasoner with subprocess code verification, pruning, and HTML tree export."""
 
@@ -362,111 +309,31 @@ class CelestiaReasoner:
         escalator: compute_escalator.ComputeEscalator | None = None,
     ) -> dict[str, Any]:
         """Resolve compute plan, run entropy-gated escalation/verification, distill errors, and register belief edges."""
-        pending_errors: list[Mapping[str, Any] | str] = list(self._captured_tool_errors)
-        self._captured_tool_errors.clear()
-        if tool_errors:
-            pending_errors.extend(tool_errors)
-        ws_root = Path(workspace_path) if workspace_path else PROJECT_ROOT
-        eff_escalator = escalator if escalator is not None else self._escalator
-        eff_streak = max(int(error_streak or 0), len(pending_errors))
-        claim_gate = claim_verifier_celestia_reasoner_synapse.gate_compute_plan(
-            problem=str(problem or ""),
-            draft_text=draft_text,
-            repo_root=ws_root,
-            task_kind=task_kind,
-            error_streak=eff_streak,
-            failure_rate=failure_rate,
-            failure_samples=failure_samples,
-            explicit_gear=compute_gear,
-            route_recommendation=route_recommendation,
-            escalator=eff_escalator,
-        )
-        gated_route_rec = (
-            claim_gate.route_override
-            if claim_gate.route_override is not None
-            else route_recommendation
-        )
-        cognition = self._cognition_synapse.maybe_escalate_and_verify(
-            problem=str(problem or ""),
-            draft_text=draft_text,
-            task_kind=task_kind,
-            error_streak=eff_streak,
-            failure_rate=failure_rate,
-            failure_samples=failure_samples,
-            explicit_gear=compute_gear,
-            route_recommendation=gated_route_rec,
-            repo_root=ws_root,
-            escalator=eff_escalator,
-            record_voi=record_voi,
-        )
-        eff_route_rec = gated_route_rec
-        if compute_gear is None and gated_route_rec is None and str(problem or "").strip():
-            eff_route_rec = {
-                "compute_escalation": {
-                    "gear": cognition.gear,
-                    "celestia_params": cognition.celestia_params,
-                }
-            }
-        plan = resolve_compute_plan(
+        return resolve_reasoner_compute_plan(
+            autopsy_engine=self._autopsy,
+            belief_ledger=self._belief_ledger,
+            cognition_synapse=self._cognition_synapse,
+            default_repo_root=PROJECT_ROOT,
+            captured_tool_errors=self._captured_tool_errors,
+            default_escalator=self._escalator,
             compute_gear=compute_gear,
-            route_recommendation=eff_route_rec,
+            route_recommendation=route_recommendation,
             branches=branches,
             depth=depth,
             verify_code=verify_code,
-            tool_errors=pending_errors,
-            autopsy_engine=self._autopsy,
+            tool_errors=tool_errors,
             mark_rules_injected=mark_rules_injected,
-            problem=str(problem or ""),
+            problem=problem,
+            workspace_path=workspace_path,
+            hypotheses=hypotheses,
+            draft_text=draft_text,
+            task_kind=task_kind,
+            error_streak=error_streak,
+            failure_rate=failure_rate,
+            failure_samples=failure_samples,
+            record_voi=record_voi,
+            escalator=escalator,
         )
-        belief_ledger = self._belief_ledger
-        eff_topic = str(problem or f"compute_plan:{plan['gear']}").strip()
-        ast_edges: list[dict[str, Any]] = []
-        if hypotheses:
-            for h in hypotheses:
-                reg = belief_ledger.register_hypothesis_edge(
-                    topic=str(h.get("topic") or eff_topic),
-                    hypothesis_id=str(h.get("hypothesis_id") or ""),
-                    caller=str(h.get("caller") or ""),
-                    callee=str(h.get("callee") or ""),
-                    source_file=str(h.get("source_file") or ""),
-                    line_no=int(h.get("line_no") or 0),
-                    code_snippet=str(h.get("code_snippet") or ""),
-                    statement=str(h.get("statement") or ""),
-                    workspace_root=ws_root,
-                    record_evidence=bool(h.get("record_evidence", False)),
-                )
-                ast_edges.extend(reg["edges"])
-        else:
-            reg = belief_ledger.register_hypothesis_edge(
-                topic=eff_topic,
-                hypothesis_id=f"plan:{plan['gear']}",
-                caller="CelestiaReasoner.resolve_compute_plan",
-                callee=f"compute_gear.{plan['gear']}",
-                source_file="core/celestia_reasoner.py",
-                workspace_root=ws_root,
-                record_evidence=False,
-            )
-            ast_edges.extend(reg["edges"])
-        plan["ast_belief_edges"] = ast_edges
-        plan["entropy"] = cognition.entropy
-        plan["adjusted_draft"] = cognition.adjusted_draft
-        plan["claim_verification_passed"] = cognition.falsified_claims == 0
-        plan["claim_summary"] = cognition.claim_summary
-        plan["cognition_verification"] = cognition.to_dict()
-        claim_audit = verify_reasoner_claims(draft_text, repo_root=ws_root)
-        plan["claim_findings"] = [f.to_dict() for f in claim_audit.findings]
-        plan["falsified_claims"] = [f.to_dict() for f in claim_audit.falsified]
-        plan["claim_audit"] = claim_audit.to_dict()
-        plan["claim_gate"] = claim_gate.to_dict()
-        if not claim_gate.passed:
-            plan["claim_verification_passed"] = False
-            if not plan.get("claim_summary") or plan["claim_summary"] == "Skipped claim verification.":
-                plan["claim_summary"] = claim_gate.summary
-        if not claim_audit.passed:
-            plan["claim_verification_passed"] = False
-            if not plan.get("claim_summary") or plan["claim_summary"] == "Skipped claim verification.":
-                plan["claim_summary"] = claim_audit.summary
-        return plan
 
     def _load(self) -> None:
         if not self._trees_path.is_file():
@@ -917,6 +784,7 @@ class CelestiaReasoner:
             "adjusted_draft": final_proposal,
             "claim_verification": claim_ver.to_dict(),
             "claim_guard": claim_guard_payload,
+            "workspace_sense": plan.get("workspace_sense"),
         }
         if bughunt_investigator.has_traceback(clean_problem):
             result["bughunt_investigation"] = bughunt_investigator.investigate_failure(
@@ -938,70 +806,9 @@ class CelestiaReasoner:
 
 def register_celestia_reasoner_tools(registry: ToolRegistry, reasoner: CelestiaReasoner | None = None) -> None:
     """Register `celestia_reason` (`ToolTier.READ_ONLY`) on `ToolRegistry`."""
-
-    def _resolve(ctx: ToolContext) -> CelestiaReasoner:
-        if reasoner is not None:
-            return reasoner
-        if ctx.state is not None:
-            cand = getattr(ctx.state, "celestia_reasoner", None)
-            if isinstance(cand, CelestiaReasoner):
-                return cand
-        return CelestiaReasoner(brain=ctx.brain, bus=ctx.bus)
-
-    async def _handle(args: dict[str, Any], ctx: ToolContext) -> ToolResult:
-        problem = str(args.get("problem") or "").strip()
-        if not problem:
-            return ToolResult(ok=False, output=json.dumps({"ok": False, "error": "problem is required."}), summary="empty problem")
-        eng = _resolve(ctx)
-        route_rec: dict[str, Any] | None = None
-        tel_escalator: compute_escalator.ComputeEscalator | None = None
-        if ctx.state is not None:
-            tel = getattr(ctx.state, "telemetry_engine", None)
-            if tel is not None and hasattr(tel, "recommend_route"):
-                route_rec = await asyncio.to_thread(tel.recommend_route, problem)
-                tel_escalator = getattr(tel, "_escalator", None)
-        res = await eng.reason(
-            problem,
-            branches=int(args["branches"]) if args.get("branches") is not None else None,
-            depth=int(args["depth"]) if args.get("depth") is not None else None,
-            verify_code=bool(args["verify_code"]) if args.get("verify_code") is not None else None,
-            workspace_path=ctx.active_workspace_path,
-            brain=ctx.brain,
-            bus=ctx.bus,
-            on_artifact=ctx.on_artifact,
-            thread_id=ctx.thread_id,
-            route_recommendation=route_rec,
-            escalator=tel_escalator,
-        )
-        compact = {k: v for k, v in res.items() if k != "html_report"}
-        compact["html_published"] = True
-        return ToolResult(
-            ok=True,
-            output=json.dumps(compact, ensure_ascii=False),
-            summary=f"celestia_reason winner={res['winner_id']} conf={res['confidence']}%",
-        )
-
-    registry.register(
-        ToolSpec(
-            name="celestia_reason",
-            description=(
-                "Run Celestia's Tree-of-Thought Best-of-N Reasoner: expands orthogonal hypotheses in parallel, "
-                "verifies Python snippets in subprocess isolation, prunes weak branches, refines the winner, "
-                "and publishes an interactive Reasoning Tree Visualizer HTML Canvas."
-            ),
-            parameters={
-                "type": "object",
-                "properties": {
-                    "problem": {"type": "string", "description": "Complex engineering, algorithmic, or architectural problem."},
-                    "branches": {"type": "integer", "description": "Parallel hypothesis branches (2-4, default 3)."},
-                    "depth": {"type": "integer", "description": "Refinement depth (1-3, default 2)."},
-                    "verify_code": {"type": "boolean", "description": "Execute extracted Python snippets to verify correctness (default true)."},
-                },
-                "required": ["problem"],
-            },
-            tier=ToolTier.READ_ONLY,
-            handler=_handle,
-            source="builtin",
-            worker_allowed=True,
-        )
+    _register_celestia_reasoner_tools(
+        registry,
+        reasoner,
+        reasoner_factory=CelestiaReasoner,
+        reasoner_type=CelestiaReasoner,
     )
