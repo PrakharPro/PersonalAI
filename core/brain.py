@@ -34,7 +34,7 @@ from core.token_optimizer_sibling import (
     resolve_turn_token_plan,
 )
 from core.cognition import brain_claim_guard, failure_autopsy, rem_claim_guard_synapse, replay_arena
-from core.rag import live_cache_hook, live_recall_hook
+from core.rag import live_cache_hook, live_recall_hook, token_cache_hook
 from core.synapses import brain_cognition_recall_synapse, brain_island_synapse
 from core.personalities import (
     PersonaSettings,
@@ -3212,6 +3212,11 @@ class HybridBrain:
         index_version: int | None = None,
     ) -> int:
         """Clear matching entries from the RAG/context cache and return removed count."""
+        token_cache_hook.invalidate_on_memory_write(
+            self,
+            workspace_path=workspace_path,
+            reason=f"context_cache:{scope or 'all'}",
+        )
         return int(
             self._context_cache.invalidate(
                 scope=scope,
@@ -5608,46 +5613,41 @@ class HybridBrain:
         eff_tid = str(getattr(ctx, "thread_id", "default") or "default").strip() or "default"
         if include_history:
             self._ensure_thread_history(eff_tid)
-        live_cache_hook.invalidate_on_chat_recall(
-            self,
-            context=ctx,
-            user_text=user_text,
-            is_user_reply=is_user_reply,
-            invalidate_fn=self.invalidate_context_cache,
+        tok_cache_res = token_cache_hook.get_cached_context(
+            self, user_text=user_text, context=ctx, mode=eff_mode,
+            is_user_reply=is_user_reply, privacy_mode=privacy_active, isolated=isolated,
         )
-        rag_live_res = await live_cache_hook.retrieve_live_chat_context(
-            self,
-            context=ctx,
-            user_text=user_text,
-            is_user_reply=is_user_reply,
-            privacy_mode=privacy_active,
-            isolated=isolated,
-        )
-        if rag_live_res.get("lines"):
+        if tok_cache_res.get("hit") and tok_cache_res.get("lines"):
             ctx = replace(
                 ctx,
-                retrieved_memories=live_cache_hook.merge_rag_context_lines(
-                    ctx.retrieved_memories,
-                    rag_live_res["lines"],
+                retrieved_memories=token_cache_hook.merge_cached_context_lines(
+                    ctx.retrieved_memories, tok_cache_res["lines"],
                 ),
             )
-        temporal_res = live_recall_hook.invalidate_on_chat_recall(
-            self,
-            context=ctx,
-            user_text=user_text,
-            is_user_reply=is_user_reply,
-            privacy_mode=privacy_active,
-            isolated=isolated,
-            invalidate_fn=self.invalidate_context_cache,
-        )
-        if temporal_res.get("lines"):
-            ctx = replace(
-                ctx,
-                retrieved_memories=live_recall_hook.merge_temporal_recall_lines(
-                    ctx.retrieved_memories,
-                    temporal_res["lines"],
-                ),
+        else:
+            live_cache_hook.invalidate_on_chat_recall(
+                self, context=ctx, user_text=user_text, is_user_reply=is_user_reply,
+                invalidate_fn=self.invalidate_context_cache,
             )
+            rag_live_res = await live_cache_hook.retrieve_live_chat_context(
+                self, context=ctx, user_text=user_text, is_user_reply=is_user_reply,
+                privacy_mode=privacy_active, isolated=isolated,
+            )
+            rag_lines = tuple(rag_live_res.get("lines") or ())
+            if rag_lines:
+                ctx = replace(ctx, retrieved_memories=live_cache_hook.merge_rag_context_lines(ctx.retrieved_memories, rag_lines))
+            temporal_res = live_recall_hook.invalidate_on_chat_recall(
+                self, context=ctx, user_text=user_text, is_user_reply=is_user_reply,
+                privacy_mode=privacy_active, isolated=isolated, invalidate_fn=self.invalidate_context_cache,
+            )
+            temporal_lines = tuple(temporal_res.get("lines") or ())
+            if temporal_lines:
+                ctx = replace(ctx, retrieved_memories=live_recall_hook.merge_temporal_recall_lines(ctx.retrieved_memories, temporal_lines))
+            if (rag_lines or temporal_lines) and not tok_cache_res.get("skipped"):
+                token_cache_hook.store_cached_context(
+                    self, user_text=user_text, lines=(*rag_lines, *temporal_lines),
+                    rag_lines=rag_lines, temporal_lines=temporal_lines, context=ctx, mode=eff_mode,
+                )
         if is_user_reply and not isolated and not privacy_active:
             mem_store = getattr(self, "_memory_store", None) or getattr(self, "memory_store", None) or getattr(self, "memory", None)
             if mem_store is not None:
@@ -5806,6 +5806,11 @@ class HybridBrain:
                         )
                     except Exception:
                         logger.debug("failure_autopsy outcome credit failed in respond()", exc_info=True)
+                if parsed.get("memory_candidate"):
+                    token_cache_hook.invalidate_on_memory_write(
+                        self, workspace_path=getattr(ctx, "workspace_path", None),
+                        thread_id=eff_tid, reason="memory_candidate_write",
+                    )
                 return BrainResponse(
                     mood=parsed["mood"],
                     delay_seconds=0.0,

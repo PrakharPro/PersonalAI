@@ -14,6 +14,7 @@ import uuid
 
 from core.bus import Event, Priority
 from core.cognition import synthesis_executor
+from core.rag.token_cache_hook import LiveChatContextCache
 from core.token_optimizer_sibling import (
     TokenPathCache,
     compute_turn_savings,
@@ -354,7 +355,25 @@ class TokenOptimizer:
             "deep": 0,
         }
         self._cache = TokenPathCache(max_entries=256)
+        self._context_cache = LiveChatContextCache(max_entries=128)
         self._load()
+
+    @property
+    def context_cache(self) -> LiveChatContextCache:
+        return self._context_cache
+
+    def invalidate_context_cache(
+        self,
+        *,
+        workspace_path: str | Path | None = None,
+        thread_id: str | None = None,
+        reason: str = "manual",
+    ) -> int:
+        return self._context_cache.invalidate(
+            workspace_path=workspace_path,
+            thread_id=thread_id,
+            reason=reason,
+        )
 
     def _load(self) -> None:
         if not self._state_path.is_file():
@@ -861,6 +880,7 @@ class TokenOptimizer:
             if tool_output_compression is not None:
                 self._tool_output_compression = bool(tool_output_compression)
             self._cache.clear()
+            self._context_cache.clear()
             self._persist_locked()
         return self.get_stats()
 
@@ -886,6 +906,7 @@ class TokenOptimizer:
                 "tier_distribution": dict(self._tier_distribution),
                 "available_packs": list(TOOL_EXPAND_NAMES),
                 "cache": self._cache.stats(),
+                "context_cache": self._context_cache.stats(),
                 "ts": time.time(),
             }
 
