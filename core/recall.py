@@ -16,7 +16,7 @@ import threading
 from typing import Any, Iterator
 from urllib.parse import urlparse
 
-from core.cognition import rem_failure_consolidation_synapse
+from core.cognition import rem_consolidation_recall_hook, rem_failure_consolidation_synapse
 from core.rag import rem_recall_synapse
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
@@ -710,6 +710,24 @@ class TemporalRecallEngine:
                 ]
         return final_results
 
+    def retrieve(
+        self, query: str, *, kind: str | None = None, since_hours: float = 168.0,
+        limit: int = 20, consolidate: bool = True, include_superseded: bool = False,
+        workspace_root: Path | str | None = None, now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Retrieve temporal recall results filtered by REM consolidation supersede state."""
+        eff_root = workspace_root if workspace_root is not None else self.workspace_root
+        raw = self.retrieve_context(
+            query, kind=kind, since_hours=since_hours, limit=limit,
+            consolidate=consolidate, include_superseded=include_superseded,
+            workspace_root=eff_root, now=now,
+        )
+        if not raw:
+            return []
+        return rem_consolidation_recall_hook.filter_superseded_memories(
+            raw, workspace_root=eff_root, include_superseded=include_superseded, now=now,
+        )
+
     def search(
         self,
         query: str,
@@ -720,16 +738,19 @@ class TemporalRecallEngine:
         consolidate: bool = True,
         include_superseded: bool = False,
         workspace_root: Path | str | None = None,
+        now: datetime | None = None,
     ) -> list[dict[str, Any]]:
         """Full-text FTS5 (AND -> OR -> LIKE fallback) search ranked by relevance + recency + REM markers."""
-        return self.retrieve_context(
+        eff_root = workspace_root if workspace_root is not None else self.workspace_root
+        return self.retrieve(
             query,
             kind=kind,
             since_hours=since_hours,
             limit=limit,
             consolidate=consolidate,
             include_superseded=include_superseded,
-            workspace_root=workspace_root,
+            workspace_root=eff_root,
+            now=now,
         )
 
     def get_timeline(
