@@ -249,7 +249,11 @@ class ToolForge:
         check = safety_sibling.validate_rule(rule_text, context="register_forge_tools")
         if check["blocked"]:
             raise ValueError(check["reason"])
-        return _sibling_register_forge_tools(registry, self, forge_factory=ToolForge)
+        eng = _sibling_register_forge_tools(registry, self, forge_factory=ToolForge)
+        from core.synapses.win32_window_tool_forge_synapse import get_win32_window_tool_forge_synapse
+
+        get_win32_window_tool_forge_synapse().register_bridge_tools(registry, eng, bus=self._bus)
+        return eng
 
     def bind_bus(self, bus: Any) -> None:
         self._bus = bus

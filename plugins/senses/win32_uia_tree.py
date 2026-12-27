@@ -421,3 +421,49 @@ def uia_tree_to_som_redacted(
         if len(som_rows) >= elem_cap:
             break
     return som_rows
+
+
+def summarize_semantic_controls(controls: Sequence[SemanticControl]) -> dict[str, Any]:
+    """Summarize safe, secret-redacted UIA semantic controls into dialog metadata."""
+    dialog_kind = ""
+    dialog_title = ""
+    control_count = 0
+    action_count = 0
+    message_count = 0
+    redacted_count = 0
+    messages: list[str] = []
+
+    for ctrl in controls:
+        if is_password_or_credential_control(
+            name=ctrl.name,
+            control_type=ctrl.control_type,
+            automation_id=ctrl.automation_id,
+        ):
+            continue
+        clean_name, r_name = redact_semantic_text(ctrl.name)
+        clean_val, r_val = redact_semantic_text(ctrl.value)
+        clean_title, r_title = redact_semantic_text(ctrl.dialog_title)
+        control_count += 1
+        if ctrl.redacted or r_name or r_val or r_title:
+            redacted_count += 1
+        if not dialog_kind and ctrl.dialog_kind:
+            dialog_kind = str(ctrl.dialog_kind)
+        if not dialog_title:
+            dialog_title = clean_title or clean_name
+        if ctrl.role in ("dialog_action", "toast_action") or ctrl.control_type.strip().lower() in _ACTION_TYPES:
+            action_count += 1
+        if ctrl.role in ("dialog_message", "error_toast"):
+            message_count += 1
+            msg = (clean_val or clean_name).strip()
+            if msg and msg not in messages and len(messages) < 5:
+                messages.append(msg[:180])
+
+    return {
+        "dialog_kind": dialog_kind or "window",
+        "dialog_title": (dialog_title or "")[:120],
+        "control_count": control_count,
+        "action_count": action_count,
+        "message_count": message_count,
+        "redacted_count": redacted_count,
+        "messages": messages,
+    }
