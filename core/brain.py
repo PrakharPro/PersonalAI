@@ -33,9 +33,9 @@ from core.token_optimizer_sibling import (
     ensure_tool_in_scoped_list,
     resolve_turn_token_plan,
 )
-from core.cognition import brain_claim_guard, failure_autopsy, rem_claim_guard_synapse, replay_arena
+from core.cognition import failure_autopsy, replay_arena
 from core.rag import live_cache_hook, live_recall_hook, token_cache_hook
-from core.synapses import arena_admission_sibling, brain_cognition_recall_synapse, brain_island_synapse
+from core.synapses import arena_admission_sibling, brain_claim_guard_synapse, brain_island_synapse
 from core.personalities import (
     PersonaSettings,
     compose_dynamic_system_prompt,
@@ -5756,71 +5756,18 @@ class HybridBrain:
                     parsed = parse_brain_response(raw_text, snark_locked=bool(ctx.snark_locked))
                     if self._last_finish_reason == "length" and "token limit" not in parsed["bubble"].lower() and "truncated" not in parsed["bubble"].lower():
                         parsed["bubble"] = f"{parsed['bubble']}\n\n_(truncated at token limit)_"
-                try:
-                    rem_guard_res = rem_claim_guard_synapse.verify_consolidated_reply(
-                        parsed["bubble"],
-                        problem=user_text,
-                        context=ctx,
-                        brain=self,
-                        task_kind="coding" if eff_mode == "tutor" else "",
-                        defer_unverified_rewrite=True,
-                    )
-                    if rem_guard_res.checked:
-                        self.stats["rem_claim_guard_runs"] = int(self.stats.get("rem_claim_guard_runs", 0)) + 1
-                    if rem_guard_res.timed_out:
-                        self.stats["rem_claim_guard_timeouts"] = int(self.stats.get("rem_claim_guard_timeouts", 0)) + 1
-                    if rem_guard_res.superseded_count:
-                        self.stats["rem_claim_guard_superseded"] = (
-                            int(self.stats.get("rem_claim_guard_superseded", 0)) + rem_guard_res.superseded_count
-                        )
-                    if rem_guard_res.mutated and rem_guard_res.reply:
-                        parsed["bubble"] = rem_guard_res.reply
-                except Exception as exc:
-                    self.stats["rem_claim_guard_failures"] = int(self.stats.get("rem_claim_guard_failures", 0)) + 1
-                    logger.warning("rem_claim_guard_synapse verification failed: %s", exc, exc_info=True)
-                    if parsed["bubble"] and "[rem claim guard unavailable]" not in parsed["bubble"]:
-                        parsed["bubble"] = f"{parsed['bubble']}\n\n[rem claim guard unavailable]"
-                try:
-                    verify_res = brain_cognition_recall_synapse.recall_into_verification(
-                        self,
-                        user_text=user_text,
-                        draft_text=parsed["bubble"],
-                        context=ctx,
-                        mode=eff_mode,
-                        thread_id=eff_tid,
-                        finish_reason=self._last_finish_reason,
-                    )
-                    if verify_res.triggered and verify_res.adjusted_bubble:
-                        parsed["bubble"] = verify_res.adjusted_bubble
-                except Exception as exc:
-                    self.stats["verification_failure"] = int(self.stats.get("verification_failure", 0)) + 1
-                    logger.warning("brain_cognition_recall_synapse verification failed: %s", exc, exc_info=True)
-                    if parsed["bubble"] and "[verification unavailable]" not in parsed["bubble"]:
-                        parsed["bubble"] = f"{parsed['bubble']}\n\n[verification unavailable]"
-                try:
-                    guard_res = brain_claim_guard.verify_and_annotate_reply(
-                        parsed["bubble"],
-                        problem=user_text,
-                        context=ctx,
-                        brain=self,
-                        thread_id=eff_tid,
-                        task_kind="coding" if eff_mode == "tutor" else "",
-                    )
-                    if guard_res.checked:
-                        self.stats["brain_claim_guard_runs"] = int(self.stats.get("brain_claim_guard_runs", 0)) + 1
-                    if guard_res.falsified_count:
-                        self.stats["brain_claim_guard_falsified"] = (
-                            int(self.stats.get("brain_claim_guard_falsified", 0)) + guard_res.falsified_count
-                        )
-                    if guard_res.belief_rows_recorded:
-                        self.stats["brain_claim_guard_belief_rows"] = (
-                            int(self.stats.get("brain_claim_guard_belief_rows", 0)) + guard_res.belief_rows_recorded
-                        )
-                    if guard_res.mutated and guard_res.reply:
-                        parsed["bubble"] = guard_res.reply
-                except Exception as exc:
-                    self.stats["brain_claim_guard_failures"] = int(self.stats.get("brain_claim_guard_failures", 0)) + 1
-                    logger.warning("brain_claim_guard verification failed: %s", exc, exc_info=True)
+                guard_outcome = brain_claim_guard_synapse.verify_consolidated_reply(
+                    parsed["bubble"],
+                    problem=user_text,
+                    context=ctx,
+                    brain=self,
+                    mode=eff_mode,
+                    thread_id=eff_tid,
+                    finish_reason=self._last_finish_reason,
+                    task_kind="coding" if eff_mode == "tutor" else "",
+                )
+                if guard_outcome.mutated and guard_outcome.reply:
+                    parsed["bubble"] = guard_outcome.reply
                 if parsed["bubble"] and include_history:
                     self._append_history_pair(str(user_text).strip(), parsed["bubble"], parsed.get("subvocal", ""), thread_id=eff_tid, speaker_label=cur_speaker)
                     self._turn_counts[eff_tid] = self._turn_counts.get(eff_tid, 0) + 1
