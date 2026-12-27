@@ -7,6 +7,7 @@ from collections import OrderedDict
 from collections.abc import Callable, Mapping
 import contextlib
 from dataclasses import dataclass
+import math
 from pathlib import Path
 import re
 import threading
@@ -18,12 +19,15 @@ from starlette.responses import JSONResponse
 from starlette.routing import Route
 
 from core.belief_graph import BeliefGraph
+from core.cognition.counterfactual_simulator import simulate_edit_impact
+from core.cognition.epistemic_calibrator import EpistemicCalibrator
 from core.rsi.config import is_forbidden_secret_path
 from core.tools.code_graph import CodeGraphIndex
 
 _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 _SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 _CACHE_MAX, _CACHE_TTL_S, _STALE_REFRESH_S = 128, 60.0, 120.0
+_MAX_PROPOSED_SOURCE_BYTES = 512 * 1024
 
 
 def _default_to_jsonable(obj: Any) -> Any:
@@ -53,6 +57,18 @@ def _parse_int(raw: str | None, *, default: int, low: int, high: int, name: str)
     except ValueError:
         return None, f"Invalid {name} parameter"
     return max(low, min(high, val)), None
+
+
+def _parse_float(raw: str | None, *, low: float, high: float, name: str) -> tuple[float | None, str | None]:
+    if raw is None or not str(raw).strip():
+        return None, None
+    try:
+        val = float(str(raw).strip())
+    except ValueError:
+        return None, f"Invalid {name} parameter"
+    if not math.isfinite(val) or val < low or val > high:
+        return None, f"{name} must be between {low} and {high}"
+    return val, None
 
 
 def _sanitize_blast_target(repo_root: Path, raw_target: str) -> tuple[str | None, str | None]:
@@ -103,6 +119,52 @@ def _resolve_belief_graph(wctx: Any, repo_root: Path) -> BeliefGraph | None:
     raw_db = cfg.get("belief_db_path") if isinstance(cfg, Mapping) else None
     db_path = Path(str(raw_db)) if raw_db else (repo_root / "data" / "belief_graph.sqlite3")
     return BeliefGraph(db_path=db_path) if db_path.is_file() else None
+
+
+def _resolve_epistemic_calibrator(wctx: Any, repo_root: Path) -> tuple[EpistemicCalibrator, str]:
+    owners = (
+        wctx,
+        getattr(wctx, "state", None),
+        getattr(wctx, "celestia_reasoner", None),
+        getattr(wctx, "router_intel", None),
+    )
+    for owner in owners:
+        if owner is None:
+            continue
+        for attr in ("epistemic_calibrator", "_calibrator"):
+            cand = getattr(owner, attr, None)
+            if cand is not None and callable(getattr(cand, "summary", None)) and callable(getattr(cand, "domain_stats", None)):
+                return cand, "calibrator"
+    esc = getattr(wctx, "compute_escalator", None)
+    if esc is not None:
+        for attr in ("_calibrator", "calibrator"):
+            cand = getattr(esc, attr, None)
+            if cand is not None and callable(getattr(cand, "summary", None)) and callable(getattr(cand, "domain_stats", None)):
+                return cand, "calibrator"
+    cal = EpistemicCalibrator()
+    bg = _resolve_belief_graph(wctx, repo_root)
+    hydrated = 0
+    if bg is not None:
+        for h in bg.rank_hypotheses(include_disproven=True, limit=100):
+            if h.status in ("supported", "disproven"):
+                cal.record_outcome(h.topic or "general", h.confidence, 1.0 if h.status == "supported" else 0.0)
+                hydrated += 1
+    return cal, ("belief_graph" if hydrated > 0 else "empty")
+
+
+def _query_epistemic_calibration(
+    wctx: Any, repo_root: Path, *, domain: str, raw_confidence: float | None
+) -> dict[str, Any]:
+    cal, source = _resolve_epistemic_calibrator(wctx, repo_root)
+    payload: dict[str, Any] = {"ok": True, "source": source, **cal.summary()}
+    clean_domain = " ".join(domain.split()).strip().lower()
+    if clean_domain:
+        payload["domain"] = clean_domain
+        payload["domain_stats"] = cal.domain_stats(clean_domain)
+        if raw_confidence is not None:
+            payload["raw_confidence"] = raw_confidence
+            payload["calibrated_confidence"] = cal.calibrate(clean_domain, raw_confidence)
+    return payload
 
 
 def _query_belief_graph(
@@ -291,7 +353,46 @@ def build_mind_routes(
         cg_cache._put_cached(key, payload)
         return JSONResponse(payload)
 
+    async def api_mind_epistemic_calibration(request: Request) -> JSONResponse:
+        qp = request.query_params
+        domain = str(qp.get("domain") or "").strip()
+        raw_conf, err = _parse_float(qp.get("raw_confidence"), low=0.0, high=1.0, name="raw_confidence")
+        if err:
+            return JSONResponse({"ok": False, "error": err}, status_code=400)
+        payload = await asyncio.to_thread(
+            _query_epistemic_calibration, wctx, repo_resolver(wctx), domain=domain, raw_confidence=raw_conf
+        )
+        return JSONResponse(to_jsonable(payload))
+
+    async def api_mind_counterfactual_impact(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse({"ok": False, "error": "Invalid JSON body"}, status_code=400)
+        if not isinstance(body, Mapping):
+            return JSONResponse({"ok": False, "error": "JSON body must be an object"}, status_code=400)
+        repo_root = repo_resolver(wctx)
+        raw_target = body.get("target_file") if body.get("target_file") is not None else body.get("target")
+        target, t_err = _sanitize_blast_target(repo_root, str(raw_target or ""))
+        if t_err or target is None:
+            return JSONResponse({"ok": False, "error": t_err or "Invalid target_file"}, status_code=400)
+        if not target.lower().endswith(".py"):
+            return JSONResponse({"ok": False, "error": "target_file must be a relative .py path"}, status_code=400)
+        proposed_source = body.get("proposed_source")
+        if not isinstance(proposed_source, str):
+            return JSONResponse({"ok": False, "error": "proposed_source must be a string"}, status_code=400)
+        if len(proposed_source.encode("utf-8")) > _MAX_PROPOSED_SOURCE_BYTES:
+            return JSONResponse({"ok": False, "error": "proposed_source exceeds maximum size"}, status_code=400)
+        raw_hops = body.get("max_hops")
+        max_hops, h_err = _parse_int(str(raw_hops) if raw_hops is not None else None, default=1, low=1, high=6, name="max_hops")
+        if h_err or max_hops is None:
+            return JSONResponse({"ok": False, "error": h_err or "Invalid max_hops parameter"}, status_code=400)
+        result = await asyncio.to_thread(simulate_edit_impact, repo_root, target, proposed_source, max_hops=max_hops)
+        return JSONResponse(to_jsonable({"ok": True, "target_file": target, "max_hops": max_hops, **result}))
+
     return [
         Route("/api/mind/belief-graph", api_mind_belief_graph, methods=["GET"]),
         Route("/api/mind/code-graph/blast-radius", api_mind_code_graph_blast_radius, methods=["GET"]),
+        Route("/api/mind/epistemic-calibration", api_mind_epistemic_calibration, methods=["GET"]),
+        Route("/api/mind/counterfactual-impact", api_mind_counterfactual_impact, methods=["POST"]),
     ]
