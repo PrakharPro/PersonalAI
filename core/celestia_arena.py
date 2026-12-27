@@ -16,7 +16,13 @@ import uuid
 
 from core.bus import Event, Priority
 from core.cognition import arena_claim_avoidance_synapse
-from core.security import arena_claim_bridge, arena_local_redact_sense, arena_secret_redactor, autopsy_arena
+from core.security import (
+    arena_claim_bridge,
+    arena_failure_isolation_hook,
+    arena_local_redact_sense,
+    arena_secret_redactor,
+    autopsy_arena,
+)
 from core.tools.registry import ToolContext, ToolRegistry, ToolResult, ToolSpec, ToolTier
 
 logger = logging.getLogger("desktop_friend.celestia_arena")
@@ -424,6 +430,44 @@ class SimulationArena:
             self._emit(eff_bus, "arena.finished", blocked_result, priority=Priority.HIGH)
             return blocked_result
 
+        iso_check = arena_failure_isolation_hook.check_arena_isolation(
+            eff_immune,
+            target=safe_target,
+            kind=eff_kind,
+            traceback_text=traceback_text,
+        )
+        if iso_check.isolated:
+            isolated_result = {
+                "ok": True,
+                "blocked": True,
+                "isolated": True,
+                "run_id": eff_run_id,
+                "target": safe_target,
+                "kind": eff_kind,
+                "verdict": "ISOLATED",
+                "confidence": 100,
+                "blue_defense": "",
+                "red_attack": "",
+                "blue_summary": "",
+                "red_summary": "",
+                "probe_passed": None,
+                "probe_output": "",
+                "vulnerabilities": [iso_check.reason],
+                "hardening_patches": [],
+                "summary_md": iso_check.reason,
+                "reason": iso_check.reason,
+                "isolation_rule": iso_check.rule,
+                "redaction_summary": redaction_summary,
+                "duration_ms": int((time.monotonic() - t0) * 1000),
+                "created_at": time.time(),
+            }
+            self._runs.append(isolated_result)
+            self._runs = self._runs[-self._max_history :]
+            self._persist()
+            self._emit(eff_bus, "arena.isolation.blocked", isolated_result, priority=Priority.HIGH)
+            self._emit(eff_bus, "arena.finished", isolated_result, priority=Priority.HIGH)
+            return isolated_result
+
         # Round 1: Blue-Team Advocate & Red-Team Stress-Tester in parallel
         self._emit(eff_bus, "arena.round.update", {"run_id": eff_run_id, "round": "blue_vs_red", "kind": eff_kind, "target": safe_target})
 
@@ -598,7 +642,9 @@ class SimulationArena:
             self._emit(eff_bus, "chat.artifact", artifact_payload, priority=Priority.HIGH)
 
         autopsy_rule_dict: dict[str, Any] | None = None
+        immune_isolation_dict: dict[str, Any] | None = None
         if verdict == "VULNERABLE" or probe_passed is False:
+            breach_source = "probe_failed" if probe_passed is False else "verdict_vulnerable"
             autopsy_res = autopsy_arena.record_breach_autopsy(
                 bridge=self._autopsy_bridge,
                 target=safe_target,
@@ -607,10 +653,22 @@ class SimulationArena:
                 vulnerabilities=vulnerabilities,
                 probe_output=probe_output,
                 run_id=eff_run_id,
-                breach_source="probe_failed" if probe_passed is False else "verdict_vulnerable",
+                breach_source=breach_source,
                 bus=eff_bus,
             )
             autopsy_rule_dict = autopsy_res.rule.to_dict()
+            immune_isolation_dict = arena_failure_isolation_hook.register_arena_failure(
+                immune_system=eff_immune,
+                target=safe_target,
+                kind=eff_kind,
+                run_id=eff_run_id,
+                breach_source=breach_source,
+                verdict=verdict,
+                probe_output=probe_output,
+                vulnerabilities=vulnerabilities,
+                traceback_text=traceback_text,
+                bus=eff_bus,
+            ).to_dict()
 
         claim_avoidance_dict: dict[str, Any] | None = None
         claim_failed = (isinstance(claim_telemetry, Mapping) and bool(claim_telemetry.get("triggered")) and not bool(claim_telemetry.get("passed"))) or (
@@ -646,6 +704,8 @@ class SimulationArena:
         }
         if autopsy_rule_dict is not None:
             result["autopsy_rule"] = autopsy_rule_dict
+        if immune_isolation_dict is not None:
+            result["immune_isolation"] = immune_isolation_dict
         if claim_avoidance_dict is not None:
             result["claim_avoidance"] = claim_avoidance_dict
         if claim_telemetry is not None:
@@ -661,7 +721,7 @@ class SimulationArena:
         )
         return result
 
-    async def run_simulation(
+    async def run(
         self,
         target: str,
         *,
@@ -683,8 +743,9 @@ class SimulationArena:
         immune_system: Any = None,
         repo_root: Path | str | None = None,
     ) -> dict[str, Any]:
-        """Run an arena simulation and convert any runtime breach exception into an avoidance rule."""
+        """Run an arena simulation and convert any runtime breach exception into autopsy and immune isolation rules."""
         eff_bus = bus if bus is not None else self._bus
+        eff_immune = immune_system if immune_system is not None else self._immune_system
         eff_run_id = str(run_id or "").strip() or f"arena_{uuid.uuid4().hex[:8]}"
         try:
             return await self.stress_test(
@@ -711,9 +772,10 @@ class SimulationArena:
             raise
         except Exception as exc:
             if str(target or "").strip():
+                safe_target = arena_local_redact_sense.strip_secrets(str(target))
                 autopsy_arena.record_breach_autopsy(
                     bridge=self._autopsy_bridge,
-                    target=arena_local_redact_sense.strip_secrets(str(target)),
+                    target=safe_target,
                     kind=kind,
                     test_code=test_code,
                     error=exc,
@@ -721,12 +783,66 @@ class SimulationArena:
                     breach_source="exception",
                     bus=eff_bus,
                 )
+                arena_failure_isolation_hook.register_arena_failure(
+                    immune_system=eff_immune,
+                    target=safe_target,
+                    kind=kind,
+                    run_id=eff_run_id,
+                    breach_source="exception",
+                    error=exc,
+                    traceback_text=traceback_text,
+                    bus=eff_bus,
+                )
                 if str(kind or "").strip().lower() == "claim":
                     arena_claim_avoidance_synapse.record_arena_violation(
-                        synapse=self._claim_avoidance_synapse, target=arena_local_redact_sense.strip_secrets(str(target)),
+                        synapse=self._claim_avoidance_synapse, target=safe_target,
                         kind=kind, run_id=eff_run_id, error=exc, bus=eff_bus,
                     )
             raise
+
+    async def run_simulation(
+        self,
+        target: str,
+        *,
+        kind: str = "code",
+        test_code: str = "",
+        traceback_text: str = "",
+        git_context: str = "",
+        clipboard_text: str = "",
+        clipboard_app: str = "",
+        clipboard_window_title: str = "",
+        clipboard_process: str = "",
+        brain: Any = None,
+        agent_runner: ArenaAgentRunnerFn | None = None,
+        bus: Any = None,
+        on_artifact: Callable[[dict[str, Any]], Any] | None = None,
+        thread_id: str = "default",
+        run_id: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+        immune_system: Any = None,
+        repo_root: Path | str | None = None,
+    ) -> dict[str, Any]:
+        """Backward-compatible alias delegating to ``SimulationArena.run()``."""
+        return await self.run(
+            target,
+            kind=kind,
+            test_code=test_code,
+            traceback_text=traceback_text,
+            git_context=git_context,
+            clipboard_text=clipboard_text,
+            clipboard_app=clipboard_app,
+            clipboard_window_title=clipboard_window_title,
+            clipboard_process=clipboard_process,
+            brain=brain,
+            agent_runner=agent_runner,
+            bus=bus,
+            on_artifact=on_artifact,
+            thread_id=thread_id,
+            run_id=run_id,
+            cancel_event=cancel_event,
+            immune_system=immune_system,
+            repo_root=repo_root,
+        )
 
 
 def register_arena_tools(registry: ToolRegistry, arena: SimulationArena | None = None) -> None:
