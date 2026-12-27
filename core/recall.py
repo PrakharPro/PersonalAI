@@ -15,6 +15,7 @@ import threading
 from typing import Any, Iterator
 
 from core.cognition import rem_consolidation_recall_hook, rem_failure_consolidation_synapse
+from core.synapses import memory_store_sibling
 from core.synapses.temporal_recall_sibling import (
     TemporalRecallSibling,
     extract_domain as _extract_domain,
@@ -184,6 +185,8 @@ class TemporalRecallEngine:
         self._memory_store: Any = memory_store
         self._autopsy_engine: Any = autopsy_engine
         self._last_avoidance_report: dict[str, Any] = {}
+        self._memory_sibling = memory_store_sibling.MemoryStoreSibling(memory_store=memory_store)
+        self._last_invalidation_report: dict[str, Any] = {}
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._bus: Any = None
@@ -573,6 +576,50 @@ class TemporalRecallEngine:
             raw, workspace_root=eff_root, include_superseded=include_superseded, now=now,
         )
 
+    def recall(
+        self,
+        query: str,
+        *,
+        kind: str | None = None,
+        since_hours: float = 168.0,
+        limit: int = 20,
+        consolidate: bool = True,
+        include_superseded: bool = False,
+        workspace_root: Path | str | None = None,
+        now: datetime | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run memory-store invalidation hook, then execute consolidated temporal recall."""
+        eff_root = workspace_root if workspace_root is not None else self.workspace_root
+        inv_report = memory_store_sibling.invalidate_on_recall(
+            self,
+            query=query,
+            workspace_root=eff_root,
+            now=now,
+        )
+        if self._memory_store is not None and query and str(query).strip():
+            try:
+                mem_ctx = self._memory_sibling.fetch_memory_context(
+                    query, limit=min(5, max(1, int(limit))), workspace_root=eff_root, now=now
+                )
+                inv_report = {**inv_report, "memory_context_count": len(mem_ctx)}
+            except Exception:
+                pass
+        self._last_invalidation_report = inv_report
+        results = self.retrieve(
+            query,
+            kind=kind,
+            since_hours=since_hours,
+            limit=limit,
+            consolidate=consolidate,
+            include_superseded=include_superseded,
+            workspace_root=eff_root,
+            now=now,
+        )
+        sup_ids = inv_report.get("superseded_ids") or ()
+        if results and sup_ids and not include_superseded:
+            return self._memory_sibling.filter_invalidated_results(results, superseded_ids=sup_ids)
+        return results
+
     def search(
         self,
         query: str,
@@ -587,7 +634,7 @@ class TemporalRecallEngine:
     ) -> list[dict[str, Any]]:
         """Full-text FTS5 (AND -> OR -> LIKE fallback) search ranked by relevance + recency + REM markers."""
         eff_root = workspace_root if workspace_root is not None else self.workspace_root
-        return self.retrieve(
+        return self.recall(
             query,
             kind=kind,
             since_hours=since_hours,
