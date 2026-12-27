@@ -230,7 +230,13 @@ AUTHORITY_TOOL_MAP: Final[dict[str, tuple[str, ...]]] = {
         "app_launch", "window_manage", "clipboard", "media_image_op", "ocr_extract",
         "pc_usage_summary",
     ),
-    "app_studio": ("app_studio_publish", "app_studio_manage", "artifact_publish"),
+    "app_studio": (
+        "app_studio_publish",
+        "app_studio_manage",
+        "app_studio_window_context",
+        "app_studio_desktop_action",
+        "artifact_publish",
+    ),
     "remote_bridge": ("remote_notify", "remote_status", "mcp_manage"),
     "project_builds": (
         "project_run", "project_inspect", "project_cancel", "project_list_roots",
