@@ -329,3 +329,22 @@ def test_gate8_toolspec_authority_coverage_and_near_threshold_monolith_ranking(t
     ts_bp = next(b for b in bps if b.get("track") == "monolith_split")
     assert any(p.endswith(".ts") and "celestiaSlice_" in p for p in ts_bp["files_in_scope"])
     assert any(p.startswith("tests/test_") and p.endswith(".py") for p in ts_bp["files_in_scope"])
+
+
+def test_l7_monolith_milestone_targets_near_threshold_files_not_brain_memory() -> None:
+    res = run_darwin_l7_godel_mdl(PROJECT_ROOT)
+    l74_bps = [bp for bp in res["failing_blueprints"] if bp.get("exam_id") == "l7_structural_monolith_reduction_milestone" or "Epic 13.2" in str(bp.get("title") or "")]
+    for bp in l74_bps:
+        files = list(bp.get("files_in_scope") or [])
+        assert "core/brain.py" not in files
+        assert "core/memory.py" not in files
+        assert any(p.startswith("tests/test_") and p.endswith(".py") for p in files)
+        assert len(files) >= 3
+
+    l7_epic = next(e for e in GEN5_TO_8_ENDGAME_EPICS if e["epic_id"] == "epic_l7_godel_mdl_vault")
+    stage_slugs = {s["slug"] for s in l7_epic["stages"]}
+    assert {
+        "epic13-diet-celestia-slice",
+        "epic13-diet-celestia-autonomy",
+        "epic13-diet-throne-workspace",
+    }.issubset(stage_slugs)

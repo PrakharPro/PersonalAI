@@ -79,6 +79,42 @@ _L7_SPECS: tuple[dict[str, Any], ...] = (
 )
 
 
+def _pick_near_threshold_critical_monolith(root: Path) -> tuple[str, str, int]:
+    """Return `(src_path, sibling_path, loc)` for the smallest critical monolith closest to <3,500 LOC."""
+    rep = scan_codebase_health(root, max_monoliths=20, max_islands=5)
+    cands = [
+        m for m in (rep.get("monoliths") or ())
+        if isinstance(m, dict)
+        and str(m.get("severity") or "") == "critical"
+        and int(m.get("loc") or 0) >= 3500
+        and str(m.get("path") or "") != "ui/overlay.py"
+        and not str(m.get("path") or "").startswith("core/rsi/")
+    ]
+    cands.sort(key=lambda m: (int(m.get("loc") or 0), str(m.get("path") or "")))
+    if not cands:
+        return ("web/src/slices/celestiaSlice.ts", "web/src/slices/celestiaSlice_helpers.ts", 3737)
+    src = str(cands[0]["path"]).replace("\\", "/")
+    loc = int(cands[0]["loc"])
+    p = Path(src)
+    parent = p.parent.as_posix()
+    sib = f"{parent}/{p.stem}_helpers{p.suffix}" if parent != "." else f"core/{p.stem}_helpers{p.suffix}"
+    return (src, sib, loc)
+
+
 def run_darwin_l7_godel_mdl(repo_root: Path) -> dict[str, Any]:
     """Run Level-7 Darwin Gödel Lineage, Held-Out Vault & MDL Anti-Bloat exams."""
-    return _eval_specs(Path(repo_root).resolve(), _L7_SPECS, level=7, epic_id="epic_l7_godel_mdl_vault")
+    root = Path(repo_root).resolve()
+    src_path, sibling_path, src_loc = _pick_near_threshold_critical_monolith(root)
+    trim_target = min(430, max(250, src_loc - 3450))
+    stem_snake = "".join(ch if ch.isalnum() else "_" for ch in Path(src_path).stem.lower()).strip("_")
+    dyn_specs = [
+        dict(sp) if sp["id"] != "l7_structural_monolith_reduction_milestone" else {
+            **sp,
+            "slug": f"epic13-diet-{stem_snake.replace('_', '-')}",
+            "title": f"Epic 13.2: Trim {Path(src_path).name} Below 3,500 LOC",
+            "files_in_scope": [src_path, sibling_path, f"tests/test_epic13_{stem_snake}_diet.py"],
+            "arch": f"Extract ~{trim_target} LOC from {src_path} ({src_loc} LOC) into {sibling_path} and import cleanly so {src_path} drops below 3,500 LOC.",
+        }
+        for sp in _L7_SPECS
+    ]
+    return _eval_specs(root, tuple(dyn_specs), level=7, epic_id="epic_l7_godel_mdl_vault")
