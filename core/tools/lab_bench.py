@@ -13,7 +13,7 @@ import time
 from typing import Any, Final
 
 from core.instruments import claim_verifier_instrument
-from core.synapses import code_intel_synapse
+from core.tools import lab_bench_call_graph_hook
 from core.tools.workspace import is_reparse_or_junction
 
 _CODE_GEN_MODES: Final[frozenset[str]] = frozenset({"code_gen", "codegen", "claim_verify"})
@@ -311,6 +311,7 @@ def run_lab_experiment(
     samples: list[str] | None = None, fuzz_count: int = 0, seed: int = 42, values: list[Any] | None = None,
     column: str | None = None, bins: int = 8, data: Any = None, fmt: str | None = None,
     checks: list[dict[str, Any]] | None = None, graph_mode: str = "who_calls", target: str = "",
+    lab_mode: str = "profile", lab_params: dict[str, Any] | None = None,
     venv_package: str = "", venv_symbol: str = "", venv_path: str | Path | None = None,
     max_hops: int = 3, limit: int = 40, db_path: Path | None = None, timeout_s: float = 3.0,
     code_gen: bool = False, generated_code: str | None = None, claims: list[str] | None = None,
@@ -345,10 +346,11 @@ def run_lab_experiment(
             results = [_eval_check(rows, c, deadline) for c in checks if isinstance(c, dict)]
             res = {"ok": True, "mode": "property", "row_count": len(rows), "all_passed": all(r["passed"] for r in results), "checks": results}
         elif eff_mode == "code_graph":
-            res = code_intel_synapse.execute_code_graph(
+            res = lab_bench_call_graph_hook.run_ast_experiment(
                 workspace_root, graph_mode=graph_mode, target=target, path=path,
+                lab_mode=lab_mode, lab_params=lab_params,
                 venv_package=venv_package, venv_symbol=venv_symbol, venv_path=venv_path,
-                max_hops=max_hops, limit=limit, deadline=deadline, db_path=db_path,
+                max_hops=max_hops, limit=limit, timeout_s=eff_timeout, deadline=deadline, db_path=db_path,
             )
         else: res = {"ok": False, "mode": eff_mode, "error": f"Unsupported mode: {eff_mode!r}. Use regex, stats, profile, property, code_graph, or code_gen."}
     except LabContainmentError: raise
